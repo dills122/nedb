@@ -846,6 +846,29 @@ describe('Database', function () {
       });
     });
 
+    it('Expired documents that can not be removed from the datafile are left out of the results without failing the query', function (done) {
+      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: '3', a: 3, at: new Date(0) }, { _id: '4', a: 4, at: new Date(0) }], function (err) {
+          assert.isNull(err);
+          breakDisk();
+          d.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+            assert.isNull(err);
+            assert.deepEqual(_.pluck(docs, '_id'), ['1', '2']);
+            d.getAllData().length.should.equal(4);
+
+            // They are removed by the next query that finds them once the disk works again
+            repairDisk();
+            d.find({}, function (err, docs) {
+              assert.isNull(err);
+              docs.length.should.equal(2);
+              checkNothingChanged(done);
+            });
+          });
+        });
+      });
+    });
+
   });   // ==== End of 'Failed writes to the datafile' ==== //
 
 
