@@ -8,6 +8,7 @@ var should = require('chai').should()
   , model = require('../lib/model')
   , Datastore = require('../lib/datastore')
   , Persistence = require('../lib/persistence')
+  , storage = require('../lib/storage')
   ;
 
 
@@ -637,6 +638,117 @@ describe('Database', function () {
     });
 
   });   // ==== End of '#getCandidates' ==== //
+
+
+  describe('Failed writes to the datafile', function () {
+    var appendFile = storage.appendFile
+      , diskFull = new Error('ENOSPC: no space left on device')
+      ;
+
+    function breakDisk () {
+      storage.appendFile = function (filename, data, encoding, callback) { callback(diskFull); };
+    }
+
+    function repairDisk () { storage.appendFile = appendFile; }
+
+    beforeEach(function (done) {
+      d.ensureIndex({ fieldName: 'a', unique: true }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: '1', a: 1 }, { _id: '2', a: 2 }], done);
+      });
+    });
+
+    afterEach(repairDisk);
+
+    // Check the data through both the _id index and the secondary index, then on a fresh load of the datafile
+    function checkNothingChanged (done) {
+      var expected = [{ _id: '1', a: 1 }, { _id: '2', a: 2 }];
+
+      repairDisk();
+      d.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+        assert.isNull(err);
+        assert.deepEqual(docs, expected);
+
+        d.find({ a: { $gte: 0 } }, function (err, docs) {
+          assert.isNull(err);
+          assert.deepEqual(docs, expected);
+
+          var reloaded = new Datastore({ filename: testDb, autoload: true });
+          reloaded.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+            assert.isNull(err);
+            assert.deepEqual(docs, expected);
+            done();
+          });
+        });
+      });
+    }
+
+    it('An insert that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.insert({ _id: 'ghost', a: 3 }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('A batch insert that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.insert([{ _id: 'ghost1', a: 3 }, { _id: 'ghost2', a: 4 }], function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('An update that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.update({}, { $inc: { a: 1 } }, { multi: true }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('A remove that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.remove({}, { multi: true }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    // ensureIndex is synchronous, so it can add a constraint that the previous state violates while a write is pending
+    function failAppendAfterCreatingUniqueIndex () {
+      storage.appendFile = function (filename, data, encoding, callback) {
+        repairDisk();
+        d.ensureIndex({ fieldName: 'b', unique: true }, function (err) {
+          assert.isNull(err);
+          callback(diskFull);
+        });
+      };
+    }
+
+    it('The write error is still returned if a unique index created meanwhile prevents undoing a remove', function (done) {
+      d.update({}, { $set: { b: 1 } }, { multi: true }, function (err) {
+        assert.isNull(err);
+        failAppendAfterCreatingUniqueIndex();
+        d.remove({ _id: '2' }, {}, function (err) {
+          err.should.equal(diskFull);
+          done();
+        });
+      });
+    });
+
+    it('The write error is still returned if a unique index created meanwhile prevents undoing an update', function (done) {
+      d.update({}, { $set: { b: 1 } }, { multi: true }, function (err) {
+        assert.isNull(err);
+        failAppendAfterCreatingUniqueIndex();
+        d.update({ _id: '2' }, { $set: { b: 2 } }, {}, function (err) {
+          err.should.equal(diskFull);
+          done();
+        });
+      });
+    });
+
+  });   // ==== End of 'Failed writes to the datafile' ==== //
 
 
   describe('Find', function () {
