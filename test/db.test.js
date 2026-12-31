@@ -773,6 +773,15 @@ describe('Database', function () {
       });
     });
 
+    it('If the query of a remove throws on a document, the ones matched before it stay in memory', function (done) {
+      var calls = 0;
+
+      d.remove({ $where: function () { calls += 1; if (calls === 2) { throw new Error('boom'); } return true; } }, { multi: true }, function (err) {
+        err.message.should.equal('boom');
+        checkNothingChanged(done);
+      });
+    });
+
   });   // ==== End of 'Failed writes to the datafile' ==== //
 
 
