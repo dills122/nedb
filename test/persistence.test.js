@@ -533,6 +533,22 @@ describe('Persistence', function () {
       });
     });
 
+    it('Documents expire if the TTL index is on a nested field', function (done) {
+      d.ensureIndex({ fieldName: 'nested.at', expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        d.insert([
+          { _id: 'old', nested: { at: new Date(Date.now() - 2 * hour) } }
+        , { _id: 'recent', nested: { at: new Date() } }
+        , { _id: 'array', nested: [{ at: new Date(Date.now() - 2 * hour) }] }
+        , { _id: 'null', nested: null }
+        , { _id: 'none' }
+        ], function (err) {
+          assert.isNull(err);
+          checkIds(d, ['array', 'none', 'null', 'recent'], done);
+        });
+      });
+    });
+
     it('The _id index can not be given a TTL', function (done) {
       d.insert({ _id: new Date(0) }, function (err) {
         assert.isNull(err);
