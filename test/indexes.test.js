@@ -674,6 +674,18 @@ describe('Indexes', function () {
       assert.deepEqual(idx.getBetweenBounds({ $gt: 7 }), [ doc3, doc5 ]);
     });
 
+    it('Getting documents for several keys does not merge documents whose _ids look the same as strings', function () {
+      var idx = new Index({ fieldName: 'tf' })
+        , doc1 = { _id: new Date(1), tf: 'a' }
+        , doc2 = { _id: new Date(2), tf: 'b' }
+        , doc3 = { _id: new Date(3), tf: ['a', 'b'] }
+        ;
+
+      idx.insert([doc1, doc2, doc3]);
+
+      idx.getMatching(['a', 'b']).should.deep.equal([doc1, doc3, doc2]);
+    });
+
     it('A document whose array field has several values between the bounds is only returned once', function () {
       var idx = new Index({ fieldName: 'tf' })
         , doc1 = { tf: [1, 2, 3] }

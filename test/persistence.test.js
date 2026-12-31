@@ -309,6 +309,33 @@ describe('Persistence', function () {
   });
 
 
+  it('Documents are not lost or merged on reload whatever the type of their _id', function (done) {
+    var ids = ['7', 7, 0, '', false, new Date(1), new Date(2), { a: 1 }, { a: 2 }, '__proto__'];
+
+    d.insert(ids.concat('removed', new Date(3)).map(function (_id) { return { _id: _id }; }), function (err) {
+      assert.isNull(err);
+      d.remove({ _id: { $in: ['removed', new Date(3)] } }, { multi: true }, function (err, nb) {
+        assert.isNull(err);
+        nb.should.equal(2);
+        d.update({ _id: 0 }, { $set: { updated: true } }, {}, function (err) {
+          assert.isNull(err);
+
+          // The second load only sees what the first one kept when compacting
+          var reloaded = new Datastore({ filename: testDb });
+          reloaded.loadDatabase(function (err) {
+            assert.isNull(err);
+            reloaded.loadDatabase(function (err) {
+              assert.isNull(err);
+              assert.sameDeepMembers(reloaded.getAllData(), ids.map(function (_id) { return _id === 0 ? { _id: 0, updated: true } : { _id: _id }; }));
+              done();
+            });
+          });
+        });
+      });
+    });
+  });
+
+
   describe('Partial writes', function () {
     var appendFile = fs.appendFile
       , diskFull = new Error('ENOSPC: no space left on device')
