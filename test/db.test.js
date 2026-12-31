@@ -748,6 +748,31 @@ describe('Database', function () {
       });
     });
 
+    it('Undoing a remove also works when the query matches several values of an indexed array', function (done) {
+      d.ensureIndex({ fieldName: 'tags' }, function (err) {
+        assert.isNull(err);
+        d.update({ _id: '1' }, { $set: { tags: [1, 2, 3] } }, {}, function (err) {
+          assert.isNull(err);
+          breakDisk();
+          d.remove({ tags: { $gt: 0 } }, { multi: true }, function (err) {
+            err.should.equal(diskFull);
+            repairDisk();
+            d.find({ tags: 2 }, function (err, docs) {
+              assert.isNull(err);
+              assert.deepEqual(docs, [{ _id: '1', a: 1, tags: [1, 2, 3] }]);
+
+              // Used to fail with a unique constraint violation on _id
+              d.update({ tags: { $gt: 0 } }, { $set: { b: 1 } }, { multi: true }, function (err, nb) {
+                assert.isNull(err);
+                nb.should.equal(1);
+                done();
+              });
+            });
+          });
+        });
+      });
+    });
+
   });   // ==== End of 'Failed writes to the datafile' ==== //
 
 

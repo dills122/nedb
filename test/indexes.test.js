@@ -674,6 +674,17 @@ describe('Indexes', function () {
       assert.deepEqual(idx.getBetweenBounds({ $gt: 7 }), [ doc3, doc5 ]);
     });
 
+    it('A document whose array field has several values between the bounds is only returned once', function () {
+      var idx = new Index({ fieldName: 'tf' })
+        , doc1 = { tf: [1, 2, 3] }
+        , doc2 = { tf: 2 }
+        ;
+
+      idx.insert([doc1, doc2]);
+
+      idx.getBetweenBounds({ $gte: 1 }).should.deep.equal([doc1, doc2]);
+    });
+
   });   // ==== End of 'Get matching documents' ==== //
 
 
