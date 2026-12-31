@@ -780,6 +780,72 @@ describe('Database', function () {
       });
     });
 
+    it('An index whose creation could not be persisted is not kept, so that it can be created again', function (done) {
+      breakDisk();
+      d.ensureIndex({ fieldName: 'b', expireAfterSeconds: 3600 }, function (err) {
+        err.should.equal(diskFull);
+        assert.deepEqual(Object.keys(d.indexes).sort(), ['_id', 'a']);
+        assert.deepEqual(d.ttlIndexes, {});
+
+        repairDisk();
+        d.ensureIndex({ fieldName: 'b' }, function (err) {
+          assert.isNull(err);
+          var reloaded = new Datastore({ filename: testDb });
+          reloaded.loadDatabase(function (err) {
+            assert.isNull(err);
+            assert.deepEqual(Object.keys(reloaded.indexes).sort(), ['_id', 'a', 'b']);
+            done();
+          });
+        });
+      });
+    });
+
+    it('An index whose removal could not be persisted is kept, with the documents changed in the meantime', function (done) {
+      d.ensureIndex({ fieldName: 'b', sparse: true, expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        storage.appendFile = function (filename, data, encoding, callback) {
+          repairDisk();
+          // Leaves time for the insert below to change the documents in memory
+          setTimeout(function () { callback(diskFull); }, 20);
+        };
+        d.removeIndex('b', function (err) {
+          err.should.equal(diskFull);
+          d.indexes.b.sparse.should.equal(true);
+          d.ttlIndexes.b.should.equal(3600);
+          _.pluck(d.indexes.b.getMatching(5), '_id').should.deep.equal(['3']);
+          done();
+        });
+        d.insert({ _id: '3', a: 3, b: 5 });
+      });
+    });
+
+    it('If an index is removed and created again, failing to persist the removal does not undo the creation', function (done) {
+      breakDisk();
+      d.removeIndex('a', function (err) { err.should.equal(diskFull); });
+      repairDisk();
+      d.ensureIndex({ fieldName: 'a', unique: false }, function (err) {
+        assert.isNull(err);
+        d.indexes.a.unique.should.equal(false);
+        done();
+      });
+    });
+
+    it('An index created before the database is loaded is kept even if it could not be persisted, since the load does it', function (done) {
+      var filename = 'workspace/missing' + Date.now() + '/test.db'
+        , db = new Datastore({ filename: filename })
+        ;
+
+      db.ensureIndex({ fieldName: 'a', unique: true }, function (err) {
+        err.code.should.equal('ENOENT');
+        db.loadDatabase(function (err) {
+          assert.isNull(err);
+          db.indexes.a.unique.should.equal(true);
+          fs.readFileSync(filename, 'utf8').should.contain('"fieldName":"a"');
+          done();
+        });
+      });
+    });
+
   });   // ==== End of 'Failed writes to the datafile' ==== //
 
 
