@@ -719,10 +719,8 @@ describe('Database', function () {
     function failAppendAfterCreatingUniqueIndex () {
       storage.appendFile = function (filename, data, encoding, callback) {
         repairDisk();
-        d.ensureIndex({ fieldName: 'b', unique: true }, function (err) {
-          assert.isNull(err);
-          callback(diskFull);
-        });
+        d.ensureIndex({ fieldName: 'b', unique: true });
+        callback(diskFull);
       };
     }
 
@@ -2249,29 +2247,30 @@ describe('Database', function () {
 
         d.getAllData().length.should.equal(0);
 
-        d.ensureIndex({ fieldName: 'z' });
+        // Wait for the index to be written before replacing the datafile
+        d.ensureIndex({ fieldName: 'z' }, function () {
+          fs.writeFile(testDb, rawData, 'utf8', function () {
+            d.loadDatabase(function () {
+              var doc1 = _.find(d.getAllData(), function (doc) { return doc.z === "1"; })
+                , doc2 = _.find(d.getAllData(), function (doc) { return doc.z === "2"; })
+                , doc3 = _.find(d.getAllData(), function (doc) { return doc.z === "3"; })
+                ;
+
+              d.getAllData().length.should.equal(3);
+
+              d.indexes.z.tree.getNumberOfKeys().should.equal(3);
+              d.indexes.z.tree.search('1')[0].should.equal(doc1);
+              d.indexes.z.tree.search('2')[0].should.equal(doc2);
+              d.indexes.z.tree.search('3')[0].should.equal(doc3);
+
+              done();
+            });
+          });
+        });
         d.indexes.z.fieldName.should.equal('z');
         d.indexes.z.unique.should.equal(false);
         d.indexes.z.sparse.should.equal(false);
         d.indexes.z.tree.getNumberOfKeys().should.equal(0);
-
-        fs.writeFile(testDb, rawData, 'utf8', function () {
-          d.loadDatabase(function () {
-            var doc1 = _.find(d.getAllData(), function (doc) { return doc.z === "1"; })
-              , doc2 = _.find(d.getAllData(), function (doc) { return doc.z === "2"; })
-              , doc3 = _.find(d.getAllData(), function (doc) { return doc.z === "3"; })
-              ;
-
-            d.getAllData().length.should.equal(3);
-
-            d.indexes.z.tree.getNumberOfKeys().should.equal(3);
-            d.indexes.z.tree.search('1')[0].should.equal(doc1);
-            d.indexes.z.tree.search('2')[0].should.equal(doc2);
-            d.indexes.z.tree.search('3')[0].should.equal(doc3);
-
-            done();
-          });
-        });
       });
 
       it('Can initialize multiple indexes on a database load', function (done) {

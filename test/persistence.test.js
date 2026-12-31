@@ -309,6 +309,76 @@ describe('Persistence', function () {
   });
 
 
+  describe('Partial writes', function () {
+    var appendFile = fs.appendFile
+      , diskFull = new Error('ENOSPC: no space left on device')
+      ;
+
+    afterEach(function () { fs.appendFile = appendFile; });
+
+    // The next append writes part of its data then fails, the following ones work
+    function failNextAppendAfter (nbChars, delay) {
+      fs.appendFile = function (filename, data, options, callback) {
+        fs.appendFile = appendFile;
+        fs.appendFileSync(filename, data.substring(0, nbChars));
+        setTimeout(function () { callback(diskFull); }, delay || 0);
+      };
+    }
+
+    function checkReloadedIds (expected, done) {
+      var db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 });
+      db.loadDatabase(function (err) {
+        assert.isNull(err);
+        assert.deepEqual(_.pluck(db.getAllData(), '_id').sort(), expected);
+        done();
+      });
+    }
+
+    it('A line that was partially written does not corrupt the next one', function (done) {
+      failNextAppendAfter(8);
+      d.insert({ _id: 'failed' }, function (err) {
+        err.should.equal(diskFull);
+        d.insert({ _id: 'next' }, function (err) {
+          assert.isNull(err);
+          checkReloadedIds(['next'], done);
+        });
+      });
+    });
+
+    it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', function (done) {
+      failNextAppendAfter(20);   // First line and part of the second one
+      d.insert([{ _id: 'failed1' }, { _id: 'failed2' }], function (err) {
+        err.should.equal(diskFull);
+        checkReloadedIds([], done);
+      });
+    });
+
+    it('Undoing a failed index write does not affect documents inserted at the same time', function (done) {
+      failNextAppendAfter(8, 20);
+      d.ensureIndex({ fieldName: 'a' }, function (err) { err.should.equal(diskFull); });
+      d.insert({ _id: 'next' }, function (err) {
+        assert.isNull(err);
+        checkReloadedIds(['next'], done);
+      });
+    });
+
+    it('A load waits for the indexes that were set just before it to be written', function (done) {
+      fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'a', unique: false } }) + '\n', 'utf8');
+      fs.appendFile = function (filename, data, options, callback) {
+        setTimeout(function () { appendFile(filename, data, options, callback); }, 20);
+      };
+
+      var db = new Datastore({ filename: testDb, autoload: true, onload: function (err) {
+        assert.isNull(err);
+        db.indexes.a.unique.should.equal(true);
+        done();
+      } });
+      db.ensureIndex({ fieldName: 'a', unique: true });
+    });
+
+  });   // ==== End of 'Partial writes' ==== //
+
+
   describe('TTL indexes', function () {
     var appendFile = storage.appendFile
       , hour = 3600 * 1000
