@@ -724,9 +724,22 @@ The browser version and its minified counterpart are in the `browser-version/out
 
 If you specify a `filename`, the database will be persistent, and automatically select the best storage method available (IndexedDB, WebSQL or localStorage) depending on the browser. In most cases that means a lot of data can be stored, typically in hundreds of MB. **WARNING**: the storage system changed between v1.3 and v1.4 and is NOT back-compatible! Your application needs to resync client-side when you upgrade NeDB.
 
-NeDB is compatible with all major browsers: Chrome, Safari, Firefox, IE9+. Tests are in the `browser-version/test` directory (files `index.html` and `testPersistence.html`).
+If the browser cannot read or save the data, for example because the storage is full or blocked, the callback receives the error (without an `onload` handler, `autoload` throws it). As in the server version, a document whose insertion, update or removal could not be saved is still changed in the in-memory copy of the datastore, call `loadDatabase` to get back to what is actually saved.
+
+NeDB is compatible with all major browsers: Chrome, Safari, Firefox, IE9+. Tests are in the `browser-version/test` directory (files `index.html`, `testPersistence.html` and `testMultipleTabs.html`).
 
 If you fork and modify nedb, you can build the browser version from the sources, the build script is `browser-version/build.js`.
+
+### Using the same datastore in several tabs
+
+Several tabs or windows of the same origin can write to a datastore with the same `filename` at the same time: everything they insert, update or remove is saved, including while one of them is opening the datastore. This relies on the <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API" target="_blank">Web Locks API</a>. **It is not the case, and changes can be lost without any error**, in browsers which don't have this API, on pages not served over HTTPS (`localhost` is fine), or as long as a tab still runs an older version of NeDB.
+
+There is no synchronization beyond that. Every tab works on its own copy of the data, made when it opened the datastore, so:
+
+- A tab doesn't see the changes made by the others until it calls `loadDatabase` again.
+- If two tabs update the same document, the last one wins, for the whole document.
+- **Don't use `compactDatafile` or `setAutocompactionInterval`**. They replace the saved data by the copy of the tab, so all changes from other tabs it doesn't know about are lost. Call `loadDatabase` instead: it also compacts the data, and takes the changes of the other tabs into account.
+- Unique constraints are only checked against the copy of the tab. If two tabs insert the same value for a field with a unique constraint, both are saved and **the datastore cannot be loaded anymore** (`loadDatabase` returns a `uniqueViolated` error). Use unique constraints only if a single tab writes, or if values can't collide.
 
 ## Performance
 
