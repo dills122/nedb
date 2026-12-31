@@ -26,6 +26,13 @@ bower install @dills1220/nedb         # For the browser versions, which will be 
 
 Upgrading from 1.9.2 to 2.0.0 does not change the documented CommonJS callback API or the on-disk persistence format. The breaking change is the supported Node.js runtime floor.
 
+Upgrading from 2.0.0 to 2.1.0 is recommended for everyone, as it fixes several ways to lose data. The callback API and the persistence format do not change. What you may notice:
+
+- An insert, update, remove or index change that can't be written to the datafile is also undone in memory.
+- Documents which should have expired already but did not, because `expireAfterSeconds` was lost when the datafile was compacted, are removed by the first query that finds them. Calling `ensureIndex` again with `expireAfterSeconds` restores it on such datafiles.
+- The files in `browser-version/out` include all changes made since 2021. They need a browser which supports ES2015, so Internet Explorer can't run them anymore.
+- In browsers, storage errors are now given to your callbacks, and several tabs can write to the same datastore. See <a href="#using-the-same-datastore-in-several-tabs">what is supported</a>. This needs all open tabs to run 2.1.0 or newer.
+
 ## API
 
 It is a subset of MongoDB's API (the most used operations).
