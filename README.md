@@ -724,7 +724,7 @@ The browser version and its minified counterpart are in the `browser-version/out
 
 If you specify a `filename`, the database will be persistent, and automatically select the best storage method available (IndexedDB, WebSQL or localStorage) depending on the browser. In most cases that means a lot of data can be stored, typically in hundreds of MB. **WARNING**: the storage system changed between v1.3 and v1.4 and is NOT back-compatible! Your application needs to resync client-side when you upgrade NeDB.
 
-NeDB is compatible with all major browsers: Chrome, Safari, Firefox, IE9+. Tests are in the `browser-version/test` directory (files `index.html` and `testPersistence.html`).
+NeDB is compatible with all major browsers which support ES2015: Chrome, Edge, Safari and Firefox released since about 2017. Internet Explorer is not supported. Tests are in the `browser-version/test` directory (files `index.html` and `testPersistence.html`).
 
 If you fork and modify nedb, you can build the browser version from the sources, the build script is `browser-version/build.js`.
 
