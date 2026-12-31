@@ -343,6 +343,32 @@ describe('Model', function () {
       }).to.throw("You can't change a document's _id");
     });
 
+    it('Copies the values of modifiers instead of sharing them with the updated document', function () {
+      var obj = { arr: [], set: [], max: new Date(0), min: new Date(9000) }
+        , date = new Date(1000)
+        , nested = { a: 1 }
+        , modified = model.modify(obj, {
+            $set: { date: date, nested: nested }
+          , $push: { arr: nested, arr2: { $each: [nested] } }
+          , $addToSet: { set: nested }
+          , $max: { max: date, max2: date }
+          , $min: { min: date, min2: date }
+          })
+        ;
+
+      date.setTime(5000);
+      nested.a = 2;
+
+      assert.deepEqual(modified, {
+        arr: [{ a: 1 }], set: [{ a: 1 }], max: new Date(1000), min: new Date(1000)
+      , date: new Date(1000), nested: { a: 1 }, arr2: [{ a: 1 }], max2: new Date(1000), min2: new Date(1000)
+      });
+    });
+
+    it('Can still $pull with a regular expression', function () {
+      assert.deepEqual(model.modify({ a: ['abc', 'xyz'] }, { $pull: { a: /^a/ } }), { a: ['xyz'] });
+    });
+
     it('Throw an error if trying to use modify in a mixed copy+modify way', function () {
       var obj = { some: 'thing' }
         , updateQuery = { replace: 'me', $modify: 'metoo' };
