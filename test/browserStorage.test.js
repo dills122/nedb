@@ -367,6 +367,36 @@ describe('Browser storage', function () {
       });
     });
 
+    // ensureIndex and removeIndex write without waiting for a load to finish. They must not wait for each other forever
+    it('Indexes can be created and removed while the datastore is being loaded', function (done) {
+      var tab1 = new Datastore({ filename: 'd', autoload: true })
+        , tab2 = new Datastore({ filename: 'd' })
+        ;
+
+      async.series([
+        async.apply(tab1.ensureIndex.bind(tab1), { fieldName: 'a', unique: true })
+      , async.apply(tab1.insert.bind(tab1), { _id: '1', a: 1 })
+      , function (cb) {
+          async.parallel([
+            function (cb) { driver.duringRead = function () { tab2.ensureIndex({ fieldName: 'b' }, cb); }; }
+          , function (cb) { tab2.loadDatabase(cb); }
+          , function (cb) { tab2.ensureIndex({ fieldName: 'c' }, cb); }
+          , function (cb) { tab2.removeIndex('unknown', cb); }
+          ], function (err) { return cb(err); });
+        }
+      , async.apply(tab1.insert.bind(tab1), { _id: '2', a: 2 })
+      ], function (err) {
+        var reopened = new Datastore({ filename: 'd' });
+        assert.isNull(err);
+        reopened.loadDatabase(function (err) {
+          assert.isNull(err);
+          assert.sameMembers(Object.keys(reopened.indexes), ['_id', 'a', 'b', 'c']);
+          assert.equal(reopened.getAllData().length, 2);
+          done();
+        });
+      });
+    });
+
     it('Uses one lock per datastore', function (done) {
       storage.appendFile('d', 'a\n', 'utf8', function () {
         storage.appendFile('e', 'a\n', 'utf8', function () {

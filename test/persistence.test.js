@@ -309,6 +309,286 @@ describe('Persistence', function () {
   });
 
 
+  it('Documents are not lost or merged on reload whatever the type of their _id', function (done) {
+    var ids = ['7', 7, 0, '', false, new Date(1), new Date(2), { a: 1 }, { a: 2 }, '__proto__'];
+
+    d.insert(ids.concat('removed', new Date(3)).map(function (_id) { return { _id: _id }; }), function (err) {
+      assert.isNull(err);
+      d.remove({ _id: { $in: ['removed', new Date(3)] } }, { multi: true }, function (err, nb) {
+        assert.isNull(err);
+        nb.should.equal(2);
+        d.update({ _id: 0 }, { $set: { updated: true } }, {}, function (err) {
+          assert.isNull(err);
+
+          // The second load only sees what the first one kept when compacting
+          var reloaded = new Datastore({ filename: testDb });
+          reloaded.loadDatabase(function (err) {
+            assert.isNull(err);
+            reloaded.loadDatabase(function (err) {
+              assert.isNull(err);
+              assert.sameDeepMembers(reloaded.getAllData(), ids.map(function (_id) { return _id === 0 ? { _id: 0, updated: true } : { _id: _id }; }));
+              done();
+            });
+          });
+        });
+      });
+    });
+  });
+
+
+  describe('Partial writes', function () {
+    var appendFile = fs.appendFile
+      , diskFull = new Error('ENOSPC: no space left on device')
+      ;
+
+    afterEach(function () { fs.appendFile = appendFile; });
+
+    // The next append writes part of its data then fails, the following ones work
+    function failNextAppendAfter (nbChars, delay) {
+      fs.appendFile = function (filename, data, options, callback) {
+        fs.appendFile = appendFile;
+        fs.appendFileSync(filename, data.substring(0, nbChars));
+        setTimeout(function () { callback(diskFull); }, delay || 0);
+      };
+    }
+
+    function checkReloadedIds (expected, done) {
+      var db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 });
+      db.loadDatabase(function (err) {
+        assert.isNull(err);
+        assert.deepEqual(_.pluck(db.getAllData(), '_id').sort(), expected);
+        done();
+      });
+    }
+
+    it('A line that was partially written does not corrupt the next one', function (done) {
+      failNextAppendAfter(8);
+      d.insert({ _id: 'failed' }, function (err) {
+        err.should.equal(diskFull);
+        d.insert({ _id: 'next' }, function (err) {
+          assert.isNull(err);
+          checkReloadedIds(['next'], done);
+        });
+      });
+    });
+
+    it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', function (done) {
+      failNextAppendAfter(20);   // First line and part of the second one
+      d.insert([{ _id: 'failed1' }, { _id: 'failed2' }], function (err) {
+        err.should.equal(diskFull);
+        checkReloadedIds([], done);
+      });
+    });
+
+    it('Undoing a failed index write does not affect documents inserted at the same time', function (done) {
+      failNextAppendAfter(8, 20);
+      d.ensureIndex({ fieldName: 'a' }, function (err) { err.should.equal(diskFull); });
+      d.insert({ _id: 'next' }, function (err) {
+        assert.isNull(err);
+        checkReloadedIds(['next'], done);
+      });
+    });
+
+    it('A load waits for the indexes that were set just before it to be written', function (done) {
+      fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'a', unique: false } }) + '\n', 'utf8');
+      fs.appendFile = function (filename, data, options, callback) {
+        setTimeout(function () { appendFile(filename, data, options, callback); }, 20);
+      };
+
+      var db = new Datastore({ filename: testDb, autoload: true, onload: function (err) {
+        assert.isNull(err);
+        db.indexes.a.unique.should.equal(true);
+        done();
+      } });
+      db.ensureIndex({ fieldName: 'a', unique: true });
+    });
+
+  });   // ==== End of 'Partial writes' ==== //
+
+
+  describe('TTL indexes', function () {
+    var appendFile = storage.appendFile
+      , hour = 3600 * 1000
+      ;
+
+    afterEach(function () { storage.appendFile = appendFile; });
+
+    function load (cb) {
+      var db = new Datastore({ filename: testDb });
+      db.loadDatabase(function (err) {
+        assert.isNull(err);
+        cb(db);
+      });
+    }
+
+    function checkIds (db, expected, cb) {
+      db.find({}, function (err, docs) {
+        assert.isNull(err);
+        assert.deepEqual(_.pluck(docs, '_id').sort(), expected);
+        cb();
+      });
+    }
+
+    function writeDatafile (indexOptions) {
+      fs.writeFileSync(testDb, [
+        { _id: 'old', at: new Date(Date.now() - 2 * hour) }
+      , { _id: 'recent', at: new Date() }
+      , { $$indexCreated: indexOptions }
+      ].map(function (line) { return model.serialize(line) + '\n'; }).join(''), 'utf8');
+    }
+
+    it('Documents still expire after a reload', function (done) {
+      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'recent', at: new Date() }], function (err) {
+          assert.isNull(err);
+          load(function (db) { checkIds(db, ['recent'], done); });
+        });
+      });
+    });
+
+    it('Documents still expire after the datafile was compacted, even with a TTL of 0', function (done) {
+      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 0 }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'future', at: new Date(Date.now() + hour) }], function (err) {
+          assert.isNull(err);
+          // Loading compacts the datafile, so the second load only sees what compaction wrote
+          load(function () {
+            load(function (db) { checkIds(db, ['future'], done); });
+          });
+        });
+      });
+    });
+
+    it('A datafile whose index lost its TTL loads, and ensureIndex brings the TTL back without changing the index', function (done) {
+      writeDatafile({ fieldName: 'at', unique: true, sparse: false });
+
+      load(function (db) {
+        checkIds(db, ['old', 'recent'], function () {
+          db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+            assert.isNull(err);
+            checkIds(db, ['recent'], function () {
+              load(function (db) {
+                db.ttlIndexes.at.should.equal(3600);
+                db.indexes.at.unique.should.equal(true);
+                done();
+              });
+            });
+          });
+        });
+      });
+    });
+
+    it('ensureIndex does not change the TTL of an index that already has one', function (done) {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3 * 3600 });
+
+      load(function (db) {
+        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+          assert.isNull(err);
+          checkIds(db, ['old', 'recent'], done);
+        });
+      });
+    });
+
+    it('If the TTL added to an existing index can not be persisted, it is not applied', function (done) {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false });
+
+      load(function (db) {
+        storage.appendFile = function (filename, data, encoding, callback) { callback(new Error('ENOSPC')); };
+        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+          err.message.should.equal('ENOSPC');
+          checkIds(db, ['old', 'recent'], done);
+        });
+      });
+    });
+
+    it('A TTL set by ensureIndex before the load takes precedence over the one in the datafile', function (done) {
+      var db = new Datastore({ filename: testDb });
+
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 });
+      // The datafile can be read before this append reaches it
+      storage.appendFile = function (filename, data, encoding, callback) { callback(null); };
+      db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3 * 3600 });
+      db.loadDatabase(function (err) {
+        assert.isNull(err);
+        checkIds(db, ['old', 'recent'], done);
+      });
+    });
+
+    it('A TTL that JSON can not represent, such as Infinity, does not become an immediate expiry', function (done) {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: Infinity });
+
+      load(function (db) { checkIds(db, ['old', 'recent'], done); });
+    });
+
+    it('Removing a TTL index removes its TTL, which is not persisted if the index is created again without one', function (done) {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 });
+
+      load(function (db) {
+        db.removeIndex('at', function (err) {
+          assert.isNull(err);
+          db.ensureIndex({ fieldName: 'at' }, function (err) {
+            assert.isNull(err);
+            checkIds(db, ['old', 'recent'], function () {
+              load(function (db) { checkIds(db, ['old', 'recent'], done); });
+            });
+          });
+        });
+      });
+    });
+
+    it('An index that could not be created does not leave its TTL behind', function (done) {
+      var date = new Date(Date.now() - 2 * hour);
+
+      d.insert([{ _id: '1', at: date }, { _id: '2', at: date }], function (err) {
+        assert.isNull(err);
+        d.ensureIndex({ fieldName: 'at', unique: true, expireAfterSeconds: 3600 }, function (err) {
+          err.errorType.should.equal('uniqueViolated');
+          checkIds(d, ['1', '2'], done);
+        });
+      });
+    });
+
+    it('Calling ensureIndex on an existing index with a null expireAfterSeconds does not add a TTL', function (done) {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false });
+
+      load(function (db) {
+        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: null }, function (err) {
+          assert.isNull(err);
+          checkIds(db, ['old', 'recent'], done);
+        });
+      });
+    });
+
+    it('Documents expire if the TTL index is on a nested field', function (done) {
+      d.ensureIndex({ fieldName: 'nested.at', expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        d.insert([
+          { _id: 'old', nested: { at: new Date(Date.now() - 2 * hour) } }
+        , { _id: 'recent', nested: { at: new Date() } }
+        , { _id: 'array', nested: [{ at: new Date(Date.now() - 2 * hour) }] }
+        , { _id: 'null', nested: null }
+        , { _id: 'none' }
+        ], function (err) {
+          assert.isNull(err);
+          checkIds(d, ['array', 'none', 'null', 'recent'], done);
+        });
+      });
+    });
+
+    it('The _id index can not be given a TTL', function (done) {
+      d.insert({ _id: new Date(0) }, function (err) {
+        assert.isNull(err);
+        d.ensureIndex({ fieldName: '_id', expireAfterSeconds: 3600 }, function (err) {
+          assert.isNull(err);
+          checkIds(d, [new Date(0)], done);
+        });
+      });
+    });
+
+  });   // ==== End of 'TTL indexes' ==== //
+
+
   describe('Serialization hooks', function () {
     var as = function (s) { return "before_" + s + "_after"; }
       , bd = function (s) { return s.substring(7, s.length - 6); }
