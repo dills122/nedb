@@ -659,7 +659,7 @@ Note: the `_id` is automatically indexed with a unique constraint, no need to ca
 
 You can remove a previously created index with `datastore.removeIndex(fieldName, cb)`.
 
-If your datastore is persistent, the indexes you created are persisted in the datafile, when you load the database a second time they are automatically created for you. No need to remove any `ensureIndex` though, if it is called on a database that already has the index, nothing happens.
+If your datastore is persistent, the indexes you created are persisted in the datafile (including `expireAfterSeconds`), when you load the database a second time they are automatically created for you. No need to remove any `ensureIndex` though, if it is called on a database that already has the index, nothing happens. The only exception is that `expireAfterSeconds` is applied if the existing index doesn't have one: version 2.0.0 and earlier lost it when compacting the datafile, and calling `ensureIndex` again restores it. To change the `expireAfterSeconds` of an index, remove the index and create it again.
 
 ```javascript
 db.ensureIndex({ fieldName: "somefield" }, function (err) {
