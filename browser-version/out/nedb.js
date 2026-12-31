@@ -4386,9 +4386,47 @@ Datastore.prototype.resetIndexes = function (newData) {
 
 
 /**
+ * Get the options needed to recreate an existing index, as persisted in the datafile
+ * @param {String} fieldName
+ * @api private
+ */
+Datastore.prototype.getIndexOptions = function (fieldName) {
+  var options = { fieldName: fieldName, unique: this.indexes[fieldName].unique, sparse: this.indexes[fieldName].sparse };
+
+  if (this.ttlIndexes[fieldName] !== undefined) { options.expireAfterSeconds = this.ttlIndexes[fieldName]; }
+
+  return options;
+};
+
+
+/**
+ * Persist a change made to the indexes, and undo it in memory if it can't be written to the datafile
+ * Before the database is loaded nothing is undone: the write can fail because the directory of the datafile
+ * doesn't exist yet, and the load will create it and persist all indexes
+ * @param {Object} change
+ * @param {Function} undo
+ * @param {Function} callback Signature: err
+ *
+ * @api private
+ */
+Datastore.prototype._persistIndexChange = function (change, undo, callback) {
+  var self = this;
+
+  this.persistence.persistNewState([change], function (err) {
+    if (err) {
+      if (self.executor.ready) { undo(); }
+      return callback(err);
+    }
+    return callback(null);
+  });
+};
+
+
+/**
  * Ensure an index is kept for this field. Same parameters as lib/indexes
  * For now this function is synchronous, we need to test how much time it takes
  * We use an async API for consistency with the rest of the code
+ * If the index already exists nothing happens, except that expireAfterSeconds is applied if the index has no TTL yet
  * @param {String} options.fieldName
  * @param {Boolean} options.unique
  * @param {Boolean} options.sparse
@@ -4396,7 +4434,7 @@ Datastore.prototype.resetIndexes = function (newData) {
  * @param {Function} cb Optional callback, signature: err
  */
 Datastore.prototype.ensureIndex = function (options, cb) {
-  var err
+  var err, index, self = this
     , callback = cb || function () { };
 
   options = options || {};
@@ -4406,10 +4444,22 @@ Datastore.prototype.ensureIndex = function (options, cb) {
     err.missingFieldName = true;
     return callback(err);
   }
-  if (this.indexes[options.fieldName]) { return callback(null); }
+  index = this.indexes[options.fieldName];
+  if (index) {
+    // _id is managed internally and never persisted as an index, so it can't have a TTL
+    if (options.fieldName === '_id' || this.ttlIndexes[options.fieldName] !== undefined) { return callback(null); }
+    if (options.expireAfterSeconds === undefined || options.expireAfterSeconds === null) { return callback(null); }
 
-  this.indexes[options.fieldName] = new Index(options);
-  if (options.expireAfterSeconds !== undefined) { this.ttlIndexes[options.fieldName] = options.expireAfterSeconds; }   // With this implementation index creation is not necessary to ensure TTL but we stick with MongoDB's API here
+    // Versions up to 2.0.0 dropped the TTL from the datafile when compacting, this brings it back
+    this.ttlIndexes[options.fieldName] = options.expireAfterSeconds;
+    this._persistIndexChange({ $$indexCreated: this.getIndexOptions(options.fieldName) }, function () {
+      if (self.indexes[options.fieldName] === index) { delete self.ttlIndexes[options.fieldName]; }
+    }, callback);
+    return;
+  }
+
+  index = new Index(options);
+  this.indexes[options.fieldName] = index;
 
   try {
     this.indexes[options.fieldName].insert(this.getAllData());
@@ -4418,11 +4468,15 @@ Datastore.prototype.ensureIndex = function (options, cb) {
     return callback(e);
   }
 
+  if (options.expireAfterSeconds !== undefined) { this.ttlIndexes[options.fieldName] = options.expireAfterSeconds; }   // With this implementation index creation is not necessary to ensure TTL but we stick with MongoDB's API here
+
   // We may want to force all options to be persisted including defaults, not just the ones passed the index creation function
-  this.persistence.persistNewState([{ $$indexCreated: options }], function (err) {
-    if (err) { return callback(err); }
-    return callback(null);
-  });
+  this._persistIndexChange({ $$indexCreated: options }, function () {
+    if (self.indexes[options.fieldName] === index) {   // Otherwise it was already removed or replaced
+      delete self.indexes[options.fieldName];
+      delete self.ttlIndexes[options.fieldName];
+    }
+  }, callback);
 };
 
 
@@ -4432,14 +4486,23 @@ Datastore.prototype.ensureIndex = function (options, cb) {
  * @param {Function} cb Optional callback, signature: err
  */
 Datastore.prototype.removeIndex = function (fieldName, cb) {
-  var callback = cb || function () { };
+  var callback = cb || function () { }
+    , self = this
+    , index = this.indexes[fieldName]
+    , expireAfterSeconds = this.ttlIndexes[fieldName]
+    ;
 
   delete this.indexes[fieldName];
+  delete this.ttlIndexes[fieldName];
 
-  this.persistence.persistNewState([{ $$indexRemoved: fieldName }], function (err) {
-    if (err) { return callback(err); }
-    return callback(null);
-  });
+  this._persistIndexChange({ $$indexRemoved: fieldName }, function () {
+    if (!index || self.indexes[fieldName]) { return; }   // There was no index, or it was created again
+
+    // Documents may have changed since the index was removed. If they don't respect its unique constraint anymore it can't be restored
+    try { index.reset(self.getAllData()); } catch (e) { return; }
+    self.indexes[fieldName] = index;
+    if (expireAfterSeconds !== undefined) { self.ttlIndexes[fieldName] = expireAfterSeconds; }
+  }, callback);
 };
 
 
@@ -4590,7 +4653,8 @@ Datastore.prototype.getCandidates = function (query, dontExpireStaleDocs, callba
       docs.forEach(function (doc) {
         var valid = true;
         ttlIndexesFieldNames.forEach(function (i) {
-          if (doc[i] !== undefined && isDate(doc[i]) && Date.now() > doc[i].getTime() + self.ttlIndexes[i] * 1000) {
+          var date = model.getDotValue(doc, i);
+          if (isDate(date) && Date.now() > date.getTime() + self.ttlIndexes[i] * 1000) {
             valid = false;
           }
         });
@@ -4598,11 +4662,9 @@ Datastore.prototype.getCandidates = function (query, dontExpireStaleDocs, callba
       });
 
       async.eachSeries(expiredDocsIds, function (_id, cb) {
-        self._remove({ _id: _id }, {}, function (err) {
-          if (err) { return callback(err); }
-          return cb();
-        });
-      }, function (err) {
+        self._remove({ _id: _id }, {}, function (err) { return cb(err); });
+      }, function () {
+        // An error means that some expired documents couldn't be removed from the datafile. They are left out anyway, and the next query will try again
         return callback(null, validDocs);
       });
     }]);
@@ -4617,6 +4679,7 @@ Datastore.prototype.getCandidates = function (query, dontExpireStaleDocs, callba
  */
 Datastore.prototype._insert = function (newDoc, cb) {
   var callback = cb || function () { }
+    , self = this
     , preparedDoc
     ;
 
@@ -4628,7 +4691,10 @@ Datastore.prototype._insert = function (newDoc, cb) {
   }
 
   this.persistence.persistNewState(Array.isArray(preparedDoc) ? preparedDoc : [preparedDoc], function (err) {
-    if (err) { return callback(err); }
+    if (err) {
+      self.removeFromIndexes(preparedDoc);   // Not in the datafile, so can't stay in memory
+      return callback(err);
+    }
     return callback(null, model.deepCopy(preparedDoc));
   });
 };
@@ -4914,7 +4980,14 @@ Datastore.prototype._update = function (query, updateQuery, options, cb) {
         // Update the datafile
         var updatedDocs = _.map(modifications, 'newDoc');
         self.persistence.persistNewState(updatedDocs, function (err) {
-          if (err) { return callback(err); }
+          if (err) {
+            // The datafile still has the old docs, so put them back in memory
+            // This only throws if a unique index they violate was created during the write, in which case all indexes keep the new docs
+            try {
+              self.updateIndexes(modifications.map(function (m) { return { oldDoc: m.newDoc, newDoc: m.oldDoc }; }));
+            } catch (e) { }
+            return callback(err);
+          }
           if (!options.returnUpdatedDocs) {
             return callback(null, numReplaced);
           } else {
@@ -4945,7 +5018,7 @@ Datastore.prototype.update = function () {
  */
 Datastore.prototype._remove = function (query, options, cb) {
   var callback
-    , self = this, numRemoved = 0, removedDocs = [], multi
+    , self = this, numRemoved = 0, removedDocs = [], deletionMarkers = [], multi
     ;
 
   if (typeof options === 'function') { cb = options; options = {}; }
@@ -4959,14 +5032,20 @@ Datastore.prototype._remove = function (query, options, cb) {
       candidates.forEach(function (d) {
         if (model.match(d, query) && (multi || numRemoved === 0)) {
           numRemoved += 1;
-          removedDocs.push({ $$deleted: true, _id: d._id });
-          self.removeFromIndexes(d);
+          removedDocs.push(d);
+          deletionMarkers.push({ $$deleted: true, _id: d._id });
         }
       });
+      self.removeFromIndexes(removedDocs);   // Only once all docs were matched without error
     } catch (err) { return callback(err); }
 
-    self.persistence.persistNewState(removedDocs, function (err) {
-      if (err) { return callback(err); }
+    self.persistence.persistNewState(deletionMarkers, function (err) {
+      if (err) {
+        // The docs are still in the datafile, so put them back in memory
+        // This only throws if a unique index they violate was created during the write, in which case they stay out of all indexes
+        try { self.addToIndexes(removedDocs); } catch (e) { }
+        return callback(err);
+      }
       return callback(null, numRemoved);
     });
   });
@@ -5314,19 +5393,7 @@ Index.prototype.getMatching = function (value) {
   if (!Array.isArray(value)) {
     return self.tree.search(value);
   } else {
-    var _res = {}, res = [];
-
-    value.forEach(function (v) {
-      self.getMatching(v).forEach(function (doc) {
-        _res[doc._id] = doc;
-      });
-    });
-
-    Object.keys(_res).forEach(function (_id) {
-      res.push(_res[_id]);
-    });
-
-    return res;
+    return _.uniq(_.flatten(value.map(function (v) { return self.getMatching(v); })));
   }
 };
 
@@ -5338,7 +5405,8 @@ Index.prototype.getMatching = function (value) {
  * @return {Array of documents}
  */
 Index.prototype.getBetweenBounds = function (query) {
-  return this.tree.betweenBounds(query);
+  // A document is in the tree once for every value of an array field
+  return _.uniq(this.tree.betweenBounds(query));
 };
 
 
@@ -5488,10 +5556,11 @@ function deepCopy(obj, strictKeys) {
   if (typeof obj === 'boolean' ||
     typeof obj === 'number' ||
     typeof obj === 'string' ||
-    obj === null ||
-    (isDate(obj))) {
+    obj === null) {
     return obj;
   }
+
+  if (isDate(obj)) { return new Date(obj.getTime()); }
 
   if (Array.isArray(obj)) {
     res = [];
@@ -5617,6 +5686,7 @@ function compareThings(a, b, _compareStrings) {
  * The signature of modifier functions is as follows
  * Their structure is always the same: recursively follow the dot notation while creating
  * the nested documents if needed, then apply the "last step modifier"
+ * Values that are stored need to be copied, so that they aren't shared with the caller or between documents
  * @param {Object} obj The model to modify
  * @param {String} field Can contain dots, in that case that means we will set a subfield recursively
  * @param {Model} value
@@ -5626,7 +5696,7 @@ function compareThings(a, b, _compareStrings) {
  * Set a field to a new value
  */
 lastStepModifierFunctions.$set = function (obj, field, value) {
-  obj[field] = value;
+  obj[field] = deepCopy(value);
 };
 
 
@@ -5659,7 +5729,7 @@ lastStepModifierFunctions.$push = function (obj, field, value) {
     if (!Array.isArray(value.$each)) { throw new Error("$each requires an array value"); }
 
     value.$each.forEach(function (v) {
-      obj[field].push(v);
+      obj[field].push(deepCopy(v));
     });
 
     if (value.$slice === undefined || typeof value.$slice !== 'number') { return; }
@@ -5678,7 +5748,7 @@ lastStepModifierFunctions.$push = function (obj, field, value) {
       obj[field] = obj[field].slice(start, end);
     }
   } else {
-    obj[field].push(value);
+    obj[field].push(deepCopy(value));
   }
 };
 
@@ -5707,7 +5777,7 @@ lastStepModifierFunctions.$addToSet = function (obj, field, value) {
     obj[field].forEach(function (v) {
       if (compareThings(v, value) === 0) { addToSet = false; }
     });
-    if (addToSet) { obj[field].push(value); }
+    if (addToSet) { obj[field].push(deepCopy(value)); }
   }
 };
 
@@ -5767,9 +5837,9 @@ lastStepModifierFunctions.$inc = function (obj, field, value) {
  */
 lastStepModifierFunctions.$max = function (obj, field, value) {
   if (typeof obj[field] === 'undefined') {
-    obj[field] = value;
+    obj[field] = deepCopy(value);
   } else if (value > obj[field]) {
-    obj[field] = value;
+    obj[field] = deepCopy(value);
   }
 };
 
@@ -5778,9 +5848,9 @@ lastStepModifierFunctions.$max = function (obj, field, value) {
  */
 lastStepModifierFunctions.$min = function (obj, field, value) {
   if (typeof obj[field] === 'undefined') {
-    obj[field] = value;
+    obj[field] = deepCopy(value);
   } else if (value < obj[field]) {
-    obj[field] = value;
+    obj[field] = deepCopy(value);
   }
 };
 
@@ -5808,6 +5878,14 @@ Object.keys(lastStepModifierFunctions).forEach(function (modifier) {
 
 
 /**
+ * Tells whether two _ids are the same. Dates are compared by value since deepCopy copies them
+ */
+function isSameId(a, b) {
+  return a === b || (isDate(a) && isDate(b) && a.getTime() === b.getTime());
+}
+
+
+/**
  * Modify a DB object according to an update query
  */
 function modify(obj, updateQuery) {
@@ -5817,7 +5895,7 @@ function modify(obj, updateQuery) {
     , newDoc, modifiers
     ;
 
-  if (keys.indexOf('_id') !== -1 && updateQuery._id !== obj._id) { throw new Error("You cannot change a document's _id"); }
+  if (keys.indexOf('_id') !== -1 && !isSameId(updateQuery._id, obj._id)) { throw new Error("You cannot change a document's _id"); }
 
   if (dollarFirstChars.length !== 0 && dollarFirstChars.length !== firstChars.length) {
     throw new Error("You cannot mix modifiers and normal fields");
@@ -5852,7 +5930,7 @@ function modify(obj, updateQuery) {
   // Check result is valid and return it
   checkObject(newDoc);
 
-  if (obj._id !== newDoc._id) { throw new Error("You can't change a document's _id"); }
+  if (!isSameId(obj._id, newDoc._id)) { throw new Error("You can't change a document's _id"); }
   return newDoc;
 };
 
@@ -6224,6 +6302,7 @@ var storage = require('./storage')
   , model = require('./model')
   , customUtils = require('./customUtils')
   , Index = require('./indexes')
+  , Executor = require('./executor')
   ;
 
 
@@ -6240,6 +6319,11 @@ function Persistence (options) {
   this.inMemoryOnly = this.db.inMemoryOnly;
   this.filename = this.db.filename;
   this.corruptAlertThreshold = options.corruptAlertThreshold !== undefined ? options.corruptAlertThreshold : 0.1;
+
+  // Every read or write of the datafile goes through this queue. The executor of the datastore is not enough
+  // because ensureIndex and removeIndex don't use it, so they can write while another operation is running
+  this.fileQueue = new Executor();
+  this.fileQueue.ready = true;
 
   if (!this.inMemoryOnly && this.filename && this.filename.charAt(this.filename.length - 1) === '~') {
     throw new Error("The datafile name can't end with a ~, which is reserved for crash safe backup files");
@@ -6325,6 +6409,29 @@ Persistence.getNWAppFilename = function (appName, relativeFilename) {
 
 
 /**
+ * Get the contents the datafile should have to store the cached database, without any superfluous line
+ *
+ * @api private
+ */
+Persistence.prototype.serializeCachedDatabase = function () {
+  var toPersist = ''
+    , self = this
+    ;
+
+  this.db.getAllData().forEach(function (doc) {
+    toPersist += self.afterSerialization(model.serialize(doc)) + '\n';
+  });
+  Object.keys(this.db.indexes).forEach(function (fieldName) {
+    if (fieldName != "_id") {   // The special _id index is managed by datastore.js, the others need to be persisted
+      toPersist += self.afterSerialization(model.serialize({ $$indexCreated: self.db.getIndexOptions(fieldName) })) + '\n';
+    }
+  });
+
+  return toPersist;
+};
+
+
+/**
  * Persist cached database
  * This serves as a compaction function since the cache always contains only the number of documents in the collection
  * while the data file is append-only so it may grow larger
@@ -6332,26 +6439,16 @@ Persistence.getNWAppFilename = function (appName, relativeFilename) {
  */
 Persistence.prototype.persistCachedDatabase = function (cb) {
   var callback = cb || function () {}
-    , toPersist = ''
     , self = this
     ;
 
   if (this.inMemoryOnly) { return callback(null); }
 
-  this.db.getAllData().forEach(function (doc) {
-    toPersist += self.afterSerialization(model.serialize(doc)) + '\n';
-  });
-  Object.keys(this.db.indexes).forEach(function (fieldName) {
-    if (fieldName != "_id") {   // The special _id index is managed by datastore.js, the others need to be persisted
-      toPersist += self.afterSerialization(model.serialize({ $$indexCreated: { fieldName: fieldName, unique: self.db.indexes[fieldName].unique, sparse: self.db.indexes[fieldName].sparse }})) + '\n';
-    }
-  });
-
-  storage.crashSafeWriteFile(this.filename, toPersist, function (err) {
+  this.fileQueue.push({ this: storage, fn: storage.crashSafeWriteFile, arguments: [this.filename, this.serializeCachedDatabase(), function (err) {
     if (err) { return callback(err); }
     self.db.emit('compaction.done');
     return callback(null);
-  });
+  }] });
 };
 
 
@@ -6410,9 +6507,7 @@ Persistence.prototype.persistNewState = function (newDocs, cb) {
 
   if (toPersist.length === 0) { return callback(null); }
 
-  storage.appendFile(self.filename, toPersist, 'utf8', function (err) {
-    return callback(err);
-  });
+  self.fileQueue.push({ this: storage, fn: storage.appendFile, arguments: [self.filename, toPersist, 'utf8', callback] });
 };
 
 
@@ -6430,15 +6525,16 @@ Persistence.prototype.treatRawData = function (rawData) {
     ;
 
   for (i = 0; i < data.length; i += 1) {
-    var doc;
+    var doc, id;
 
     try {
       doc = model.deserialize(this.beforeDeserialization(data[i]));
-      if (doc._id) {
+      if (doc._id !== undefined) {
+        id = model.serialize({ _id: doc._id });   // Different _ids can be the same once converted to strings, e.g. 1 and '1'
         if (doc.$$deleted === true) {
-          delete dataById[doc._id];
+          delete dataById[id];
         } else {
-          dataById[doc._id] = doc;
+          dataById[id] = doc;
         }
       } else if (doc.$$indexCreated && doc.$$indexCreated.fieldName != undefined) {
         indexes[doc.$$indexCreated.fieldName] = doc.$$indexCreated;
@@ -6464,6 +6560,23 @@ Persistence.prototype.treatRawData = function (rawData) {
 
 
 /**
+ * Read the datafile, creating it if it doesn't exist
+ * @param {Function} cb Signature: err, rawData
+ *
+ * @api private
+ */
+Persistence.prototype.readDatafile = function (cb) {
+  var self = this;
+
+  Persistence.ensureDirectoryExists(path.dirname(self.filename), function (err) {
+    storage.ensureDatafileIntegrity(self.filename, function (err) {
+      storage.readFile(self.filename, 'utf8', cb);
+    });
+  });
+};
+
+
+/**
  * Load the database
  * 1) Create all indexes
  * 2) Insert all data
@@ -6483,48 +6596,56 @@ Persistence.prototype.loadDatabase = function (cb) {
   // In-memory only datastore
   if (self.inMemoryOnly) { return callback(null); }
 
-  // What another browser tab appends between the read and the rewrite would be lost, so keep the lock during both
-  storage.withLock(self.filename,
+  // What is appended between the read and the rewrite would be lost. The queue prevents it for this datastore and the lock for
+  // other browser tabs. Appends also take the lock from within the queue, doing it the other way round here would be a deadlock
+  self.fileQueue.push({ this: storage, fn: storage.withLock, arguments: [self.filename,
     function (cb) {
-      Persistence.ensureDirectoryExists(path.dirname(self.filename), function (err) {
-        storage.ensureDatafileIntegrity(self.filename, function (err) {
-          storage.readFile(self.filename, 'utf8', function (err, rawData) {
-            if (err) { return cb(err); }
+      self.readDatafile(function (err, rawData) {
+        if (err) { return cb(err); }
 
-            try {
-              var treatedData = self.treatRawData(rawData);
-            } catch (e) {
-              return cb(e);
-            }
+        try {
+          var treatedData = self.treatRawData(rawData);
+        } catch (e) {
+          return cb(e);
+        }
 
-            // Recreate all indexes in the datafile
-            Object.keys(treatedData.indexes).forEach(function (key) {
-              self.db.indexes[key] = new Index(treatedData.indexes[key]);
-            });
+        // Recreate all indexes in the datafile
+        Object.keys(treatedData.indexes).forEach(function (key) {
+          var expireAfterSeconds = treatedData.indexes[key].expireAfterSeconds;
 
-            // Fill cached database (i.e. all indexes) with data
-            try {
-              self.db.resetIndexes(treatedData.data);
-            } catch (e) {
-              self.db.resetIndexes();   // Rollback any index which didn't fail
-              return cb(e);
-            }
-
-            try {
-              self.db.persistence.persistCachedDatabase(cb);
-            } catch (e) {   // The lock must be released even if the afterSerialization hook throws
-              return cb(e);
-            }
-          });
+          // If the index is already in memory, ensureIndex was called before this load and its TTL is the most recent one
+          // null is what JSON makes of Infinity and NaN, restoring it would expire documents right away
+          if (!self.db.indexes[key] && expireAfterSeconds !== undefined && expireAfterSeconds !== null) {
+            self.db.ttlIndexes[key] = expireAfterSeconds;
+          }
+          self.db.indexes[key] = new Index(treatedData.indexes[key]);
         });
+
+        // Fill cached database (i.e. all indexes) with data
+        try {
+          self.db.resetIndexes(treatedData.data);
+        } catch (e) {
+          self.db.resetIndexes();   // Rollback any index which didn't fail
+          return cb(e);
+        }
+
+        try {
+          var toPersist = self.serializeCachedDatabase();
+        } catch (e) {   // The lock must be released even if the afterSerialization hook throws
+          return cb(e);
+        }
+
+        // Not persistCachedDatabase, which would wait for the queue, i.e. for this load to finish
+        storage.crashSafeWriteFile(self.filename, toPersist, cb);
       });
     }
   , function (err) {
        if (err) { return callback(err); }
 
+       self.db.emit('compaction.done');
        self.db.executor.processBuffer();
        return callback(null);
-     });
+     }] });
 };
 
 
@@ -6532,7 +6653,7 @@ Persistence.prototype.loadDatabase = function (cb) {
 module.exports = Persistence;
 
 }).call(this)}).call(this,require('_process'))
-},{"./customUtils":64,"./indexes":67,"./model":68,"./storage":70,"_process":55,"path":53}],70:[function(require,module,exports){
+},{"./customUtils":64,"./executor":66,"./indexes":67,"./model":68,"./storage":70,"_process":55,"path":53}],70:[function(require,module,exports){
 /**
  * Way data is stored for this database
  * For a Node.js/Node Webkit database it's the file system
