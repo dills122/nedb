@@ -121,6 +121,8 @@ Keep in mind that compaction takes a bit of time (not too much: 130ms for 50k re
 
 Compaction will also immediately remove any documents whose data line has become corrupted, assuming that the total percentage of all corrupted documents in that database still falls below the specified `corruptAlertThreshold` option's value.
 
+If an insert, update, remove, `ensureIndex` or `removeIndex` can't be written to the datafile (e.g. the disk is full), its callback gets the error and the change is also undone in memory. Queries keep working: expired documents (see `expireAfterSeconds`) that can't be removed from the datafile are left out of the results, and removed by a later query.
+
 Durability works similarly to major databases: compaction forces the OS to physically flush data to disk, while appends to the data file do not (the OS is responsible for flushing the data). That guarantees that a server crash can never cause complete data loss, while preserving performance. The worst that can happen is a crash between two syncs, causing a loss of all data between the two syncs. Usually syncs are 30 seconds appart so that's at most 30 seconds of data. <a href="http://oldblog.antirez.com/post/redis-persistence-demystified.html" target="_blank">This post by Antirez on Redis persistence</a> explains this in more details, NeDB being very close to Redis AOF persistence with `appendfsync` option set to `no`.
 
 ### Inserting documents
@@ -657,7 +659,7 @@ Note: the `_id` is automatically indexed with a unique constraint, no need to ca
 
 You can remove a previously created index with `datastore.removeIndex(fieldName, cb)`.
 
-If your datastore is persistent, the indexes you created are persisted in the datafile, when you load the database a second time they are automatically created for you. No need to remove any `ensureIndex` though, if it is called on a database that already has the index, nothing happens.
+If your datastore is persistent, the indexes you created are persisted in the datafile (including `expireAfterSeconds`), when you load the database a second time they are automatically created for you. No need to remove any `ensureIndex` though, if it is called on a database that already has the index, nothing happens. The only exception is that `expireAfterSeconds` is applied if the existing index doesn't have one: version 2.0.0 and earlier lost it when compacting the datafile, and calling `ensureIndex` again restores it. To change the `expireAfterSeconds` of an index, remove the index and create it again.
 
 ```javascript
 db.ensureIndex({ fieldName: "somefield" }, function (err) {
@@ -724,7 +726,7 @@ The browser version and its minified counterpart are in the `browser-version/out
 
 If you specify a `filename`, the database will be persistent, and automatically select the best storage method available (IndexedDB, WebSQL or localStorage) depending on the browser. In most cases that means a lot of data can be stored, typically in hundreds of MB. **WARNING**: the storage system changed between v1.3 and v1.4 and is NOT back-compatible! Your application needs to resync client-side when you upgrade NeDB.
 
-If the browser cannot read or save the data, for example because the storage is full or blocked, the callback receives the error (without an `onload` handler, `autoload` throws it). As in the server version, a document whose insertion, update or removal could not be saved is still changed in the in-memory copy of the datastore, call `loadDatabase` to get back to what is actually saved.
+If the browser cannot read or save the data, for example because the storage is full or blocked, the callback receives the error (without an `onload` handler, `autoload` throws it). As in the server version, changes that could not be saved are also undone in memory.
 
 NeDB is compatible with all major browsers which support ES2015: Chrome, Edge, Safari and Firefox released since about 2017. Internet Explorer is not supported. Tests are in the `browser-version/test` directory (files `index.html`, `testPersistence.html` and `testMultipleTabs.html`).
 

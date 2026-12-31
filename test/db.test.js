@@ -8,6 +8,7 @@ var should = require('chai').should()
   , model = require('../lib/model')
   , Datastore = require('../lib/datastore')
   , Persistence = require('../lib/persistence')
+  , storage = require('../lib/storage')
   ;
 
 
@@ -284,7 +285,7 @@ describe('Database', function () {
           insertedDoc.hello.should.equal('world');
           assert.isDefined(insertedDoc.createdAt);
           assert.isDefined(insertedDoc.updatedAt);
-          insertedDoc.createdAt.should.equal(insertedDoc.updatedAt);
+          insertedDoc.createdAt.getTime().should.equal(insertedDoc.updatedAt.getTime());
           assert.isDefined(insertedDoc._id);
           Object.keys(insertedDoc).length.should.equal(4);
           assert.isAtLeast(insertedDoc.createdAt.getTime(), beginning);
@@ -639,6 +640,238 @@ describe('Database', function () {
   });   // ==== End of '#getCandidates' ==== //
 
 
+  describe('Failed writes to the datafile', function () {
+    var appendFile = storage.appendFile
+      , diskFull = new Error('ENOSPC: no space left on device')
+      ;
+
+    function breakDisk () {
+      storage.appendFile = function (filename, data, encoding, callback) { callback(diskFull); };
+    }
+
+    function repairDisk () { storage.appendFile = appendFile; }
+
+    beforeEach(function (done) {
+      d.ensureIndex({ fieldName: 'a', unique: true }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: '1', a: 1 }, { _id: '2', a: 2 }], done);
+      });
+    });
+
+    afterEach(repairDisk);
+
+    // Check the data through both the _id index and the secondary index, then on a fresh load of the datafile
+    function checkNothingChanged (done) {
+      var expected = [{ _id: '1', a: 1 }, { _id: '2', a: 2 }];
+
+      repairDisk();
+      d.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+        assert.isNull(err);
+        assert.deepEqual(docs, expected);
+
+        d.find({ a: { $gte: 0 } }, function (err, docs) {
+          assert.isNull(err);
+          assert.deepEqual(docs, expected);
+
+          var reloaded = new Datastore({ filename: testDb, autoload: true });
+          reloaded.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+            assert.isNull(err);
+            assert.deepEqual(docs, expected);
+            done();
+          });
+        });
+      });
+    }
+
+    it('An insert that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.insert({ _id: 'ghost', a: 3 }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('A batch insert that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.insert([{ _id: 'ghost1', a: 3 }, { _id: 'ghost2', a: 4 }], function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('An update that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.update({}, { $inc: { a: 1 } }, { multi: true }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    it('A remove that could not be persisted is rolled back in memory', function (done) {
+      breakDisk();
+      d.remove({}, { multi: true }, function (err) {
+        err.should.equal(diskFull);
+        checkNothingChanged(done);
+      });
+    });
+
+    // ensureIndex is synchronous, so it can add a constraint that the previous state violates while a write is pending
+    function failAppendAfterCreatingUniqueIndex () {
+      storage.appendFile = function (filename, data, encoding, callback) {
+        repairDisk();
+        d.ensureIndex({ fieldName: 'b', unique: true });
+        callback(diskFull);
+      };
+    }
+
+    it('The write error is still returned if a unique index created meanwhile prevents undoing a remove', function (done) {
+      d.update({}, { $set: { b: 1 } }, { multi: true }, function (err) {
+        assert.isNull(err);
+        failAppendAfterCreatingUniqueIndex();
+        d.remove({ _id: '2' }, {}, function (err) {
+          err.should.equal(diskFull);
+          done();
+        });
+      });
+    });
+
+    it('The write error is still returned if a unique index created meanwhile prevents undoing an update', function (done) {
+      d.update({}, { $set: { b: 1 } }, { multi: true }, function (err) {
+        assert.isNull(err);
+        failAppendAfterCreatingUniqueIndex();
+        d.update({ _id: '2' }, { $set: { b: 2 } }, {}, function (err) {
+          err.should.equal(diskFull);
+          done();
+        });
+      });
+    });
+
+    it('Undoing a remove also works when the query matches several values of an indexed array', function (done) {
+      d.ensureIndex({ fieldName: 'tags' }, function (err) {
+        assert.isNull(err);
+        d.update({ _id: '1' }, { $set: { tags: [1, 2, 3] } }, {}, function (err) {
+          assert.isNull(err);
+          breakDisk();
+          d.remove({ tags: { $gt: 0 } }, { multi: true }, function (err) {
+            err.should.equal(diskFull);
+            repairDisk();
+            d.find({ tags: 2 }, function (err, docs) {
+              assert.isNull(err);
+              assert.deepEqual(docs, [{ _id: '1', a: 1, tags: [1, 2, 3] }]);
+
+              // Used to fail with a unique constraint violation on _id
+              d.update({ tags: { $gt: 0 } }, { $set: { b: 1 } }, { multi: true }, function (err, nb) {
+                assert.isNull(err);
+                nb.should.equal(1);
+                done();
+              });
+            });
+          });
+        });
+      });
+    });
+
+    it('If the query of a remove throws on a document, the ones matched before it stay in memory', function (done) {
+      var calls = 0;
+
+      d.remove({ $where: function () { calls += 1; if (calls === 2) { throw new Error('boom'); } return true; } }, { multi: true }, function (err) {
+        err.message.should.equal('boom');
+        checkNothingChanged(done);
+      });
+    });
+
+    it('An index whose creation could not be persisted is not kept, so that it can be created again', function (done) {
+      breakDisk();
+      d.ensureIndex({ fieldName: 'b', expireAfterSeconds: 3600 }, function (err) {
+        err.should.equal(diskFull);
+        assert.deepEqual(Object.keys(d.indexes).sort(), ['_id', 'a']);
+        assert.deepEqual(d.ttlIndexes, {});
+
+        repairDisk();
+        d.ensureIndex({ fieldName: 'b' }, function (err) {
+          assert.isNull(err);
+          var reloaded = new Datastore({ filename: testDb });
+          reloaded.loadDatabase(function (err) {
+            assert.isNull(err);
+            assert.deepEqual(Object.keys(reloaded.indexes).sort(), ['_id', 'a', 'b']);
+            done();
+          });
+        });
+      });
+    });
+
+    it('An index whose removal could not be persisted is kept, with the documents changed in the meantime', function (done) {
+      d.ensureIndex({ fieldName: 'b', sparse: true, expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        storage.appendFile = function (filename, data, encoding, callback) {
+          repairDisk();
+          // Leaves time for the insert below to change the documents in memory
+          setTimeout(function () { callback(diskFull); }, 20);
+        };
+        d.removeIndex('b', function (err) {
+          err.should.equal(diskFull);
+          d.indexes.b.sparse.should.equal(true);
+          d.ttlIndexes.b.should.equal(3600);
+          _.pluck(d.indexes.b.getMatching(5), '_id').should.deep.equal(['3']);
+          done();
+        });
+        d.insert({ _id: '3', a: 3, b: 5 });
+      });
+    });
+
+    it('If an index is removed and created again, failing to persist the removal does not undo the creation', function (done) {
+      breakDisk();
+      d.removeIndex('a', function (err) { err.should.equal(diskFull); });
+      repairDisk();
+      d.ensureIndex({ fieldName: 'a', unique: false }, function (err) {
+        assert.isNull(err);
+        d.indexes.a.unique.should.equal(false);
+        done();
+      });
+    });
+
+    it('An index created before the database is loaded is kept even if it could not be persisted, since the load does it', function (done) {
+      var filename = 'workspace/missing' + Date.now() + '/test.db'
+        , db = new Datastore({ filename: filename })
+        ;
+
+      db.ensureIndex({ fieldName: 'a', unique: true }, function (err) {
+        err.code.should.equal('ENOENT');
+        db.loadDatabase(function (err) {
+          assert.isNull(err);
+          db.indexes.a.unique.should.equal(true);
+          fs.readFileSync(filename, 'utf8').should.contain('"fieldName":"a"');
+          done();
+        });
+      });
+    });
+
+    it('Expired documents that can not be removed from the datafile are left out of the results without failing the query', function (done) {
+      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
+        assert.isNull(err);
+        d.insert([{ _id: '3', a: 3, at: new Date(0) }, { _id: '4', a: 4, at: new Date(0) }], function (err) {
+          assert.isNull(err);
+          breakDisk();
+          d.find({}).sort({ _id: 1 }).exec(function (err, docs) {
+            assert.isNull(err);
+            assert.deepEqual(_.pluck(docs, '_id'), ['1', '2']);
+            d.getAllData().length.should.equal(4);
+
+            // They are removed by the next query that finds them once the disk works again
+            repairDisk();
+            d.find({}, function (err, docs) {
+              assert.isNull(err);
+              docs.length.should.equal(2);
+              checkNothingChanged(done);
+            });
+          });
+        });
+      });
+    });
+
+  });   // ==== End of 'Failed writes to the datafile' ==== //
+
+
   describe('Find', function () {
 
     it('Can find all documents if an empty query is used', function (done) {
@@ -951,6 +1184,63 @@ describe('Database', function () {
       });
     });
 
+    it('Changing a date in a returned document does not change the stored one', function (done) {
+      d.ensureIndex({ fieldName: 'at' }, function (err) {
+        assert.isNull(err);
+        d.insert({ _id: 'x', at: new Date(0) }, function (err, inserted) {
+          assert.isNull(err);
+          inserted.at.setFullYear(2099);
+
+          d.findOne({ _id: 'x' }, function (err, found) {
+            assert.isNull(err);
+            found.at.getTime().should.equal(0);
+            found.at.setFullYear(2099);
+
+            // Projections go through a different code path
+            d.findOne({ _id: 'x' }, { at: 1 }, function (err, projected) {
+              assert.isNull(err);
+              projected.at.getTime().should.equal(0);
+              projected.at.setFullYear(2099);
+
+              d.update({ _id: 'x' }, { $set: { b: 1 } }, { returnUpdatedDocs: true }, function (err, nb, updated) {
+                assert.isNull(err);
+                updated.at.getTime().should.equal(0);
+                updated.at.setFullYear(2099);
+
+                d.find({ at: new Date(0) }, function (err, docs) {
+                  assert.isNull(err);
+                  assert.deepEqual(docs, [{ _id: 'x', at: new Date(0), b: 1 }]);
+                  done();
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+
+    it('Documents are removed from date indexes when they are updated or removed', function (done) {
+      d.ensureIndex({ fieldName: 'at' }, function (err) {
+        assert.isNull(err);
+        // Same date for two documents, so that removal relies on the document reference and not only on the key
+        d.insert([{ _id: 'x', at: new Date(0) }, { _id: 'y', at: new Date(0) }, { _id: 'z', at: [new Date(0), new Date(1)] }], function (err) {
+          assert.isNull(err);
+          d.update({ _id: 'x' }, { $set: { at: new Date(5) } }, {}, function (err) {
+            assert.isNull(err);
+            _.pluck(d.indexes.at.getMatching(new Date(0)), '_id').sort().should.deep.equal(['y', 'z']);
+            _.pluck(d.indexes.at.getMatching(new Date(5)), '_id').should.deep.equal(['x']);
+
+            d.remove({}, { multi: true }, function (err, nb) {
+              assert.isNull(err);
+              nb.should.equal(3);
+              d.indexes.at.getAll().length.should.equal(0);
+              done();
+            });
+          });
+        });
+      });
+    });
+
   });   // ==== End of 'Find' ==== //
 
   describe('Count', function () {
@@ -1094,7 +1384,7 @@ describe('Database', function () {
               docs.length.should.equal(1);
               Object.keys(docs[0]).length.should.equal(4);
               docs[0]._id.should.equal(insertedDoc._id);
-              docs[0].createdAt.should.equal(insertedDoc.createdAt);
+              docs[0].createdAt.getTime().should.equal(insertedDoc.createdAt.getTime());
               docs[0].hello.should.equal('mars');
               assert.isAbove(docs[0].updatedAt.getTime() - beginning, 99);   // updatedAt modified
               assert.isAtLeast(docs[0].updatedAt.getTime(), step1);
@@ -2046,29 +2336,30 @@ describe('Database', function () {
 
         d.getAllData().length.should.equal(0);
 
-        d.ensureIndex({ fieldName: 'z' });
+        // Wait for the index to be written before replacing the datafile
+        d.ensureIndex({ fieldName: 'z' }, function () {
+          fs.writeFile(testDb, rawData, 'utf8', function () {
+            d.loadDatabase(function () {
+              var doc1 = _.find(d.getAllData(), function (doc) { return doc.z === "1"; })
+                , doc2 = _.find(d.getAllData(), function (doc) { return doc.z === "2"; })
+                , doc3 = _.find(d.getAllData(), function (doc) { return doc.z === "3"; })
+                ;
+
+              d.getAllData().length.should.equal(3);
+
+              d.indexes.z.tree.getNumberOfKeys().should.equal(3);
+              d.indexes.z.tree.search('1')[0].should.equal(doc1);
+              d.indexes.z.tree.search('2')[0].should.equal(doc2);
+              d.indexes.z.tree.search('3')[0].should.equal(doc3);
+
+              done();
+            });
+          });
+        });
         d.indexes.z.fieldName.should.equal('z');
         d.indexes.z.unique.should.equal(false);
         d.indexes.z.sparse.should.equal(false);
         d.indexes.z.tree.getNumberOfKeys().should.equal(0);
-
-        fs.writeFile(testDb, rawData, 'utf8', function () {
-          d.loadDatabase(function () {
-            var doc1 = _.find(d.getAllData(), function (doc) { return doc.z === "1"; })
-              , doc2 = _.find(d.getAllData(), function (doc) { return doc.z === "2"; })
-              , doc3 = _.find(d.getAllData(), function (doc) { return doc.z === "3"; })
-              ;
-
-            d.getAllData().length.should.equal(3);
-
-            d.indexes.z.tree.getNumberOfKeys().should.equal(3);
-            d.indexes.z.tree.search('1')[0].should.equal(doc1);
-            d.indexes.z.tree.search('2')[0].should.equal(doc2);
-            d.indexes.z.tree.search('3')[0].should.equal(doc3);
-
-            done();
-          });
-        });
       });
 
       it('Can initialize multiple indexes on a database load', function (done) {

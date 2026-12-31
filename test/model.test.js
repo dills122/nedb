@@ -283,6 +283,18 @@ describe('Model', function () {
       assert.deepEqual(b, { a: 4, nested: { yes: 1 }, array: [{}, { yes: true }, {}] });
     });
 
+    it('Should copy dates instead of sharing them with the original', function () {
+      var a = { date: new Date(1000), nested: { dates: [new Date(2000)] } }
+        , b = model.deepCopy(a)
+      ;
+
+      b.date.setTime(0);
+      b.nested.dates[0].setTime(0);
+
+      a.date.getTime().should.equal(1000);
+      a.nested.dates[0].getTime().should.equal(2000);
+    });
+
   });   // ==== End of 'Deep copying' ==== //
 
 
@@ -315,6 +327,46 @@ describe('Model', function () {
 
       updateQuery._id = 'keepit';
       model.modify(obj, updateQuery);   // No error thrown
+    });
+
+    it('Compares date _ids by value when checking that the _id did not change', function () {
+      var obj = { _id: new Date(1000), some: 'thing' };
+
+      model.modify(obj, { $set: { some: 'other' } }).some.should.equal('other');
+      model.modify(obj, { _id: new Date(1000), some: 'other' }).some.should.equal('other');
+
+      expect(function () {
+        model.modify(obj, { _id: new Date(1001), some: 'other' });
+      }).to.throw("You cannot change a document's _id");
+      expect(function () {
+        model.modify(obj, { $set: { _id: new Date(1001) } });
+      }).to.throw("You can't change a document's _id");
+    });
+
+    it('Copies the values of modifiers instead of sharing them with the updated document', function () {
+      var obj = { arr: [], set: [], max: new Date(0), min: new Date(9000) }
+        , date = new Date(1000)
+        , nested = { a: 1 }
+        , modified = model.modify(obj, {
+            $set: { date: date, nested: nested }
+          , $push: { arr: nested, arr2: { $each: [nested] } }
+          , $addToSet: { set: nested }
+          , $max: { max: date, max2: date }
+          , $min: { min: date, min2: date }
+          })
+        ;
+
+      date.setTime(5000);
+      nested.a = 2;
+
+      assert.deepEqual(modified, {
+        arr: [{ a: 1 }], set: [{ a: 1 }], max: new Date(1000), min: new Date(1000)
+      , date: new Date(1000), nested: { a: 1 }, arr2: [{ a: 1 }], max2: new Date(1000), min2: new Date(1000)
+      });
+    });
+
+    it('Can still $pull with a regular expression', function () {
+      assert.deepEqual(model.modify({ a: ['abc', 'xyz'] }, { $pull: { a: /^a/ } }), { a: ['xyz'] });
     });
 
     it('Throw an error if trying to use modify in a mixed copy+modify way', function () {
