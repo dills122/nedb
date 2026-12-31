@@ -66,11 +66,11 @@ child_process.exec('npm install', { cwd: __dirname }, function (err, stdout, std
   , function (cb) {
     console.log("Browserifying the code");
 
-    var b = browserify()
+    var b = browserify({ standalone: 'Nedb' })
       , srcPath = path.join(__dirname, 'src/lib/datastore.js');
 
     b.add(srcPath);
-    b.bundle({ standalone: 'Nedb' }, function (err, out) {
+    b.bundle(function (err, out) {
       if (err) { return cb(err); }
       fs.writeFile(path.join(__dirname, 'out/nedb.js'), out, 'utf8', function (err) {
         if (err) {
@@ -84,7 +84,8 @@ child_process.exec('npm install', { cwd: __dirname }, function (err, stdout, std
   , function (out, cb) {
       console.log("Creating the minified version");
 
-      var compressedCode = uglify.minify(out, { fromString: true });
+      var compressedCode = uglify.minify(out.toString());
+      if (compressedCode.error) { return cb(compressedCode.error); }   // Returned, not thrown
       fs.writeFile(path.join(__dirname, 'out/nedb.min.js'), compressedCode.code, 'utf8', cb);
   }
   ], function (err) {

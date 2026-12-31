@@ -726,7 +726,7 @@ If you specify a `filename`, the database will be persistent, and automatically 
 
 If the browser cannot read or save the data, for example because the storage is full or blocked, the callback receives the error (without an `onload` handler, `autoload` throws it). As in the server version, a document whose insertion, update or removal could not be saved is still changed in the in-memory copy of the datastore, call `loadDatabase` to get back to what is actually saved.
 
-NeDB is compatible with all major browsers: Chrome, Safari, Firefox, IE9+. Tests are in the `browser-version/test` directory (files `index.html`, `testPersistence.html` and `testMultipleTabs.html`).
+NeDB is compatible with all major browsers which support ES2015: Chrome, Edge, Safari and Firefox released since about 2017. Internet Explorer is not supported. Tests are in the `browser-version/test` directory (files `index.html`, `testPersistence.html` and `testMultipleTabs.html`).
 
 If you fork and modify nedb, you can build the browser version from the sources, the build script is `browser-version/build.js`.
 
