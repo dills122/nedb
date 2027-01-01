@@ -1152,6 +1152,24 @@ describe('Database', function () {
         }
       })
 
+      it('A confirmed expiry is kept if the index is removed after it and that fails', async function () {
+        await d.ensureIndexAsync({ fieldName: 'b' })
+        failAppends(false, true)
+        assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.removeIndexAsync('b')), [null, diskFull])
+        assert.deepEqual(d.ttlIndexes, { b: 3600 })
+        await checkReloaded()
+      })
+
+      it('Creating and removing an index without waiting succeeds even if nothing can be written', async function () {
+        const contents = fs.readFileSync(testDb, 'utf8')
+        breakDisk()
+        assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')), [null, null])
+        repairDisk()
+        assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')), [null, null])
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+      })
+
       it('If an index is removed twice and only the first time fails, it is removed', async function () {
         failAppends(true)
         assert.deepEqual(await outcomes(d.removeIndexAsync('a'), d.removeIndexAsync('a')), [diskFull, null])
@@ -1203,8 +1221,9 @@ describe('Database', function () {
         fs.rmSync('workspace/missing', { recursive: true, force: true })
         try {
           const db = new Datastore({ filename })
-          const error = await db.ensureIndexAsync(uniqueB).catch(e => e)
-          assert.equal(error.code, 'ENOENT')
+          const errors = await outcomes(db.ensureIndexAsync(uniqueB), db.ensureIndexAsync(uniqueB), db.removeIndexAsync('c'))
+          assert.deepEqual(errors.map(e => e.code), ['ENOENT', 'ENOENT', 'ENOENT'])
+          assert.equal(db._unsavedIndexes.size, 0)
           await db.loadDatabaseAsync()
           assert.equal(db.indexes.b.unique, true)
           assert.include(fs.readFileSync(filename, 'utf8'), '"fieldName":"b"')
@@ -1266,6 +1285,18 @@ describe('Database', function () {
         }
       })
 
+      it('ensureIndex succeeds if the index is saved, even if an expiry it was given meanwhile is not', async function () {
+        let others
+        storage.appendFileAsync = async (...args) => {
+          others = outcomes(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.ensureIndexAsync({ fieldName: 'b' }))
+          failAppends(true)
+          await appendFileAsync(...args)
+        }
+        await d.ensureIndexAsync({ fieldName: 'b' })
+        assert.deepEqual(await others, [diskFull, null])
+        await checkReloaded()
+      })
+
       it('If an expiry can not be saved, ensureIndex only fails for the calls which ask for one', async function () {
         await d.ensureIndexAsync({ fieldName: 'b' })
         failAppends(true)
@@ -1307,13 +1338,33 @@ describe('Database', function () {
           await checkReloaded()
         })
 
-        it('An index that waited to be removed is not in the file anymore, so it does not come back if its removal fails', async function () {
+        it('An index that waited to be removed is not in the file anymore, so its removal does not have to be written', async function () {
           await d.ensureIndexAsync({ ...uniqueB, sparse: true })
           failAppends(false, true)
           assert.deepEqual(await outcomes(
             d.compactDatafileAsync(), d.insertAsync(duplicates), d.removeIndexAsync('b')
-          ), [null, null, diskFull])
+          ), [null, null, null])
           assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+          await checkReloaded()
+        })
+
+        it('A removal succeeds if the compaction has replaced the index, even if the new one is removed too and that fails', async function () {
+          breakDisk()
+          const removal = onceCompacted(() => d.removeIndexAsync('a'))
+          assert.deepEqual(await outcomes(
+            d.compactDatafileAsync(), d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'a' }), removal
+          ), [null, null, null, diskFull])
+          repairDisk()
+          assert.equal(d.indexes.a.unique, false)
+          await checkReloaded()
+        })
+
+        it('The creation of an index that the compaction saved succeeds, even if an expiry it was given since can not be saved', async function () {
+          breakDisk()
+          const expiry = onceCompacted(() => d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }))
+          assert.deepEqual(await outcomes(d.compactDatafileAsync(), d.ensureIndexAsync({ fieldName: 'b' }), expiry), [null, null, diskFull])
+          repairDisk()
+          assert.deepEqual(d._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false })
           await checkReloaded()
         })
 

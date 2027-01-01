@@ -283,6 +283,29 @@ describe('Persistence', function () {
     assert.deepEqual(indexes, { d: { fieldName: 'd' } })
   })
 
+  it('A list of fields in $$indexCreated is the path to one field, as in our versions up to 2.1.0', async function () {
+    const index = fieldName => ({ $$indexCreated: { fieldName, unique: true } })
+    const documents = [{ _id: 1, a: { b: 1 }, b: 1 }, { _id: 2, a: { b: 1 }, b: 1 }]
+    const load = async lines => {
+      fs.writeFileSync(testDb, lines.map(line => model.serialize(line) + '\n').join(''))
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    const db = await load([index(['b']), index(['a', 'b']), documents[0]])
+    assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'a.b'])
+    assert.deepEqual(db.indexes['a.b'].getMatching(1), [documents[0]])
+    for (const doc of [{ b: 1 }, { a: { b: 1 } }]) {
+      assert.equal((await db.insertAsync(doc).catch(e => e)).errorType, 'uniqueViolated')
+    }
+
+    // These versions also wrote a list when such an index was removed
+    const removed = await load([index(['b']), index(['b', 'a']), index('a.b'), { $$indexRemoved: ['b'] }, { $$indexRemoved: ['b', 'a'] }, documents[0]])
+    assert.deepEqual(Object.keys(removed.indexes), ['_id', 'a.b'])
+    await load([index(['a', 'b']), { $$indexRemoved: ['a', 'b'] }, ...documents])
+  })
+
   it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options (with stream)', function (done) {
     const now = new Date()
     const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
@@ -1455,6 +1478,20 @@ describe('Persistence', function () {
       await checkIds(d, ['array', 'none', 'null', 'recent'])
     })
 
+    it('An expiry of null is not written, and the index does not wait for it', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), '{"$$indexCreated":{"fieldName":"at"}}\n')
+      assert.equal(d._unsavedIndexes.size, 0)
+    })
+
+    it('ensureIndex while loading does not remove the TTL which the datafile has', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
+      const db = new Datastore({ filename: testDb })
+      await Promise.all([db.loadDatabaseAsync(), db.ensureIndexAsync({ fieldName: 'at' })])
+      await checkIds(db, ['recent'])
+      assert.equal((await load()).ttlIndexes.at, 3600)
+    })
+
     it('The _id index can not be given a TTL', async function () {
       await d.insertAsync({ _id: new Date(0) })
       await d.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 3600 })
@@ -1608,6 +1645,17 @@ describe('Persistence', function () {
           })
         })
       })
+    })
+
+    it('Check that an index change that fails afterwards does not stay around', async () => {
+      await d.dropDatabaseAsync()
+      const { appendFileAsync } = storage
+      storage.appendFileAsync = async () => { throw new Error('ENOSPC') }
+      try {
+        await assertRejects(d.removeIndexAsync('a'), 'ENOSPC')
+        await assertRejects(d.ensureIndexAsync({ fieldName: 'a' }), 'ENOSPC')
+      } finally { storage.appendFileAsync = appendFileAsync }
+      assert.equal(d._unsavedIndexes.size, 0)
     })
 
     it('Check that an index created meanwhile is not kept', async () => {

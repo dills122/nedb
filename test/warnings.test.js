@@ -95,6 +95,7 @@ describe('Warnings', function () {
 
         const persistent = new Datastore({ filename: broken })
         await persistent.loadDatabaseAsync()
+        await persistent.ensureIndexAsync({ fieldName: 'a' })
         fs.rmSync(broken)
         fs.mkdirSync(broken)
         persistent.removeIndex('a')
@@ -181,6 +182,7 @@ describe('Warnings', function () {
     }
     await db.loadDatabaseAsync()
     await db.insertAsync({ _id: 'a' })
+    await db.ensureIndexAsync({ fieldName: 'f' })
     const badQuery = { $or: 'a' }
     await assertOnlyError(db, 'insert', { _id: 'a' })
     await assertOnlyError(db, 'ensureIndex', {})
