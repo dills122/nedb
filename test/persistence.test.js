@@ -1981,6 +1981,22 @@ describe('Persistence', function () {
       assert.deepEqual(warnings, [])
     })
 
+    it('Zero bytes which a hook ignores do not hide that lines are gone', async function () {
+      const text = toFile([single, ...batchDocs].map(doc => ['$$batch', [doc]]), base64.afterSerialization)
+      const lines = text.match(/.*\n/g)
+      for (const [first, next, docs] of [
+        [2, 4, [single, batchDocs[1], batchDocs[2]]], // In front of a check line
+        [2, 5, [single, batchDocs[1], batchDocs[2]]], // In front of a document
+        [0, 6, [batchDocs[2]]]
+      ]) {
+        const nbZeros = lines.slice(first, next).join('').length
+        const damaged = [...lines.slice(0, first), '\0'.repeat(nbZeros), ...lines.slice(next)].join('')
+        const { docs: loaded, warnings } = await load(damaged, base64)
+        assert.deepEqual(loaded, docs)
+        assert.deepEqual(warnings.map(({ type, count, lines }) => ({ type, count, lines })), [{ type: 'damaged', count: 1, lines: [first + 1] }])
+      }
+    })
+
     it('If damage brings back a value which is unique, the error says so', async function () {
       const db = (await load('')).db
       await db.ensureIndexAsync({ fieldName: 'mail', unique: true })
