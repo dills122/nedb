@@ -21,7 +21,7 @@ Primary areas:
   - `datastore.js`, `cursor.js`, `model.js`: the public API, queries, and updates
   - `persistence.js`, `storage.js`, `lines.js`: what is in the datafile, access to it, and splitting it into lines
   - `executor.js`: runs all operations one at a time, in the order they were called
-  - `indexes.js`, `tree.js`: the indexes, and the only place which uses `sorted-btree`
+  - `indexes.js`, `tree.js`: the indexes, and the only place which uses `tree-of-bee`
   - `warnings.js`: reports problems which have no callback or promise to go to. Their messages never contain document contents
   - `utils.js`, `customUtils.js`: small helpers
 - `browser-version/lib/`: the files which replace `storage.js` (`storage.browser.js`, `storage.react-native.js`) and

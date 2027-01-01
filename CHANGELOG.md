@@ -14,6 +14,12 @@
 
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 
+### Improved
+
+- The sorted tree of the indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
+  With 100,000 documents, inserting, updating and removing take less than half the time, and `findOne` about a third less.
+  Searching for ranges takes as long as before. `nedb.min.js` is about 5 KB larger when compressed with gzip.
+
 ## [3.0.0]
 
 This version is built on [@seald-io/nedb](https://github.com/seald/nedb) 4.1.2 (84b6fc9). Their history is in
