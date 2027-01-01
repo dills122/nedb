@@ -49,6 +49,9 @@
   failed could be there after loading, together with later ones.
 - If loading again can read the datafile but not rewrite it, the next save rewrites it. Before, that save was added to a file which could
   still have an index that loading had left out, and then it couldn't be loaded anymore.
+- An index on a field such as `constructor` or `toString` works. Before, `ensureIndex` did nothing for it, so `unique` wasn't
+  enforced. So if your data already has duplicates there, `ensureIndex` with `unique` fails now. An index on `__proto__`, which no
+  document has, is refused with an error.
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 - A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
