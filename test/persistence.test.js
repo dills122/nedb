@@ -2516,6 +2516,27 @@ describe('Persistence', function () {
         assert.deepEqual(Object.keys((await load()).db.indexes), ['_id', 'a'])
       })
 
+      it('What was asked for before loading also counts for the loads after that one', async function () {
+        failCopies()
+        const index = '{"$$indexCreated":{"fieldName":"a","sparse":true}}\n{"$$indexCreated":{"fieldName":"b"}}\n'
+        fs.writeFileSync(testDb, damaged + index)
+        const db = new Datastore({ filename: testDb })
+        db.on('warning', () => {})
+        await db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 3600 })
+        await db.removeIndexAsync('b')
+        const check = db => {
+          assert.deepEqual(Object.keys(db.indexes), ['_id', 'a'])
+          assert.deepEqual(db._getIndexOptions('a'), { fieldName: 'a', unique: false, sparse: false, expireAfterSeconds: 3600 })
+        }
+        for (let i = 0; i < 2; i += 1) {
+          await db.loadDatabaseAsync()
+          check(db)
+        }
+        storage.copyFileAsync = copyFileAsync
+        await db.loadDatabaseAsync()
+        for (const loaded of [db, (await load()).db]) check(loaded)
+      })
+
       it('If the datafile is moved away, the next save writes everything to a new one', async function () {
         failCopies()
         const { db } = await load(damaged)
