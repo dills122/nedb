@@ -880,6 +880,9 @@ to matter to you. If you use an older version, also see
   the file is in the folder `nedb-data` in the data folder of your app, which is
   `~/.config/<app>` on Linux, `~/Library/Application Support/<app>` on macOS and
   `%LOCALAPPDATA%\<app>` on Windows.
+- **Bluebird's `promisifyAll` throws an error** for a datastore, since functions
+  ending in `Async` exist now. Remove it, and use these. `updateAsync` gives you an
+  object instead of a number.
 - Some error messages have other words. `errorType` is the same.
 
 #### Indexes

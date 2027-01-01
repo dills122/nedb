@@ -21,6 +21,7 @@ Calls:
   functions of the datastore itself.
 - `setAutocompactionInterval` throws an error if you leave out the interval. Before, that meant 5 seconds.
 - The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
+- `Promise.promisifyAll(db)` of Bluebird throws an error, since functions ending in `Async` exist now. Use these instead.
 - Some error messages have other words. `errorType` is the same.
 
 Indexes:
