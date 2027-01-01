@@ -313,7 +313,7 @@ describe('Random programs', function () {
     const sides = []
     for (let i = 0; i < 2; i += 1) {
       const db = new Datastore({ filename: testDb, corruptAlertThreshold: 1 })
-      const side = { db, name: 'ab'[i], isChanged: false, isWarned: false, expectedWarnings: 0, warnings: 0 }
+      const side = { db, name: 'ab'[i], isChanged: false, hasSeenChange: false, isWarned: false, expectedWarnings: 0, warnings: 0 }
       db.on('warning', ({ type }) => { if (type === 'changed-elsewhere') side.warnings += 1 })
       await db.loadDatabaseAsync()
       sides.push(side)
@@ -367,20 +367,23 @@ describe('Random programs', function () {
         unsure.clear()
         confirm(db.getAllData().map(({ _id }) => _id), db)
         if (hadContents) side.expectedWarnings += 1
-        Object.assign(side, { isChanged: false, isWarned: false })
+        Object.assign(side, { isChanged: false, hasSeenChange: false, isWarned: false })
         return
       }
       if (err) {
-        // Both use the same temporary file, so a rewrite is also refused if the other one has written the same meanwhile
-        const canBeRefused = side.isChanged || side.isDisturbed
+        // Both use the same temporary file, so a rewrite is also refused if the other one has written the same meanwhile. And what a
+        // failed save has seen counts until the next load, also if the other one has removed it again
+        const canBeRefused = side.isChanged || side.isDisturbed || side.hasSeenChange
         assert.isTrue(err.code === 'EIO' || (err.errorType === 'datafileChanged' && canBeRefused), `${operation}: ${err.stack}`)
         assert.notEqual(operation, 'load')
-        if (err.code === 'EIO') for (const id of ids) unsure.add(id)
+        if (err.code !== 'EIO') return
+        for (const id of ids) unsure.add(id)
+        side.hasSeenChange = side.hasSeenChange || isDifferent
         return
       }
       confirm(ids, db)
       if (operation === 'compact') assert.isTrue(!side.isChanged || side.found === '', 'The compaction should have been refused')
-      if (!isSave) Object.assign(side, { isChanged: false, isWarned: false })
+      if (!isSave) Object.assign(side, { isChanged: false, hasSeenChange: false, isWarned: false })
       else if (side.isChanged && !side.isWarned) {
         side.isWarned = true
         side.expectedWarnings += 1
