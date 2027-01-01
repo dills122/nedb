@@ -1,1207 +1,3517 @@
-var should = require('chai').should()
-  , assert = require('chai').assert
-  , testDb = 'workspace/test.db'
-  , fs = require('fs')
-  , path = require('path')
-  , _ = require('underscore')
-  , async = require('async')
-  , model = require('../lib/model')
-  , customUtils = require('../lib/customUtils')
-  , Datastore = require('../lib/datastore')
-  , Persistence = require('../lib/persistence')
-  , storage = require('../lib/storage')
-  , child_process = require('child_process')
-;
+/* eslint-env mocha */
+const chai = require('chai')
+const testDb = 'workspace/test.db'
+const fs = require('fs')
+const { apply, assertRejects, waterfall } = require('./utils.test.js')
+const model = require('../lib/model')
+const Datastore = require('../lib/datastore')
+const Index = require('../lib/indexes')
+const Persistence = require('../lib/persistence')
+const storage = require('../lib/storage')
+const { execFile, fork, spawnSync } = require('child_process')
+const { callbackify } = require('util')
+const { existsCallback, wait } = require('./utils.test')
+const { ensureFileDoesntExistAsync } = require('../lib/storage')
+const Readable = require('stream').Readable
 
+const { assert } = chai
+chai.should()
 
 describe('Persistence', function () {
-  var d;
+  let d
 
   beforeEach(function (done) {
-    d = new Datastore({ filename: testDb });
-    d.filename.should.equal(testDb);
-    d.inMemoryOnly.should.equal(false);
+    d = new Datastore({ filename: testDb })
+    d.filename.should.equal(testDb)
+    d.inMemoryOnly.should.equal(false)
 
-    async.waterfall([
+    waterfall([
       function (cb) {
-        Persistence.ensureDirectoryExists(path.dirname(testDb), function () {
-          fs.exists(testDb, function (exists) {
-            if (exists) {
-              fs.unlink(testDb, cb);
-            } else { return cb(); }
-          });
-        });
+        callbackify((filename) => Persistence.ensureParentDirectoryExistsAsync(filename))(testDb, function () {
+          fs.access(testDb, fs.constants.FS_OK, function (err) {
+            if (!err) {
+              fs.unlink(testDb, cb)
+            } else { return cb() }
+          })
+        })
+      },
+      function (cb) {
+        d.loadDatabase(function (err) {
+          assert.isNull(err)
+          d.getAllData().length.should.equal(0)
+          return cb()
+        })
       }
-    , function (cb) {
-  d.loadDatabase(function (err) {
-    assert.isNull(err);
-    d.getAllData().length.should.equal(0);
-    return cb();
-  });
+    ], done)
+  })
+
+  it('Every line represents a document', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '3', nested: { today: now } })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(3)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+    assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+    assert.deepStrictEqual(treatedData[2], { _id: '3', nested: { today: now } })
+  })
+
+  it('Every line represents a document (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '3', nested: { today: now } })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(3)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+      assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+      assert.deepStrictEqual(treatedData[2], { _id: '3', nested: { today: now } })
+      done()
+    })
+  })
+
+  it('Badly formatted lines have no impact on the treated data', async function () {
+    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      'garbage\n' +
+      model.serialize({ _id: '3', nested: { today: now } })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+    assert.deepStrictEqual(treatedData[1], { _id: '3', nested: { today: now } })
+  })
+
+  it('Badly formatted lines have no impact on the treated data (with stream)', function (done) {
+    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      'garbage\n' +
+      model.serialize({ _id: '3', nested: { today: now } })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+      assert.deepStrictEqual(treatedData[1], { _id: '3', nested: { today: now } })
+      done()
+    })
+  })
+
+  it('Well formatted lines that have no _id are not included in the data', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ nested: { today: now } })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+    assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+  })
+
+  it('Well formatted lines that have no _id are not included in the data (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ nested: { today: now } })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+      assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+      done()
+    })
+  })
+
+  it('If two lines concern the same doc (= same _id), the last one is the good version', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '1', nested: { today: now } })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', nested: { today: now } })
+    assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+  })
+
+  it('If two lines concern the same doc (= same _id), the last one is the good version (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '1', nested: { today: now } })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', nested: { today: now } })
+      assert.deepStrictEqual(treatedData[1], { _id: '2', hello: 'world' })
+      done()
+    })
+  })
+
+  it('If a doc contains $$deleted: true, that means we need to remove it from the data', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '1', $$deleted: true }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '2', hello: 'world' })
+    assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+  })
+
+  it('If a doc contains $$deleted: true, that means we need to remove it from the data (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', hello: 'world' }) + '\n' +
+      model.serialize({ _id: '1', $$deleted: true }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '2', hello: 'world' })
+      assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+      done()
+    })
+  })
+
+  it('If a doc contains $$deleted: true, no error is thrown if the doc wasnt in the list before', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', $$deleted: true }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+    assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+  })
+
+  it('If a doc contains $$deleted: true, no error is thrown if the doc wasnt in the list before (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ _id: '2', $$deleted: true }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const stream = new Readable()
+
+    stream.push(rawData)
+    stream.push(null)
+
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+      assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+      done()
+    })
+  })
+
+  it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options', async function () {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ $$indexCreated: { fieldName: 'test', unique: true } }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const treatedData = (await d.persistence.treatRawData(rawData)).data
+    const indexes = (await d.persistence.treatRawData(rawData)).indexes
+
+    Object.keys(indexes).length.should.equal(1)
+    assert.deepStrictEqual(indexes.test, { fieldName: 'test', unique: true })
+
+    treatedData.sort(function (a, b) { return a._id - b._id })
+    treatedData.length.should.equal(2)
+    assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+    assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+  })
+
+  it('An index can also be removed by a list of its fields in any order, as written by @seald-io/nedb 4.1.2', async function () {
+    const lines = [
+      { $$indexCreated: { fieldName: 'a,b', unique: true } },
+      { $$indexCreated: { fieldName: 'c' } },
+      { $$indexCreated: { fieldName: 'd' } },
+      { $$indexRemoved: ['b', 'a'] },
+      { $$indexRemoved: ['c'] }
+    ]
+    const { indexes } = await d.persistence.treatRawData(lines.map(line => model.serialize(line) + '\n').join(''))
+    assert.deepEqual(indexes, { d: { fieldName: 'd' } })
+  })
+
+  describe('Lists of fields, as our versions up to 2.1.0 wrote them', function () {
+    const created = (fieldName, options) => ({ $$indexCreated: { fieldName, ...options } })
+    const unique = { unique: true }
+    const sparse = { sparse: true }
+    const sparseUnique = { unique: true, sparse: true }
+
+    const load = async (...lines) => {
+      fs.writeFileSync(testDb, lines.map(line => model.serialize(line) + '\n').join(''))
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
     }
-    ], done);
-  });
 
-  it('Every line represents a document', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ _id: "2", hello: 'world' }) + '\n' +
-    model.serialize({ _id: "3", nested: { today: now } })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+    it('A list in $$indexCreated is the path to one field', async function () {
+      const doc = { _id: 1, a: { b: 1 }, b: 1 }
+      const db = await load(created(['b'], unique), created(['a', 'b'], unique), doc)
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'a.b'])
+      assert.deepEqual(db.indexes['a.b'].getMatching(1), [doc])
+      for (const duplicate of [{ b: 1 }, { a: { b: 1 } }]) {
+        assert.equal((await db.insertAsync(duplicate).catch(e => e)).errorType, 'uniqueViolated')
+      }
+    })
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(3);
-    _.isEqual(treatedData[0], { _id: "1", a: 2, ages: [1, 5, 12] }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "2", hello: 'world' }).should.equal(true);
-    _.isEqual(treatedData[2], { _id: "3", nested: { today: now } }).should.equal(true);
-  });
+    it('The same list in $$indexRemoved removes that index', async function () {
+      const db = await load(
+        created(['b'], unique), created(['b', 'a'], unique), created('a.b', unique), { $$indexRemoved: ['b'] }, { $$indexRemoved: ['b', 'a'] }
+      )
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'a.b'])
 
-  it('Badly formatted lines have no impact on the treated data', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    'garbage\n' +
-    model.serialize({ _id: "3", nested: { today: now } })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+      // Nothing was unique anymore when the second document was inserted
+      await load(created(['a', 'b'], unique), { $$indexRemoved: ['a', 'b'] }, { _id: 1, a: { b: 1 } }, { _id: 2, a: { b: 1 } })
+    })
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "1", a: 2, ages: [1, 5, 12] }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "3", nested: { today: now } }).should.equal(true);
-  });
+    it('A list in another order does not remove an index, since it is another path', async function () {
+      const both = await load(created(['a', 'b'], unique), created(['b', 'a'], unique), { $$indexRemoved: ['b', 'a'] })
+      assert.deepEqual(Object.keys(both.indexes), ['_id', 'a.b'])
+      assert.equal(both.indexes['a.b'].unique, true)
 
-  it('Well formatted lines that have no _id are not included in the data', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ _id: "2", hello: 'world' }) + '\n' +
-    model.serialize({ nested: { today: now } })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+      const one = await load(created(['a', 'b'], unique), { $$indexRemoved: ['b', 'a'] })
+      assert.deepEqual(Object.keys(one.indexes), ['_id', 'a.b'])
+    })
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "1", a: 2, ages: [1, 5, 12] }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "2", hello: 'world' }).should.equal(true);
-  });
+    it('Two indexes on the same path become one, which refuses the same documents', async function () {
+      for (const [first, second, expected] of [
+        [unique, {}, { unique: true, sparse: false }],
+        [sparseUnique, {}, { unique: true, sparse: true }],
+        [sparseUnique, unique, { unique: true, sparse: false }],
+        [sparseUnique, sparseUnique, { unique: true, sparse: true }],
+        [unique, sparse, { unique: true, sparse: false }],
+        [sparse, {}, { unique: false, sparse: false }],
+        [sparse, sparse, { unique: false, sparse: true }]
+      ]) {
+        for (const lines of [
+          [created('a.b', first), created(['a', 'b'], second)], [created('a.b', second), created(['a', 'b'], first)],
+          [created(['a', 'b'], first), created('a.b', second)], [created(['a', 'b'], second), created('a.b', first)]
+        ]) {
+          const db = await load(...lines)
+          assert.deepEqual(Object.keys(db.indexes), ['_id', 'a.b'])
+          assert.deepEqual(db._getIndexOptions('a.b'), { fieldName: 'a.b', ...expected }, JSON.stringify(lines))
+        }
+      }
+    })
 
-  it('If two lines concern the same doc (= same _id), the last one is the good version', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ _id: "2", hello: 'world' }) + '\n' +
-    model.serialize({ _id: "1", nested: { today: now } })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+    it('Only the expiry which worked in these versions is kept, so that loading does not delete more documents', async function () {
+      const expires = { expireAfterSeconds: 60 }
+      const doc = { _id: 1, a: { b: new Date(Date.now() - 3600 * 1000) }, b: new Date() }
+      for (const lines of [
+        [created(['a', 'b'], expires)], [created('a.b'), created(['a', 'b'], expires)], [created(['a', 'b'], expires), created('a.b')]
+      ]) {
+        const db = await load(...lines, doc)
+        assert.deepEqual(db.ttlIndexes, {})
+        assert.deepEqual(await db.findAsync({}), [doc])
+      }
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "1", nested: { today: now } }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "2", hello: 'world' }).should.equal(true);
-  });
+      assert.deepEqual((await load(created(['b'], expires))).ttlIndexes, { b: 60 })
+      for (const lines of [
+        [created('a.b', expires), created(['a', 'b'])],
+        [created(['a', 'b'], { expireAfterSeconds: 1 }), created('a.b', expires)],
+        [created('a.b', expires), created(['a', 'b'], { expireAfterSeconds: 1 })]
+      ]) assert.deepEqual((await load(...lines)).ttlIndexes, { 'a.b': 60 })
+    })
+  })
 
-  it('If a doc contains $$deleted: true, that means we need to remove it from the data', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ _id: "2", hello: 'world' }) + '\n' +
-    model.serialize({ _id: "1", $$deleted: true }) + '\n' +
-    model.serialize({ _id: "3", today: now })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+  it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options (with stream)', function (done) {
+    const now = new Date()
+    const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
+      model.serialize({ $$indexCreated: { fieldName: 'test', unique: true } }) + '\n' +
+      model.serialize({ _id: '3', today: now })
+    const stream = new Readable()
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "2", hello: 'world' }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "3", today: now }).should.equal(true);
-  });
+    stream.push(rawData)
+    stream.push(null)
 
-  it('If a doc contains $$deleted: true, no error is thrown if the doc wasnt in the list before', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ _id: "2", $$deleted: true }) + '\n' +
-    model.serialize({ _id: "3", today: now })
-      , treatedData = d.persistence.treatRawData(rawData).data
-    ;
+    callbackify(rawStream => d.persistence.treatRawStreamAsync(rawStream))(stream, function (err, result) {
+      assert.isNull(err)
+      const treatedData = result.data
+      const indexes = result.indexes
+      Object.keys(indexes).length.should.equal(1)
+      assert.deepStrictEqual(indexes.test, { fieldName: 'test', unique: true })
 
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "1", a: 2, ages: [1, 5, 12] }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "3", today: now }).should.equal(true);
-  });
-
-  it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options', function () {
-    var now = new Date()
-      , rawData = model.serialize({ _id: "1", a: 2, ages: [1, 5, 12] }) + '\n' +
-    model.serialize({ $$indexCreated: { fieldName: "test", unique: true } }) + '\n' +
-    model.serialize({ _id: "3", today: now })
-      , treatedData = d.persistence.treatRawData(rawData).data
-      , indexes = d.persistence.treatRawData(rawData).indexes
-    ;
-
-    Object.keys(indexes).length.should.equal(1);
-    assert.deepEqual(indexes.test, { fieldName: "test", unique: true });
-
-    treatedData.sort(function (a, b) { return a._id - b._id; });
-    treatedData.length.should.equal(2);
-    _.isEqual(treatedData[0], { _id: "1", a: 2, ages: [1, 5, 12] }).should.equal(true);
-    _.isEqual(treatedData[1], { _id: "3", today: now }).should.equal(true);
-  });
+      treatedData.sort(function (a, b) { return a._id - b._id })
+      treatedData.length.should.equal(2)
+      assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
+      assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+      done()
+    })
+  })
 
   it('Compact database on load', function (done) {
     d.insert({ a: 2 }, function () {
       d.insert({ a: 4 }, function () {
         d.remove({ a: 2 }, {}, function () {
           // Here, the underlying file is 3 lines long for only one document
-          var data = fs.readFileSync(d.filename, 'utf8').split('\n')
-            , filledCount = 0;
+          const data = fs.readFileSync(d.filename, 'utf8').split('\n')
+          let filledCount = 0
 
-          data.forEach(function (item) { if (item.length > 0) { filledCount += 1; } });
-          filledCount.should.equal(3);
+          data.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
+          filledCount.should.equal(3)
 
           d.loadDatabase(function (err) {
-            assert.isNull(err);
+            assert.isNull(err)
 
             // Now, the file has been compacted and is only 1 line long
-            var data = fs.readFileSync(d.filename, 'utf8').split('\n')
-              , filledCount = 0;
+            const data = fs.readFileSync(d.filename, 'utf8').split('\n')
+            let filledCount = 0
 
-            data.forEach(function (item) { if (item.length > 0) { filledCount += 1; } });
-            filledCount.should.equal(1);
+            data.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
+            filledCount.should.equal(1)
 
-            done();
-          });
+            done()
+          })
         })
-      });
-    });
-  });
+      })
+    })
+  })
 
   it('Calling loadDatabase after the data was modified doesnt change its contents', function (done) {
     d.loadDatabase(function () {
       d.insert({ a: 1 }, function (err) {
-        assert.isNull(err);
+        assert.isNull(err)
         d.insert({ a: 2 }, function (err) {
-          var data = d.getAllData()
-            , doc1 = _.find(data, function (doc) { return doc.a === 1; })
-            , doc2 = _.find(data, function (doc) { return doc.a === 2; })
-          ;
-          assert.isNull(err);
-          data.length.should.equal(2);
-          doc1.a.should.equal(1);
-          doc2.a.should.equal(2);
+          const data = d.getAllData()
+          const doc1 = data.find(function (doc) { return doc.a === 1 })
+          const doc2 = data.find(function (doc) { return doc.a === 2 })
+          assert.isNull(err)
+          data.length.should.equal(2)
+          doc1.a.should.equal(1)
+          doc2.a.should.equal(2)
 
           d.loadDatabase(function (err) {
-            var data = d.getAllData()
-              , doc1 = _.find(data, function (doc) { return doc.a === 1; })
-              , doc2 = _.find(data, function (doc) { return doc.a === 2; })
-            ;
-            assert.isNull(err);
-            data.length.should.equal(2);
-            doc1.a.should.equal(1);
-            doc2.a.should.equal(2);
+            const data = d.getAllData()
+            const doc1 = data.find(function (doc) { return doc.a === 1 })
+            const doc2 = data.find(function (doc) { return doc.a === 2 })
+            assert.isNull(err)
+            data.length.should.equal(2)
+            doc1.a.should.equal(1)
+            doc2.a.should.equal(2)
 
-            done();
-          });
-        });
-      });
-    });
-  });
+            done()
+          })
+        })
+      })
+    })
+  })
 
   it('Calling loadDatabase after the datafile was removed will reset the database', function (done) {
     d.loadDatabase(function () {
       d.insert({ a: 1 }, function (err) {
-        assert.isNull(err);
+        assert.isNull(err)
         d.insert({ a: 2 }, function (err) {
-          var data = d.getAllData()
-            , doc1 = _.find(data, function (doc) { return doc.a === 1; })
-            , doc2 = _.find(data, function (doc) { return doc.a === 2; })
-          ;
-          assert.isNull(err);
-          data.length.should.equal(2);
-          doc1.a.should.equal(1);
-          doc2.a.should.equal(2);
+          const data = d.getAllData()
+          const doc1 = data.find(function (doc) { return doc.a === 1 })
+          const doc2 = data.find(function (doc) { return doc.a === 2 })
+          assert.isNull(err)
+          data.length.should.equal(2)
+          doc1.a.should.equal(1)
+          doc2.a.should.equal(2)
 
           fs.unlink(testDb, function (err) {
-            assert.isNull(err);
+            assert.isNull(err)
             d.loadDatabase(function (err) {
-              assert.isNull(err);
-              d.getAllData().length.should.equal(0);
+              assert.isNull(err)
+              d.getAllData().length.should.equal(0)
 
-              done();
-            });
-          });
-        });
-      });
-    });
-  });
+              done()
+            })
+          })
+        })
+      })
+    })
+  })
 
   it('Calling loadDatabase after the datafile was modified loads the new data', function (done) {
     d.loadDatabase(function () {
       d.insert({ a: 1 }, function (err) {
-        assert.isNull(err);
+        assert.isNull(err)
         d.insert({ a: 2 }, function (err) {
-          var data = d.getAllData()
-            , doc1 = _.find(data, function (doc) { return doc.a === 1; })
-            , doc2 = _.find(data, function (doc) { return doc.a === 2; })
-          ;
-          assert.isNull(err);
-          data.length.should.equal(2);
-          doc1.a.should.equal(1);
-          doc2.a.should.equal(2);
+          const data = d.getAllData()
+          const doc1 = data.find(function (doc) { return doc.a === 1 })
+          const doc2 = data.find(function (doc) { return doc.a === 2 })
+          assert.isNull(err)
+          data.length.should.equal(2)
+          doc1.a.should.equal(1)
+          doc2.a.should.equal(2)
 
           fs.writeFile(testDb, '{"a":3,"_id":"aaa"}', 'utf8', function (err) {
-            assert.isNull(err);
+            assert.isNull(err)
             d.loadDatabase(function (err) {
-              var data = d.getAllData()
-                , doc1 = _.find(data, function (doc) { return doc.a === 1; })
-                , doc2 = _.find(data, function (doc) { return doc.a === 2; })
-                , doc3 = _.find(data, function (doc) { return doc.a === 3; })
-              ;
-              assert.isNull(err);
-              data.length.should.equal(1);
-              doc3.a.should.equal(3);
-              assert.isUndefined(doc1);
-              assert.isUndefined(doc2);
+              const data = d.getAllData()
+              const doc1 = data.find(function (doc) { return doc.a === 1 })
+              const doc2 = data.find(function (doc) { return doc.a === 2 })
+              const doc3 = data.find(function (doc) { return doc.a === 3 })
+              assert.isNull(err)
+              data.length.should.equal(1)
+              doc3.a.should.equal(3)
+              assert.isUndefined(doc1)
+              assert.isUndefined(doc2)
 
-              done();
-            });
-          });
-        });
-      });
-    });
-  });
+              done()
+            })
+          })
+        })
+      })
+    })
+  })
 
-  it("When treating raw data, refuse to proceed if too much data is corrupt, to avoid data loss", function (done) {
-    var corruptTestFilename = 'workspace/corruptTest.db'
-      , fakeData = '{"_id":"one","hello":"world"}\n' + 'Some corrupt data\n' + '{"_id":"two","hello":"earth"}\n' + '{"_id":"three","hello":"you"}\n'
-      , d
-    ;
-    fs.writeFileSync(corruptTestFilename, fakeData, "utf8");
+  it('When treating raw data, refuse to proceed if too much data is corrupt, to avoid data loss', function (done) {
+    const corruptTestFilename = 'workspace/corruptTest.db'
+    const fakeData = '{"_id":"one","hello":"world"}\n' + 'Some corrupt data\n' + '{"_id":"two","hello":"earth"}\n' + '{"_id":"three","hello":"you"}\n'
+    let d
+    fs.writeFileSync(corruptTestFilename, fakeData, 'utf8')
 
     // Default corruptAlertThreshold
-    d = new Datastore({ filename: corruptTestFilename });
+    d = new Datastore({ filename: corruptTestFilename })
     d.loadDatabase(function (err) {
-      assert.isDefined(err);
-      assert.isNotNull(err);
+      assert.isDefined(err)
+      assert.isNotNull(err)
+      assert.hasAllKeys(err, ['corruptionRate', 'corruptItems', 'dataLength'])
+      assert.strictEqual(err.corruptionRate, 0.25)
+      assert.strictEqual(err.corruptItems, 1)
+      assert.strictEqual(err.dataLength, 4)
 
-      fs.writeFileSync(corruptTestFilename, fakeData, "utf8");
-      d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 1 });
+      fs.writeFileSync(corruptTestFilename, fakeData, 'utf8')
+      d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 1 })
       d.loadDatabase(function (err) {
-        assert.isNull(err);
+        assert.isNull(err)
 
-        fs.writeFileSync(corruptTestFilename, fakeData, "utf8");
-        d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 0 });
+        fs.writeFileSync(corruptTestFilename, fakeData, 'utf8')
+        d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 0 })
         d.loadDatabase(function (err) {
-          assert.isDefined(err);
-          assert.isNotNull(err);
+          assert.isDefined(err)
+          assert.isNotNull(err)
 
-          done();
-        });
-      });
-    });
-  });
+          assert.hasAllKeys(err, ['corruptionRate', 'corruptItems', 'dataLength'])
+          assert.strictEqual(err.corruptionRate, 0.25)
+          assert.strictEqual(err.corruptItems, 1)
+          assert.strictEqual(err.dataLength, 4)
 
-  it("Can listen to compaction events", function (done) {
+          done()
+        })
+      })
+    })
+  })
+
+  describe('Reading the datafile', function () {
+    const toLines = docs => docs.map(doc => model.serialize(doc) + '\n').join('')
+    const makeDocs = n => Array.from({ length: n }, (_, i) => ({ _id: i + 1, value: 'some value' }))
+
+    // Node.js reads the datafile as a stream, browsers and React Native read it as one string
+    const readers = {
+      treatRawData: (db, text) => db.persistence.treatRawData(text),
+      treatRawStreamAsync: (db, text) => db.persistence.treatRawStreamAsync(Readable.from(text.match(/[^]{1,7}/g) || []))
+    }
+
+    const load = async (text, options) => {
+      fs.writeFileSync(testDb, text, 'utf8')
+      const db = new Datastore({ filename: testDb, ...options })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    for (const [name, char] of [['U+2028', '\u2028'], ['U+2029', '\u2029'], ['U+0085', '\u0085']]) {
+      it(`Text containing ${name} survives a reload`, async function () {
+        await d.insertAsync(makeDocs(50))
+        await d.insertAsync({ _id: 'x', t: 'a' + char + 'b' })
+
+        const reloaded = new Datastore({ filename: testDb })
+        await reloaded.loadDatabaseAsync()
+        assert.equal(reloaded.getAllData().length, 51)
+        assert.deepEqual(await reloaded.findOneAsync({ _id: 'x' }), { _id: 'x', t: 'a' + char + 'b' })
+      })
+    }
+
+    it('Characters cut between two binary chunks are read correctly', async function () {
+      const doc = { _id: 'é€😀', t: '\u2028' }
+      const stream = Readable.from([...Buffer.from(toLines([doc]))].map(byte => Buffer.from([byte])), { objectMode: false })
+      assert.deepEqual((await d.persistence.treatRawStreamAsync(stream)).data, [doc])
+    })
+
+    it('A half-written last line does not prevent loading', async function () {
+      const db = await load(toLines(makeDocs(5)) + '{"_id":6,"v', { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(5))
+      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+    })
+
+    it('A last line without a line break is kept if it is complete', async function () {
+      const db = await load(toLines(makeDocs(5)).slice(0, -1), { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(5))
+      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+    })
+
+    for (const [name, read] of Object.entries(readers)) {
+      it(`A crash during the very first insert does not prevent loading, with ${name}`, async function () {
+        const db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 })
+        for (const text of ['{"_id":1,"v', '\uFEFF{"_id":1,"v', '\0\0\0\0']) {
+          assert.deepEqual(await read(db, text), { data: [], indexes: {} })
+        }
+      })
+
+      it(`A half-written last line is not counted as corrupt, other lines still are, with ${name}`, async function () {
+        const error = await read(d, toLines(makeDocs(3)) + 'corrupt\n{"_id":6,"v').catch(err => err)
+        assert.instanceOf(error, Error)
+        assert.equal(error.message, '25% of the data file is corrupt, more than given corruptAlertThreshold (10%). Cautiously refusing to start NeDB to prevent dataloss.')
+        assert.deepEqual({ ...error }, { corruptionRate: 0.25, corruptItems: 1, dataLength: 4 })
+      })
+    }
+
+    const loadAsString = async (...args) => {
+      const { readFileStream } = storage
+      storage.readFileStream = undefined // as in browsers and React Native
+      try {
+        return await load(...args)
+      } finally {
+        storage.readFileStream = readFileStream
+      }
+    }
+
+    for (const [name, loadText] of [['a stream', load], ['one string', loadAsString]]) {
+      it(`Refuses a file that can't be a datafile and leaves it untouched, read as ${name}`, async function () {
+        // JSON escapes \r, so a crash can't explain it. It's the line end of old Macs
+        const oldMac = makeDocs(20).map(doc => model.serialize(doc)).join('\r')
+        for (const text of ['not a datafile', '\uFEFFnot a datafile', '\n\r\nnot a datafile', oldMac, oldMac + '\r', '\uFEFF' + oldMac]) {
+          const error = await loadText(text).catch(err => err)
+          assert.instanceOf(error, Error)
+          assert.match(error.message, /^100% of the data file is corrupt/)
+          assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems: 1, dataLength: 1 })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), text)
+        }
+      })
+
+      it(`Refuses a file whose lines can be read, but were not written by NeDB, and leaves it untouched, read as ${name}`, async function () {
+        const json = '{"name":"my-app","version":"1.0.0"}'
+        for (const [text, corruptItems] of [
+          [json, 1], [json + '\n', 1], ['\uFEFF' + json + '\r\n', 1], ['[1,2,3]', 1], ['[{"_id":1},{"$$deleted":true}]\n', 1], ['42', 1], ['42\n', 1],
+          ['"$$text"', 1], ['""', 1], ['true\n', 1], ['{"a":1}\n{"a":2}\n', 2], ['{"a":1}\n{"a":2}', 2], ['{"a":{"_id":1}}\n\n{"$a":1}\n', 2],
+          ['{"a":1}\n{"_id":1,"b', 1], ['{}\n[]\n'.repeat(20) + '{"a":1}\n', 1], ['not a datafile\n{"a":1}\n', 2]
+        ]) {
+          const error = await loadText(text).catch(err => err)
+          assert.instanceOf(error, Error, text)
+          assert.match(error.message, /^100% of the data file is corrupt/)
+          assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems, dataLength: corruptItems })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), text)
+          assert.isFalse(fs.existsSync(testDb + '~'))
+
+          assert.deepEqual((await loadText(text, { corruptAlertThreshold: 1 })).getAllData(), [])
+        }
+      })
+
+      it(`Opens a datafile which contains such lines next to one of NeDB, or only empty ones, read as ${name}`, async function () {
+        const options = { corruptAlertThreshold: 0 }
+        // Written by 2.1.0 for removeIndex(), insert([[]]), insert('x'), insert(42), and an update to [1]. 4.1.2 also writes some of them
+        const lines = '{}\n[]\n"x"\n42\n[1]\n{"a":1}\n'
+        for (const text of [lines + '{"_id":1}\n', '{"_id":1}\n' + lines, '{"_id":1}\n' + lines + '{"a":1}', lines + '{"_id":1}']) {
+          assert.deepEqual((await loadText(text, options)).getAllData(), [{ _id: 1 }])
+          assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":1}\n')
+        }
+        // 2.1.0 also wrote the second one, for insert({ _id: 1, $$date: 5 }). It becomes a date when it is read
+        for (const text of ['{"_id":1,"$$deleted":true}\n' + lines, '{"_id":1,"$$date":5}\n' + lines, lines + '{"$$indexRemoved":"a"}\n', '{}', '[]', '{}\n{}\n[]\n', '{}\n{"_id":1,"b']) {
+          assert.deepEqual((await loadText(text, options)).getAllData(), [])
+        }
+        assert.property((await loadText(lines + '{"$$indexCreated":{"fieldName":"a"}}\n', options)).indexes, 'a')
+      })
+
+      it(`Lines which can't be read still count next to such lines, read as ${name}`, async function () {
+        const error = await loadText(toLines(makeDocs(7)) + '{"a":1}\n{}\ncorrupt\n', { corruptAlertThreshold: 0.05 }).catch(err => err)
+        assert.deepEqual({ ...error }, { corruptionRate: 0.1, corruptItems: 1, dataLength: 10 })
+
+        const error2 = await loadText('{}\nnot a datafile').catch(err => err)
+        assert.deepEqual({ ...error2 }, { corruptionRate: 0.5, corruptItems: 1, dataLength: 2 })
+
+        const hooks = { afterSerialization: s => 'x' + s, beforeDeserialization: s => s.slice(1) }
+        const error3 = await loadText('x{"a":1}\n', hooks).catch(err => err)
+        assert.deepEqual({ ...error3 }, { corruptionRate: 1, corruptItems: 1, dataLength: 1 })
+      })
+
+      it(`Lines with an unknown key of NeDB are ignored, since a later version can write them, read as ${name}`, async function () {
+        const lines = '{"$$unknown":1}\n{"a":1,"$$other":{"b":2}}\n{"$$deleted":true}\n{"$$date":1}\n{"$$indexRemoved":1}\n'
+        const options = { corruptAlertThreshold: 0 }
+        assert.deepEqual((await loadText(lines, options)).getAllData(), [])
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(2)) + lines + '{"$$unknown":1}', options)).getAllData(), makeDocs(2))
+      })
+
+      it(`Opens what a crash can leave behind, read as ${name}`, async function () {
+        const options = { corruptAlertThreshold: 0 }
+        for (const text of ['{"_id":"a","x', '{"_id":"a","x\r', '\uFEFF{"_id":"a","x']) {
+          assert.deepEqual((await loadText(text, options)).getAllData(), [])
+        }
+        assert.deepEqual((await loadText('\0'.repeat(100), options)).getAllData(), [])
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(5)) + '\0'.repeat(100), options)).getAllData(), makeDocs(5))
+
+        // It is a datafile if anything else could be read, whatever its last line looks like
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(5)) + 'garbage', options)).getAllData(), makeDocs(5))
+
+        // A hook can return anything, so the start of the line says nothing
+        const hooks = { afterSerialization: s => 'x' + s, beforeDeserialization: s => s.slice(1) }
+        assert.deepEqual((await loadText('x{"_id":"a","x', { ...options, ...hooks })).getAllData(), [])
+      })
+    }
+
+    it('Loads a datafile saved by a Windows editor', async function () {
+      const text = '\uFEFF' + toLines(makeDocs(20)).replace(/\n/g, '\r\n')
+      const db = await load(text, { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(20))
+
+      // Editors also leave blank lines
+      for (const blanks of [text + '\r\n\r\n', '\uFEFF\r\n' + text.slice(1), '\uFEFF\n' + text.slice(1)]) {
+        const db2 = await load(blanks, { corruptAlertThreshold: 0 })
+        assert.sameDeepMembers(db2.getAllData(), makeDocs(20))
+      }
+      assert.deepEqual((await load('\uFEFF', { corruptAlertThreshold: 0 })).getAllData(), [])
+
+      // Two such files joined
+      const db3 = await load(text + '\uFEFF' + toLines([{ _id: 21 }]), { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db3.getAllData(), [...makeDocs(20), { _id: 21 }])
+    })
+
+    it('Documents are not lost or merged on reload whatever the type of their _id', async function () {
+      const ids = ['7', 7, 0, '', false, new Date(1), new Date(2), { a: 1 }, { a: 2 }, '__proto__']
+      const expected = ids.map(_id => _id === 0 ? { _id, updated: true } : { _id })
+
+      await d.insertAsync([...ids, 'removed', new Date(3)].map(_id => ({ _id })))
+      assert.equal(await d.removeAsync({ _id: { $in: ['removed', new Date(3)] } }, { multi: true }), 2)
+      await d.updateAsync({ _id: 0 }, { $set: { updated: true } })
+
+      const text = fs.readFileSync(testDb, 'utf8')
+      for (const read of Object.values(readers)) assert.sameDeepMembers((await read(d, text)).data, expected)
+
+      // The second load only sees what the first one kept when compacting
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      await reloaded.loadDatabaseAsync()
+      assert.sameDeepMembers(reloaded.getAllData(), expected)
+    })
+
+    it('An error while reading is given to the callback', function () {
+      const filename = 'workspace/unreadable.db'
+      const child = spawnSync(process.execPath, ['-e', `
+        const fs = require('fs')
+        const Datastore = require('./lib/datastore')
+        const db = new Datastore({ filename: '${filename}' })
+        db.loadDatabase(err => {
+          if (err) throw err
+          fs.rmSync('${filename}')
+          fs.mkdirSync('${filename}')
+          db.loadDatabase(err => console.log(err.code))
+        })
+      `], { encoding: 'utf8', timeout: 8000 })
+      fs.rmSync(filename, { recursive: true, force: true })
+
+      assert.equal(child.stderr, '')
+      assert.equal(child.stdout, 'EISDIR\n')
+      assert.equal(child.status, 0)
+    })
+
+    describe('With hooks', function () {
+      const as = s => 'before_' + s + '_after'
+      const bd = s => {
+        if (!s.startsWith('before_') || !s.endsWith('_after')) throw new Error('Not written by the other hook')
+        return s.slice(7, -6)
+      }
+      const toHookedLines = docs => docs.map(doc => as(model.serialize(doc)) + '\n').join('')
+
+      // Mocha ignores them, but they stop a normal process
+      const unhandledRejections = []
+      const onUnhandledRejection = reason => unhandledRejections.push(reason)
+
+      beforeEach(function () {
+        unhandledRejections.length = 0
+        process.on('unhandledRejection', onUnhandledRejection)
+      })
+
+      afterEach(function () {
+        process.off('unhandledRejection', onUnhandledRejection)
+      })
+
+      it('Hooks still run in parallel', async function () {
+        let [running, most] = [0, 0]
+        const beforeDeserialization = async s => {
+          running += 1
+          most = Math.max(most, running)
+          await wait(1)
+          running -= 1
+          return s
+        }
+        const db = await load(toLines(makeDocs(50)), { afterSerialization: s => s, beforeDeserialization })
+        assert.equal(most, 50)
+        assert.equal(db.getAllData().length, 50)
+      })
+
+      it('Lines are applied in order, whichever hook ends first', async function () {
+        const delays = [30, 1, 15]
+        const text = toLines([{ _id: 1, v: 'old' }, { _id: 1, v: 'new' }, { _id: 2 }])
+        const db = await load(text, {
+          afterSerialization: s => s,
+          beforeDeserialization: s => wait(delays.shift()).then(() => s),
+          testSerializationHooks: false // The check would use up the delays
+        })
+        assert.sameDeepMembers(db.getAllData(), [{ _id: 1, v: 'new' }, { _id: 2 }])
+      })
+
+      it('Documents are kept if the hook returns a byte order mark at the start of a line', async function () {
+        const xor = s => Array.from(s, c => String.fromCharCode(c.charCodeAt(0) ^ '{'.charCodeAt(0) ^ 0xFEFF)).join('')
+        const options = { filename: testDb, afterSerialization: xor, beforeDeserialization: xor }
+
+        const db = await load('', options)
+        await db.insertAsync(makeDocs(20))
+        assert.equal(fs.readFileSync(testDb, 'utf8')[0], '\uFEFF')
+
+        for (let i = 0; i < 2; i++) {
+          const reloaded = new Datastore(options)
+          await reloaded.loadDatabaseAsync()
+          assert.sameDeepMembers(reloaded.getAllData(), makeDocs(20))
+        }
+      })
+
+      it('A byte order mark and carriage returns are accepted, whether the hook or an editor added them', async function () {
+        const refusals = {
+          throws: () => { throw new Error('Not written by the other hook') },
+          rejects: async () => { throw new Error('Not written by the other hook') },
+          'returns null': () => null
+        }
+        for (const hookMark of ['', '\uFEFF']) {
+          for (const hookReturn of ['', '\r']) {
+            for (const editorMark of ['', '\uFEFF']) {
+              for (const editorReturn of ['', '\r']) {
+                for (const [name, refuse] of Object.entries(refusals)) {
+                  const [start, end] = [hookMark + '<', '>' + hookReturn]
+                  const lines = makeDocs(20).map(doc => start + model.serialize(doc) + end + editorReturn + '\n')
+                  const db = await load(editorMark + lines.join(''), {
+                    afterSerialization: s => start + s + end,
+                    beforeDeserialization: s => s.startsWith(start) && s.endsWith(end) ? s.slice(start.length, -end.length) : refuse(),
+                    corruptAlertThreshold: 0
+                  })
+                  assert.sameDeepMembers(db.getAllData(), makeDocs(20), JSON.stringify({ hookMark, hookReturn, editorMark, editorReturn, name }))
+                }
+              }
+            }
+          }
+        }
+      })
+
+      it('A line whose hook throws or rejects is corrupt', async function () {
+        const text = toHookedLines(makeDocs(3)) + 'corrupt\n'
+        const hooks = {
+          sync: bd,
+          async: async s => bd(s),
+          // The last line fails long before the first one is done
+          slow: async s => {
+            const res = bd(s)
+            await wait(20)
+            return res
+          }
+        }
+        for (const [name, beforeDeserialization] of Object.entries(hooks)) {
+          const error = await load(text, { afterSerialization: as, beforeDeserialization }).catch(err => err)
+          assert.deepEqual({ ...error }, { corruptionRate: 0.25, corruptItems: 1, dataLength: 4 }, name)
+        }
+        assert.deepEqual(unhandledRejections, [])
+      })
+
+      it('An error of the stream is the one reported, even if hooks are still running', async function () {
+        const error = new Error('Disk failure')
+        const stream = new Readable({ read () {} })
+        stream.push('one\ntwo\n')
+        setTimeout(() => stream.destroy(error), 5)
+
+        const db = new Datastore({
+          filename: testDb,
+          afterSerialization: s => s,
+          beforeDeserialization: s => wait(20).then(() => { throw new Error('Wrong key') })
+        })
+        assert.equal(await db.persistence.treatRawStreamAsync(stream).catch(err => err), error)
+        await wait(30)
+        assert.deepEqual(unhandledRejections, [])
+      })
+    })
+  }) // ==== End of 'Reading the datafile' ==== //
+
+  it('Can listen to compaction events', function (done) {
     d.on('compaction.done', function () {
-      d.removeAllListeners('compaction.done');   // Tidy up for next tests
-      done();
-    });
+      d.removeAllListeners('compaction.done') // Tidy up for next tests
+      done()
+    })
 
-    d.persistence.compactDatafile();
-  });
-
-
-  it('Documents are not lost or merged on reload whatever the type of their _id', function (done) {
-    var ids = ['7', 7, 0, '', false, new Date(1), new Date(2), { a: 1 }, { a: 2 }, '__proto__'];
-
-    d.insert(ids.concat('removed', new Date(3)).map(function (_id) { return { _id: _id }; }), function (err) {
-      assert.isNull(err);
-      d.remove({ _id: { $in: ['removed', new Date(3)] } }, { multi: true }, function (err, nb) {
-        assert.isNull(err);
-        nb.should.equal(2);
-        d.update({ _id: 0 }, { $set: { updated: true } }, {}, function (err) {
-          assert.isNull(err);
-
-          // The second load only sees what the first one kept when compacting
-          var reloaded = new Datastore({ filename: testDb });
-          reloaded.loadDatabase(function (err) {
-            assert.isNull(err);
-            reloaded.loadDatabase(function (err) {
-              assert.isNull(err);
-              assert.sameDeepMembers(reloaded.getAllData(), ids.map(function (_id) { return _id === 0 ? { _id: 0, updated: true } : { _id: _id }; }));
-              done();
-            });
-          });
-        });
-      });
-    });
-  });
-
-
-  describe('Partial writes', function () {
-    var appendFile = fs.appendFile
-      , diskFull = new Error('ENOSPC: no space left on device')
-      ;
-
-    afterEach(function () { fs.appendFile = appendFile; });
-
-    // The next append writes part of its data then fails, the following ones work
-    function failNextAppendAfter (nbChars, delay) {
-      fs.appendFile = function (filename, data, options, callback) {
-        fs.appendFile = appendFile;
-        fs.appendFileSync(filename, data.substring(0, nbChars));
-        setTimeout(function () { callback(diskFull); }, delay || 0);
-      };
-    }
-
-    function checkReloadedIds (expected, done) {
-      var db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 });
-      db.loadDatabase(function (err) {
-        assert.isNull(err);
-        assert.deepEqual(_.pluck(db.getAllData(), '_id').sort(), expected);
-        done();
-      });
-    }
-
-    it('A line that was partially written does not corrupt the next one', function (done) {
-      failNextAppendAfter(8);
-      d.insert({ _id: 'failed' }, function (err) {
-        err.should.equal(diskFull);
-        d.insert({ _id: 'next' }, function (err) {
-          assert.isNull(err);
-          checkReloadedIds(['next'], done);
-        });
-      });
-    });
-
-    it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', function (done) {
-      failNextAppendAfter(20);   // First line and part of the second one
-      d.insert([{ _id: 'failed1' }, { _id: 'failed2' }], function (err) {
-        err.should.equal(diskFull);
-        checkReloadedIds([], done);
-      });
-    });
-
-    it('Undoing a failed index write does not affect documents inserted at the same time', function (done) {
-      failNextAppendAfter(8, 20);
-      d.ensureIndex({ fieldName: 'a' }, function (err) { err.should.equal(diskFull); });
-      d.insert({ _id: 'next' }, function (err) {
-        assert.isNull(err);
-        checkReloadedIds(['next'], done);
-      });
-    });
-
-    it('A load waits for the indexes that were set just before it to be written', function (done) {
-      fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'a', unique: false } }) + '\n', 'utf8');
-      fs.appendFile = function (filename, data, options, callback) {
-        setTimeout(function () { appendFile(filename, data, options, callback); }, 20);
-      };
-
-      var db = new Datastore({ filename: testDb, autoload: true, onload: function (err) {
-        assert.isNull(err);
-        db.indexes.a.unique.should.equal(true);
-        done();
-      } });
-      db.ensureIndex({ fieldName: 'a', unique: true });
-    });
-
-  });   // ==== End of 'Partial writes' ==== //
-
-
-  describe('TTL indexes', function () {
-    var appendFile = storage.appendFile
-      , hour = 3600 * 1000
-      ;
-
-    afterEach(function () { storage.appendFile = appendFile; });
-
-    function load (cb) {
-      var db = new Datastore({ filename: testDb });
-      db.loadDatabase(function (err) {
-        assert.isNull(err);
-        cb(db);
-      });
-    }
-
-    function checkIds (db, expected, cb) {
-      db.find({}, function (err, docs) {
-        assert.isNull(err);
-        assert.deepEqual(_.pluck(docs, '_id').sort(), expected);
-        cb();
-      });
-    }
-
-    function writeDatafile (indexOptions) {
-      fs.writeFileSync(testDb, [
-        { _id: 'old', at: new Date(Date.now() - 2 * hour) }
-      , { _id: 'recent', at: new Date() }
-      , { $$indexCreated: indexOptions }
-      ].map(function (line) { return model.serialize(line) + '\n'; }).join(''), 'utf8');
-    }
-
-    it('Documents still expire after a reload', function (done) {
-      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
-        assert.isNull(err);
-        d.insert([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'recent', at: new Date() }], function (err) {
-          assert.isNull(err);
-          load(function (db) { checkIds(db, ['recent'], done); });
-        });
-      });
-    });
-
-    it('Documents still expire after the datafile was compacted, even with a TTL of 0', function (done) {
-      d.ensureIndex({ fieldName: 'at', expireAfterSeconds: 0 }, function (err) {
-        assert.isNull(err);
-        d.insert([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'future', at: new Date(Date.now() + hour) }], function (err) {
-          assert.isNull(err);
-          // Loading compacts the datafile, so the second load only sees what compaction wrote
-          load(function () {
-            load(function (db) { checkIds(db, ['future'], done); });
-          });
-        });
-      });
-    });
-
-    it('A datafile whose index lost its TTL loads, and ensureIndex brings the TTL back without changing the index', function (done) {
-      writeDatafile({ fieldName: 'at', unique: true, sparse: false });
-
-      load(function (db) {
-        checkIds(db, ['old', 'recent'], function () {
-          db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
-            assert.isNull(err);
-            checkIds(db, ['recent'], function () {
-              load(function (db) {
-                db.ttlIndexes.at.should.equal(3600);
-                db.indexes.at.unique.should.equal(true);
-                done();
-              });
-            });
-          });
-        });
-      });
-    });
-
-    it('ensureIndex does not change the TTL of an index that already has one', function (done) {
-      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3 * 3600 });
-
-      load(function (db) {
-        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
-          assert.isNull(err);
-          checkIds(db, ['old', 'recent'], done);
-        });
-      });
-    });
-
-    it('If the TTL added to an existing index can not be persisted, it is not applied', function (done) {
-      writeDatafile({ fieldName: 'at', unique: false, sparse: false });
-
-      load(function (db) {
-        storage.appendFile = function (filename, data, encoding, callback) { callback(new Error('ENOSPC')); };
-        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3600 }, function (err) {
-          err.message.should.equal('ENOSPC');
-          checkIds(db, ['old', 'recent'], done);
-        });
-      });
-    });
-
-    it('A TTL set by ensureIndex before the load takes precedence over the one in the datafile', function (done) {
-      var db = new Datastore({ filename: testDb });
-
-      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 });
-      // The datafile can be read before this append reaches it
-      storage.appendFile = function (filename, data, encoding, callback) { callback(null); };
-      db.ensureIndex({ fieldName: 'at', expireAfterSeconds: 3 * 3600 });
-      db.loadDatabase(function (err) {
-        assert.isNull(err);
-        checkIds(db, ['old', 'recent'], done);
-      });
-    });
-
-    it('A TTL that JSON can not represent, such as Infinity, does not become an immediate expiry', function (done) {
-      writeDatafile({ fieldName: 'at', expireAfterSeconds: Infinity });
-
-      load(function (db) { checkIds(db, ['old', 'recent'], done); });
-    });
-
-    it('Removing a TTL index removes its TTL, which is not persisted if the index is created again without one', function (done) {
-      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 });
-
-      load(function (db) {
-        db.removeIndex('at', function (err) {
-          assert.isNull(err);
-          db.ensureIndex({ fieldName: 'at' }, function (err) {
-            assert.isNull(err);
-            checkIds(db, ['old', 'recent'], function () {
-              load(function (db) { checkIds(db, ['old', 'recent'], done); });
-            });
-          });
-        });
-      });
-    });
-
-    it('An index that could not be created does not leave its TTL behind', function (done) {
-      var date = new Date(Date.now() - 2 * hour);
-
-      d.insert([{ _id: '1', at: date }, { _id: '2', at: date }], function (err) {
-        assert.isNull(err);
-        d.ensureIndex({ fieldName: 'at', unique: true, expireAfterSeconds: 3600 }, function (err) {
-          err.errorType.should.equal('uniqueViolated');
-          checkIds(d, ['1', '2'], done);
-        });
-      });
-    });
-
-    it('Calling ensureIndex on an existing index with a null expireAfterSeconds does not add a TTL', function (done) {
-      writeDatafile({ fieldName: 'at', unique: false, sparse: false });
-
-      load(function (db) {
-        db.ensureIndex({ fieldName: 'at', expireAfterSeconds: null }, function (err) {
-          assert.isNull(err);
-          checkIds(db, ['old', 'recent'], done);
-        });
-      });
-    });
-
-    it('Documents expire if the TTL index is on a nested field', function (done) {
-      d.ensureIndex({ fieldName: 'nested.at', expireAfterSeconds: 3600 }, function (err) {
-        assert.isNull(err);
-        d.insert([
-          { _id: 'old', nested: { at: new Date(Date.now() - 2 * hour) } }
-        , { _id: 'recent', nested: { at: new Date() } }
-        , { _id: 'array', nested: [{ at: new Date(Date.now() - 2 * hour) }] }
-        , { _id: 'null', nested: null }
-        , { _id: 'none' }
-        ], function (err) {
-          assert.isNull(err);
-          checkIds(d, ['array', 'none', 'null', 'recent'], done);
-        });
-      });
-    });
-
-    it('The _id index can not be given a TTL', function (done) {
-      d.insert({ _id: new Date(0) }, function (err) {
-        assert.isNull(err);
-        d.ensureIndex({ fieldName: '_id', expireAfterSeconds: 3600 }, function (err) {
-          assert.isNull(err);
-          checkIds(d, [new Date(0)], done);
-        });
-      });
-    });
-
-  });   // ==== End of 'TTL indexes' ==== //
-
+    d.compactDatafile()
+  })
 
   describe('Serialization hooks', function () {
-    var as = function (s) { return "before_" + s + "_after"; }
-      , bd = function (s) { return s.substring(7, s.length - 6); }
+    const as = function (s) { return 'before_' + s + '_after' }
+    const bd = function (s) { return s.substring(7, s.length - 6) }
 
-    it("Declaring only one hook will throw an exception to prevent data loss", function (done) {
-      var hookTestFilename = 'workspace/hookTest.db'
-      storage.ensureFileDoesntExist(hookTestFilename, function () {
-        fs.writeFileSync(hookTestFilename, "Some content", "utf8");
-
-        (function () {
-          new Datastore({ filename: hookTestFilename, autoload: true
-                        , afterSerialization: as
-          });
-        }).should.throw();
-
-        // Data file left untouched
-        fs.readFileSync(hookTestFilename, "utf8").should.equal("Some content");
+    it('Declaring only one hook will throw an exception to prevent data loss', function (done) {
+      const hookTestFilename = 'workspace/hookTest.db'
+      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+        fs.writeFileSync(hookTestFilename, 'Some content', 'utf8');
 
         (function () {
-          new Datastore({ filename: hookTestFilename, autoload: true
-                        , beforeDeserialization: bd
-          });
-        }).should.throw();
+          // eslint-disable-next-line no-new
+          new Datastore({
+            filename: hookTestFilename,
+            autoload: true,
+            afterSerialization: as
+          })
+        }).should.throw()
 
         // Data file left untouched
-        fs.readFileSync(hookTestFilename, "utf8").should.equal("Some content");
-
-        done();
-      });
-    });
-
-    it("Declaring two hooks that are not reverse of one another will cause an exception to prevent data loss", function (done) {
-      var hookTestFilename = 'workspace/hookTest.db'
-      storage.ensureFileDoesntExist(hookTestFilename, function () {
-        fs.writeFileSync(hookTestFilename, "Some content", "utf8");
+        fs.readFileSync(hookTestFilename, 'utf8').should.equal('Some content');
 
         (function () {
-          new Datastore({ filename: hookTestFilename, autoload: true
-                        , afterSerialization: as
-                        , beforeDeserialization: function (s) { return s; }
-          });
-        }).should.throw();
+          // eslint-disable-next-line no-new
+          new Datastore({
+            filename: hookTestFilename,
+            autoload: true,
+            beforeDeserialization: bd
+          })
+        }).should.throw()
 
         // Data file left untouched
-        fs.readFileSync(hookTestFilename, "utf8").should.equal("Some content");
+        fs.readFileSync(hookTestFilename, 'utf8').should.equal('Some content')
 
-        done();
-      });
-    });
+        done()
+      })
+    })
 
-    it("A serialization hook can be used to transform data before writing new state to disk", function (done) {
-      var hookTestFilename = 'workspace/hookTest.db'
-      storage.ensureFileDoesntExist(hookTestFilename, function () {
-        var d = new Datastore({ filename: hookTestFilename, autoload: true
-          , afterSerialization: as
-          , beforeDeserialization: bd
+    it('Use serialization hook when persisting cached database or compacting', function (done) {
+      const hookTestFilename = 'workspace/hookTest.db'
+      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+        const d = new Datastore({
+          filename: hookTestFilename,
+          autoload: true,
+          afterSerialization: as,
+          beforeDeserialization: bd
         })
-        ;
 
-        d.insert({ hello: "world" }, function () {
-          var _data = fs.readFileSync(hookTestFilename, 'utf8')
-            , data = _data.split('\n')
-            , doc0 = bd(data[0])
-          ;
-
-          data.length.should.equal(2);
-
-          data[0].substring(0, 7).should.equal('before_');
-          data[0].substring(data[0].length - 6).should.equal('_after');
-
-          doc0 = model.deserialize(doc0);
-          Object.keys(doc0).length.should.equal(2);
-          doc0.hello.should.equal('world');
-
-          d.insert({ p: 'Mars' }, function () {
-            var _data = fs.readFileSync(hookTestFilename, 'utf8')
-              , data = _data.split('\n')
-              , doc0 = bd(data[0])
-              , doc1 = bd(data[1])
-            ;
-
-            data.length.should.equal(3);
-
-            data[0].substring(0, 7).should.equal('before_');
-            data[0].substring(data[0].length - 6).should.equal('_after');
-            data[1].substring(0, 7).should.equal('before_');
-            data[1].substring(data[1].length - 6).should.equal('_after');
-
-            doc0 = model.deserialize(doc0);
-            Object.keys(doc0).length.should.equal(2);
-            doc0.hello.should.equal('world');
-
-            doc1 = model.deserialize(doc1);
-            Object.keys(doc1).length.should.equal(2);
-            doc1.p.should.equal('Mars');
-
+        d.insert({ hello: 'world' }, function () {
+          d.update({ hello: 'world' }, { $set: { hello: 'earth' } }, {}, function () {
             d.ensureIndex({ fieldName: 'idefix' }, function () {
-              var _data = fs.readFileSync(hookTestFilename, 'utf8')
-                , data = _data.split('\n')
-                , doc0 = bd(data[0])
-                , doc1 = bd(data[1])
-                , idx = bd(data[2])
-              ;
+              const _data = fs.readFileSync(hookTestFilename, 'utf8')
+              const data = _data.split('\n')
+              let doc0 = bd(data[0])
+              let doc1 = bd(data[1])
+              let idx = bd(data[2])
 
-              data.length.should.equal(4);
+              data.length.should.equal(4)
 
-              data[0].substring(0, 7).should.equal('before_');
-              data[0].substring(data[0].length - 6).should.equal('_after');
-              data[1].substring(0, 7).should.equal('before_');
-              data[1].substring(data[1].length - 6).should.equal('_after');
+              doc0 = model.deserialize(doc0)
+              Object.keys(doc0).length.should.equal(2)
+              doc0.hello.should.equal('world')
 
-              doc0 = model.deserialize(doc0);
-              Object.keys(doc0).length.should.equal(2);
-              doc0.hello.should.equal('world');
+              doc1 = model.deserialize(doc1)
+              Object.keys(doc1).length.should.equal(2)
+              doc1.hello.should.equal('earth')
 
-              doc1 = model.deserialize(doc1);
-              Object.keys(doc1).length.should.equal(2);
-              doc1.p.should.equal('Mars');
+              doc0._id.should.equal(doc1._id)
+              const _id = doc0._id
 
-              idx = model.deserialize(idx);
-              assert.deepEqual(idx, { '$$indexCreated': { fieldName: 'idefix' } });
+              idx = model.deserialize(idx)
+              assert.deepStrictEqual(idx, { $$indexCreated: { fieldName: 'idefix' } })
 
-              done();
-            });
-          });
-        });
-      });
-    });
+              callbackify(() => d.persistence.persistCachedDatabaseAsync())(function () {
+                const _data = fs.readFileSync(hookTestFilename, 'utf8')
+                const data = _data.split('\n')
+                let doc0 = bd(data[0])
+                let idx = bd(data[1])
 
-    it("Use serialization hook when persisting cached database or compacting", function (done) {
-      var hookTestFilename = 'workspace/hookTest.db'
-      storage.ensureFileDoesntExist(hookTestFilename, function () {
-        var d = new Datastore({ filename: hookTestFilename, autoload: true
-          , afterSerialization: as
-          , beforeDeserialization: bd
+                data.length.should.equal(3)
+
+                doc0 = model.deserialize(doc0)
+                Object.keys(doc0).length.should.equal(2)
+                doc0.hello.should.equal('earth')
+
+                doc0._id.should.equal(_id)
+
+                idx = model.deserialize(idx)
+                assert.deepStrictEqual(idx, { $$indexCreated: { fieldName: 'idefix', unique: false, sparse: false } })
+
+                done()
+              })
+            })
+          })
         })
-        ;
+      })
+    })
 
-        d.insert({ hello: "world" }, function () {
-          d.update({ hello: "world" }, { $set: { hello: "earth" } }, {}, function () {
-            d.ensureIndex({ fieldName: 'idefix' }, function () {
-              var _data = fs.readFileSync(hookTestFilename, 'utf8')
-                , data = _data.split('\n')
-                , doc0 = bd(data[0])
-                , doc1 = bd(data[1])
-                , idx = bd(data[2])
-                , _id
-              ;
-
-              data.length.should.equal(4);
-
-              doc0 = model.deserialize(doc0);
-              Object.keys(doc0).length.should.equal(2);
-              doc0.hello.should.equal('world');
-
-              doc1 = model.deserialize(doc1);
-              Object.keys(doc1).length.should.equal(2);
-              doc1.hello.should.equal('earth');
-
-              doc0._id.should.equal(doc1._id);
-              _id = doc0._id;
-
-              idx = model.deserialize(idx);
-              assert.deepEqual(idx, { '$$indexCreated': { fieldName: 'idefix' } });
-
-              d.persistence.persistCachedDatabase(function () {
-                var _data = fs.readFileSync(hookTestFilename, 'utf8')
-                  , data = _data.split('\n')
-                  , doc0 = bd(data[0])
-                  , idx = bd(data[1])
-                ;
-
-                data.length.should.equal(3);
-
-                doc0 = model.deserialize(doc0);
-                Object.keys(doc0).length.should.equal(2);
-                doc0.hello.should.equal('earth');
-
-                doc0._id.should.equal(_id);
-
-                idx = model.deserialize(idx);
-                assert.deepEqual(idx, { '$$indexCreated': { fieldName: 'idefix', unique: false, sparse: false } });
-
-                done();
-              });
-            });
-          });
-        });
-      });
-    });
-
-    it("Deserialization hook is correctly used when loading data", function (done) {
-      var hookTestFilename = 'workspace/hookTest.db'
-      storage.ensureFileDoesntExist(hookTestFilename, function () {
-        var d = new Datastore({ filename: hookTestFilename, autoload: true
-          , afterSerialization: as
-          , beforeDeserialization: bd
+    it('Deserialization hook is correctly used when loading data', function (done) {
+      const hookTestFilename = 'workspace/hookTest.db'
+      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+        const d = new Datastore({
+          filename: hookTestFilename,
+          autoload: true,
+          afterSerialization: as,
+          beforeDeserialization: bd
         })
-        ;
 
-        d.insert({ hello: "world" }, function (err, doc) {
-          var _id = doc._id;
-          d.insert({ yo: "ya" }, function () {
-            d.update({ hello: "world" }, { $set: { hello: "earth" } }, {}, function () {
-              d.remove({ yo: "ya" }, {}, function () {
+        // eslint-disable-next-line n/handle-callback-err
+        d.insert({ hello: 'world' }, function (err, doc) {
+          const _id = doc._id
+          d.insert({ yo: 'ya' }, function () {
+            d.update({ hello: 'world' }, { $set: { hello: 'earth' } }, {}, function () {
+              d.remove({ yo: 'ya' }, {}, function () {
                 d.ensureIndex({ fieldName: 'idefix' }, function () {
-                  var _data = fs.readFileSync(hookTestFilename, 'utf8')
-                    , data = _data.split('\n')
-                  ;
+                  const _data = fs.readFileSync(hookTestFilename, 'utf8')
+                  const data = _data.split('\n')
 
-                  data.length.should.equal(6);
+                  data.length.should.equal(6)
 
                   // Everything is deserialized correctly, including deletes and indexes
-                  var d = new Datastore({ filename: hookTestFilename
-                    , afterSerialization: as
-                    , beforeDeserialization: bd
+                  const d = new Datastore({
+                    filename: hookTestFilename,
+                    afterSerialization: as,
+                    beforeDeserialization: bd
                   })
-                  ;
                   d.loadDatabase(function () {
+                    // eslint-disable-next-line n/handle-callback-err
                     d.find({}, function (err, docs) {
-                      docs.length.should.equal(1);
-                      docs[0].hello.should.equal("earth");
-                      docs[0]._id.should.equal(_id);
+                      docs.length.should.equal(1)
+                      docs[0].hello.should.equal('earth')
+                      docs[0]._id.should.equal(_id)
 
-                      Object.keys(d.indexes).length.should.equal(2);
-                      Object.keys(d.indexes).indexOf("idefix").should.not.equal(-1);
+                      Object.keys(d.indexes).length.should.equal(2)
+                      Object.keys(d.indexes).indexOf('idefix').should.not.equal(-1)
 
-                      done();
-                    });
-                  });
-                });
-              });
-            });
-          });
-        });
-      });
-    });
+                      done()
+                    })
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    })
 
-  });   // ==== End of 'Serialization hooks' ==== //
+    const hooksDb = 'workspace/hooks/test.db'
+    const mismatched = 'beforeDeserialization is not the reverse of afterSerialization, cautiously refusing to start NeDB to prevent dataloss'
+    const lineBreak = 'afterSerialization must not return a line break, the document would be lost'
+    const kinds = { sync: hook => hook, async: hook => async s => hook(s) }
+
+    const removeHooksDb = () => fs.rmSync('workspace/hooks', { recursive: true, force: true })
+    beforeEach(removeHooksDb)
+    afterEach(removeHooksDb)
+
+    const countingHooks = () => {
+      const calls = { after: 0, before: 0 }
+      return {
+        calls,
+        afterSerialization: s => { calls.after += 1; return as(s) },
+        beforeDeserialization: s => { calls.before += 1; return bd(s) }
+      }
+    }
+
+    // Puts a line break where a document has a |
+    const breakingHooks = {
+      afterSerialization: s => s.replace('|', '\n'),
+      beforeDeserialization: s => s.replace('\n', '|')
+    }
+
+    for (const [kind, wrap] of Object.entries(kinds)) {
+      it(`Loading refuses hooks that are not the reverse of one another, ${kind}`, async function () {
+        const db = new Datastore({ filename: hooksDb, afterSerialization: wrap(as), beforeDeserialization: wrap(s => s) })
+        await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+        assert.isFalse(fs.existsSync('workspace/hooks'))
+      })
+
+      it(`Loading rejects with the error of a hook which fails, ${kind}`, async function () {
+        const error = new Error('No key')
+        const fail = wrap(() => { throw error })
+        for (const hooks of [
+          { afterSerialization: fail, beforeDeserialization: bd },
+          { afterSerialization: as, beforeDeserialization: fail }
+        ]) {
+          const db = new Datastore({ filename: hooksDb, ...hooks })
+          assert.strictEqual(await db.loadDatabaseAsync().catch(err => err), error)
+          assert.isFalse(fs.existsSync('workspace/hooks'))
+        }
+      })
+    }
+
+    it('Loading does not change an existing datafile if the hooks don\'t match', async function () {
+      const text = as(model.serialize({ _id: '1' })) + '\n'
+      fs.mkdirSync('workspace/hooks')
+      fs.writeFileSync(hooksDb, text)
+      const db = new Datastore({ filename: hooksDb, afterSerialization: as, beforeDeserialization: s => s })
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+      assert.deepEqual(db.getAllData(), [])
+    })
+
+    it('After a check which failed, calls keep waiting and the next load checks again', async function () {
+      let key = 'wrong'
+      const db = new Datastore({
+        filename: hooksDb,
+        afterSerialization: as,
+        beforeDeserialization: s => key === 'wrong' ? s : bd(s)
+      })
+      let inserted = false
+      const insert = db.insertAsync({ _id: '1' }).then(() => { inserted = true })
+
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      assert.isFalse(inserted)
+
+      key = 'right'
+      await db.loadDatabaseAsync()
+      await insert
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), as(model.serialize({ _id: '1' })) + '\n')
+    })
+
+    it('testSerializationHooks: false skips the check', async function () {
+      const db = new Datastore({ filename: hooksDb, afterSerialization: as, beforeDeserialization: s => s, testSerializationHooks: false })
+      await db.loadDatabaseAsync()
+    })
+
+    it('In-memory datastores skip the check', async function () {
+      const hooks = countingHooks()
+      const db = new Datastore({ inMemoryOnly: true, ...hooks })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 0, before: 0 })
+    })
+
+    it('The check runs once per datastore', async function () {
+      const hooks = countingHooks()
+      const db = new Datastore({ filename: hooksDb, ...hooks })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 29, before: 29 })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 29, before: 29 })
+      await db.insertAsync({ a: 1 })
+      assert.deepEqual(hooks.calls, { after: 30, before: 29 })
+    })
+
+    it('A save fails if the hook returns a line break', async function () {
+      const db = new Datastore({ filename: hooksDb, ...breakingHooks })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      const text = fs.readFileSync(hooksDb, 'utf8')
+
+      await assertRejects(db.insertAsync({ t: 'a|b' }), { message: lineBreak })
+      await assertRejects(db.insertAsync([{ _id: '2' }, { t: 'a|b' }]), { message: lineBreak })
+      await assertRejects(db.updateAsync({ _id: '1' }, { $set: { t: 'a|b' } }), { message: lineBreak })
+      assert.deepEqual(await db.findAsync({}), [{ _id: '1' }])
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+    })
+
+    it('A compaction fails before writing anything if the hook returns a line break', async function () {
+      let broken = false
+      const db = new Datastore({
+        filename: hooksDb,
+        afterSerialization: s => broken ? breakingHooks.afterSerialization(s) : s,
+        beforeDeserialization: breakingHooks.beforeDeserialization
+      })
+      await db.loadDatabaseAsync()
+      await db.insertAsync([{ _id: '1' }, { _id: '2', t: 'a|b' }])
+      const text = fs.readFileSync(hooksDb, 'utf8')
+
+      broken = true
+      await assertRejects(db.compactDatafileAsync(), { message: lineBreak })
+      await assertRejects(db.loadDatabaseAsync(), { message: lineBreak })
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+      assert.isFalse(fs.existsSync(hooksDb + '~'))
+      assert.equal(db.getAllData().length, 2)
+    })
+
+    it('A hook can return other line breaks, or something which only converts to a string', async function () {
+      const hooks = {
+        afterSerialization: s => ({ toString: () => '\r\u2028' + s }),
+        beforeDeserialization: s => String(s).slice(2)
+      }
+      const db = new Datastore({ filename: hooksDb, ...hooks })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      await db.compactDatafileAsync()
+
+      const reloaded = new Datastore({ filename: hooksDb, corruptAlertThreshold: 0, ...hooks })
+      await reloaded.loadDatabaseAsync()
+      assert.deepEqual(reloaded.getAllData(), [{ _id: '1' }])
+    })
+  }) // ==== End of 'Serialization hooks' ==== //
 
   describe('Prevent dataloss when persisting data', function () {
-
     it('Creating a datastore with in memory as true and a bad filename wont cause an error', function () {
-      new Datastore({ filename: 'workspace/bad.db~', inMemoryOnly: true });
+      // eslint-disable-next-line no-new
+      new Datastore({ filename: 'workspace/bad.db~', inMemoryOnly: true })
     })
 
     it('Creating a persistent datastore with a bad filename will cause an error', function () {
-      (function () { new Datastore({ filename: 'workspace/bad.db~' }); }).should.throw();
+      // eslint-disable-next-line no-new
+      (function () { new Datastore({ filename: 'workspace/bad.db~' }) }).should.throw()
     })
 
-    it('If no file exists, ensureDatafileIntegrity creates an empty datafile', function (done) {
-      var p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } });
+    it('If no file stat, ensureDatafileIntegrity creates an empty datafile', function (done) {
+      const p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } })
 
-      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db'); }
-      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~'); }
+      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db') }
+      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~') }
 
-      fs.existsSync('workspace/it.db').should.equal(false);
-      fs.existsSync('workspace/it.db~').should.equal(false);
+      fs.existsSync('workspace/it.db').should.equal(false)
+      fs.existsSync('workspace/it.db~').should.equal(false)
 
-      storage.ensureDatafileIntegrity(p.filename, function (err) {
-        assert.isNull(err);
+      callbackify(storage.ensureDatafileIntegrityAsync)(p.filename, function (err) {
+        assert.isNull(err)
 
-        fs.existsSync('workspace/it.db').should.equal(true);
-        fs.existsSync('workspace/it.db~').should.equal(false);
+        fs.existsSync('workspace/it.db').should.equal(true)
+        fs.existsSync('workspace/it.db~').should.equal(false)
 
-        fs.readFileSync('workspace/it.db', 'utf8').should.equal('');
+        fs.readFileSync('workspace/it.db', 'utf8').should.equal('')
 
-        done();
-      });
-    });
+        done()
+      })
+    })
 
-    it('If only datafile exists, ensureDatafileIntegrity will use it', function (done) {
-      var p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } });
+    it('If only datafile stat, ensureDatafileIntegrity will use it', function (done) {
+      const p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } })
 
-      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db'); }
-      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~'); }
+      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db') }
+      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~') }
 
-      fs.writeFileSync('workspace/it.db', 'something', 'utf8');
+      fs.writeFileSync('workspace/it.db', 'something', 'utf8')
 
-      fs.existsSync('workspace/it.db').should.equal(true);
-      fs.existsSync('workspace/it.db~').should.equal(false);
+      fs.existsSync('workspace/it.db').should.equal(true)
+      fs.existsSync('workspace/it.db~').should.equal(false)
 
-      storage.ensureDatafileIntegrity(p.filename, function (err) {
-        assert.isNull(err);
+      callbackify(storage.ensureDatafileIntegrityAsync)(p.filename, function (err) {
+        assert.isNull(err)
 
-        fs.existsSync('workspace/it.db').should.equal(true);
-        fs.existsSync('workspace/it.db~').should.equal(false);
+        fs.existsSync('workspace/it.db').should.equal(true)
+        fs.existsSync('workspace/it.db~').should.equal(false)
 
-        fs.readFileSync('workspace/it.db', 'utf8').should.equal('something');
+        fs.readFileSync('workspace/it.db', 'utf8').should.equal('something')
 
-        done();
-      });
-    });
+        done()
+      })
+    })
 
-    it('If temp datafile exists and datafile doesnt, ensureDatafileIntegrity will use it (cannot happen except upon first use)', function (done) {
-      var p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } });
+    it('If temp datafile stat and datafile doesnt, ensureDatafileIntegrity will use it (cannot happen except upon first use)', function (done) {
+      const p = new Persistence({ db: { inMemoryOnly: false, filename: 'workspace/it.db' } })
 
-      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db'); }
-      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~~'); }
+      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db') }
+      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~~') }
 
-      fs.writeFileSync('workspace/it.db~', 'something', 'utf8');
+      fs.writeFileSync('workspace/it.db~', 'something', 'utf8')
 
-      fs.existsSync('workspace/it.db').should.equal(false);
-      fs.existsSync('workspace/it.db~').should.equal(true);
+      fs.existsSync('workspace/it.db').should.equal(false)
+      fs.existsSync('workspace/it.db~').should.equal(true)
 
-      storage.ensureDatafileIntegrity(p.filename, function (err) {
-        assert.isNull(err);
+      callbackify(storage.ensureDatafileIntegrityAsync)(p.filename, function (err) {
+        assert.isNull(err)
 
-        fs.existsSync('workspace/it.db').should.equal(true);
-        fs.existsSync('workspace/it.db~').should.equal(false);
+        fs.existsSync('workspace/it.db').should.equal(true)
+        fs.existsSync('workspace/it.db~').should.equal(false)
 
-        fs.readFileSync('workspace/it.db', 'utf8').should.equal('something');
+        fs.readFileSync('workspace/it.db', 'utf8').should.equal('something')
 
-        done();
-      });
-    });
+        done()
+      })
+    })
 
     // Technically it could also mean the write was successful but the rename wasn't, but there is in any case no guarantee that the data in the temp file is whole so we have to discard the whole file
     it('If both temp and current datafiles exist, ensureDatafileIntegrity will use the datafile, as it means that the write of the temp file failed', function (done) {
-      var theDb = new Datastore({ filename: 'workspace/it.db' });
+      const theDb = new Datastore({ filename: 'workspace/it.db' })
 
-      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db'); }
-      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~'); }
+      if (fs.existsSync('workspace/it.db')) { fs.unlinkSync('workspace/it.db') }
+      if (fs.existsSync('workspace/it.db~')) { fs.unlinkSync('workspace/it.db~') }
 
-      fs.writeFileSync('workspace/it.db', '{"_id":"0","hello":"world"}', 'utf8');
-      fs.writeFileSync('workspace/it.db~', '{"_id":"0","hello":"other"}', 'utf8');
+      fs.writeFileSync('workspace/it.db', '{"_id":"0","hello":"world"}', 'utf8')
+      fs.writeFileSync('workspace/it.db~', '{"_id":"0","hello":"other"}', 'utf8')
 
-      fs.existsSync('workspace/it.db').should.equal(true);
-      fs.existsSync('workspace/it.db~').should.equal(true);
+      fs.existsSync('workspace/it.db').should.equal(true)
+      fs.existsSync('workspace/it.db~').should.equal(true)
 
-      storage.ensureDatafileIntegrity(theDb.persistence.filename, function (err) {
-        assert.isNull(err);
+      callbackify(storage.ensureDatafileIntegrityAsync)(theDb.persistence.filename, function (err) {
+        assert.isNull(err)
 
-        fs.existsSync('workspace/it.db').should.equal(true);
-        fs.existsSync('workspace/it.db~').should.equal(true);
+        fs.existsSync('workspace/it.db').should.equal(true)
+        fs.existsSync('workspace/it.db~').should.equal(true)
 
-        fs.readFileSync('workspace/it.db', 'utf8').should.equal('{"_id":"0","hello":"world"}');
+        fs.readFileSync('workspace/it.db', 'utf8').should.equal('{"_id":"0","hello":"world"}')
 
         theDb.loadDatabase(function (err) {
-          assert.isNull(err);
+          assert.isNull(err)
           theDb.find({}, function (err, docs) {
-            assert.isNull(err);
-            docs.length.should.equal(1);
-            docs[0].hello.should.equal("world");
-            fs.existsSync('workspace/it.db').should.equal(true);
-            fs.existsSync('workspace/it.db~').should.equal(false);
-            done();
-          });
-        });
-      });
-    });
+            assert.isNull(err)
+            docs.length.should.equal(1)
+            docs[0].hello.should.equal('world')
+            fs.existsSync('workspace/it.db').should.equal(true)
+            fs.existsSync('workspace/it.db~').should.equal(false)
+            done()
+          })
+        })
+      })
+    })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state', function (done) {
       d.insert({ hello: 'world' }, function () {
+        // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
-          docs.length.should.equal(1);
+          docs.length.should.equal(1)
 
-          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb); }
-          if (fs.existsSync(testDb + '~')) { fs.unlinkSync(testDb + '~'); }
-          fs.existsSync(testDb).should.equal(false);
+          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb) }
+          if (fs.existsSync(testDb + '~')) { fs.unlinkSync(testDb + '~') }
+          fs.existsSync(testDb).should.equal(false)
 
-          fs.writeFileSync(testDb + '~', 'something', 'utf8');
-          fs.existsSync(testDb + '~').should.equal(true);
+          fs.writeFileSync(testDb + '~', 'something', 'utf8')
+          fs.existsSync(testDb + '~').should.equal(true)
 
-          d.persistence.persistCachedDatabase(function (err) {
-            var contents = fs.readFileSync(testDb, 'utf8');
-            assert.isNull(err);
-            fs.existsSync(testDb).should.equal(true);
-            fs.existsSync(testDb + '~').should.equal(false);
+          callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
+            const contents = fs.readFileSync(testDb, 'utf8')
+            assert.isNull(err)
+            fs.existsSync(testDb).should.equal(true)
+            fs.existsSync(testDb + '~').should.equal(false)
             if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
-              throw new Error("Datafile contents not as expected");
+              throw new Error('Datafile contents not as expected')
             }
-            done();
-          });
-        });
-      });
-    });
+            done()
+          })
+        })
+      })
+    })
 
     it('After a persistCachedDatabase, there should be no temp or old filename', function (done) {
       d.insert({ hello: 'world' }, function () {
+        // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
-          docs.length.should.equal(1);
+          docs.length.should.equal(1)
 
-          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb); }
-          if (fs.existsSync(testDb + '~')) { fs.unlinkSync(testDb + '~'); }
-          fs.existsSync(testDb).should.equal(false);
-          fs.existsSync(testDb + '~').should.equal(false);
+          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb) }
+          if (fs.existsSync(testDb + '~')) { fs.unlinkSync(testDb + '~') }
+          fs.existsSync(testDb).should.equal(false)
+          fs.existsSync(testDb + '~').should.equal(false)
 
-          fs.writeFileSync(testDb + '~', 'bloup', 'utf8');
-          fs.existsSync(testDb + '~').should.equal(true);
+          fs.writeFileSync(testDb + '~', 'bloup', 'utf8')
+          fs.existsSync(testDb + '~').should.equal(true)
 
-          d.persistence.persistCachedDatabase(function (err) {
-            var contents = fs.readFileSync(testDb, 'utf8');
-            assert.isNull(err);
-            fs.existsSync(testDb).should.equal(true);
-            fs.existsSync(testDb + '~').should.equal(false);
+          callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
+            const contents = fs.readFileSync(testDb, 'utf8')
+            assert.isNull(err)
+            fs.existsSync(testDb).should.equal(true)
+            fs.existsSync(testDb + '~').should.equal(false)
             if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
-              throw new Error("Datafile contents not as expected");
+              throw new Error('Datafile contents not as expected')
             }
-            done();
-          });
-        });
-      });
-    });
+            done()
+          })
+        })
+      })
+    })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state even if there is a temp datafile', function (done) {
       d.insert({ hello: 'world' }, function () {
+        // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
-          docs.length.should.equal(1);
+          docs.length.should.equal(1)
 
-          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb); }
-          fs.writeFileSync(testDb + '~', 'blabla', 'utf8');
-          fs.existsSync(testDb).should.equal(false);
-          fs.existsSync(testDb + '~').should.equal(true);
+          if (fs.existsSync(testDb)) { fs.unlinkSync(testDb) }
+          fs.writeFileSync(testDb + '~', 'blabla', 'utf8')
+          fs.existsSync(testDb).should.equal(false)
+          fs.existsSync(testDb + '~').should.equal(true)
 
-          d.persistence.persistCachedDatabase(function (err) {
-            var contents = fs.readFileSync(testDb, 'utf8');
-            assert.isNull(err);
-            fs.existsSync(testDb).should.equal(true);
-            fs.existsSync(testDb + '~').should.equal(false);
+          callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
+            const contents = fs.readFileSync(testDb, 'utf8')
+            assert.isNull(err)
+            fs.existsSync(testDb).should.equal(true)
+            fs.existsSync(testDb + '~').should.equal(false)
             if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
-              throw new Error("Datafile contents not as expected");
+              throw new Error('Datafile contents not as expected')
             }
-            done();
-          });
-        });
-      });
-    });
+            done()
+          })
+        })
+      })
+    })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state even if there is a temp datafile', function (done) {
-      var dbFile = 'workspace/test2.db', theDb;
+      const dbFile = 'workspace/test2.db'
 
-      if (fs.existsSync(dbFile)) { fs.unlinkSync(dbFile); }
-      if (fs.existsSync(dbFile + '~')) { fs.unlinkSync(dbFile + '~'); }
+      if (fs.existsSync(dbFile)) { fs.unlinkSync(dbFile) }
+      if (fs.existsSync(dbFile + '~')) { fs.unlinkSync(dbFile + '~') }
 
-      theDb = new Datastore({ filename: dbFile });
+      const theDb = new Datastore({ filename: dbFile })
 
       theDb.loadDatabase(function (err) {
-        var contents = fs.readFileSync(dbFile, 'utf8');
-        assert.isNull(err);
-        fs.existsSync(dbFile).should.equal(true);
-        fs.existsSync(dbFile + '~').should.equal(false);
-        if (contents != "") {
-          throw new Error("Datafile contents not as expected");
+        const contents = fs.readFileSync(dbFile, 'utf8')
+        assert.isNull(err)
+        fs.existsSync(dbFile).should.equal(true)
+        fs.existsSync(dbFile + '~').should.equal(false)
+        if (contents !== '') {
+          throw new Error('Datafile contents not as expected')
         }
-        done();
-      });
-    });
+        done()
+      })
+    })
 
     it('Persistence works as expected when everything goes fine', function (done) {
-      var dbFile = 'workspace/test2.db', theDb, theDb2, doc1, doc2;
+      const dbFile = 'workspace/test2.db'
+      let theDb, theDb2, doc1, doc2
 
-      async.waterfall([
-          async.apply(storage.ensureFileDoesntExist, dbFile)
-        , async.apply(storage.ensureFileDoesntExist, dbFile + '~')
-        , function (cb) {
-          theDb = new Datastore({ filename: dbFile });
-          theDb.loadDatabase(cb);
-        }
-        , function (cb) {
+      waterfall([
+        apply(callbackify(storage.ensureFileDoesntExistAsync), dbFile),
+        apply(callbackify(storage.ensureFileDoesntExistAsync), dbFile + '~'),
+        function (cb) {
+          theDb = new Datastore({ filename: dbFile })
+          theDb.loadDatabase(cb)
+        },
+        function (cb) {
           theDb.find({}, function (err, docs) {
-            assert.isNull(err);
-            docs.length.should.equal(0);
-            return cb();
-          });
+            assert.isNull(err)
+            docs.length.should.equal(0)
+            return cb()
+          })
+        },
+        function (cb) {
+          theDb.insert({ a: 'hello' }, function (err, _doc1) {
+            assert.isNull(err)
+            doc1 = _doc1
+            theDb.insert({ a: 'world' }, function (err, _doc2) {
+              assert.isNull(err)
+              doc2 = _doc2
+              return cb()
+            })
+          })
+        },
+        function (cb) {
+          theDb.find({}, function (err, docs) {
+            assert.isNull(err)
+            docs.length.should.equal(2)
+            docs.find(function (item) { return item._id === doc1._id }).a.should.equal('hello')
+            docs.find(function (item) { return item._id === doc2._id }).a.should.equal('world')
+            return cb()
+          })
+        },
+        function (cb) {
+          theDb.loadDatabase(cb)
+        },
+        function (cb) { // No change
+          theDb.find({}, function (err, docs) {
+            assert.isNull(err)
+            docs.length.should.equal(2)
+            docs.find(function (item) { return item._id === doc1._id }).a.should.equal('hello')
+            docs.find(function (item) { return item._id === doc2._id }).a.should.equal('world')
+            return cb()
+          })
+        },
+        function (cb) {
+          fs.existsSync(dbFile).should.equal(true)
+          fs.existsSync(dbFile + '~').should.equal(false)
+          return cb()
+        },
+        function (cb) {
+          theDb2 = new Datastore({ filename: dbFile })
+          theDb2.loadDatabase(cb)
+        },
+        function (cb) { // No change in second db
+          theDb2.find({}, function (err, docs) {
+            assert.isNull(err)
+            docs.length.should.equal(2)
+            docs.find(function (item) { return item._id === doc1._id }).a.should.equal('hello')
+            docs.find(function (item) { return item._id === doc2._id }).a.should.equal('world')
+            return cb()
+          })
+        },
+        function (cb) {
+          fs.existsSync(dbFile).should.equal(true)
+          fs.existsSync(dbFile + '~').should.equal(false)
+          return cb()
         }
-      , function (cb) {
-        theDb.insert({ a: 'hello' }, function (err, _doc1) {
-        assert.isNull(err);
-          doc1 = _doc1;
-          theDb.insert({ a: 'world' }, function (err, _doc2) {
-            assert.isNull(err);
-            doc2 = _doc2;
-            return cb();
-          });
-        });
-      }
-      , function (cb) {
-        theDb.find({}, function (err, docs) {
-          assert.isNull(err);
-          docs.length.should.equal(2);
-          _.find(docs, function (item) { return item._id === doc1._id }).a.should.equal('hello');
-          _.find(docs, function (item) { return item._id === doc2._id }).a.should.equal('world');
-          return cb();
-        });
-      }
-      , function (cb) {
-        theDb.loadDatabase(cb);
-      }
-      , function (cb) {   // No change
-        theDb.find({}, function (err, docs) {
-          assert.isNull(err);
-          docs.length.should.equal(2);
-          _.find(docs, function (item) { return item._id === doc1._id }).a.should.equal('hello');
-          _.find(docs, function (item) { return item._id === doc2._id }).a.should.equal('world');
-          return cb();
-        });
-      }
-      , function (cb) {
-        fs.existsSync(dbFile).should.equal(true);
-        fs.existsSync(dbFile + '~').should.equal(false);
-        return cb();
-      }
-      , function (cb) {
-        theDb2 = new Datastore({ filename: dbFile });
-        theDb2.loadDatabase(cb);
-      }
-      , function (cb) {   // No change in second db
-        theDb2.find({}, function (err, docs) {
-          assert.isNull(err);
-          docs.length.should.equal(2);
-          _.find(docs, function (item) { return item._id === doc1._id }).a.should.equal('hello');
-          _.find(docs, function (item) { return item._id === doc2._id }).a.should.equal('world');
-          return cb();
-        });
-      }
-      , function (cb) {
-        fs.existsSync(dbFile).should.equal(true);
-        fs.existsSync(dbFile + '~').should.equal(false);
-        return cb();
-      }
-      ], done);
-    });
+      ], done)
+    })
 
     // The child process will load the database with the given datafile, but the fs.writeFile function
     // is rewritten to crash the process before it finished (after 5000 bytes), to ensure data was not lost
     it('If system crashes during a loadDatabase, the former version is not lost', function (done) {
-      var N = 500, toWrite = "", i, doc_i;
+      const N = 500
+      let toWrite = ''
+      let i
+      let docI
 
       // Ensuring the state is clean
-      if (fs.existsSync('workspace/lac.db')) { fs.unlinkSync('workspace/lac.db'); }
-      if (fs.existsSync('workspace/lac.db~')) { fs.unlinkSync('workspace/lac.db~'); }
+      if (fs.existsSync('workspace/lac.db')) { fs.unlinkSync('workspace/lac.db') }
+      if (fs.existsSync('workspace/lac.db~')) { fs.unlinkSync('workspace/lac.db~') }
 
       // Creating a db file with 150k records (a bit long to load)
       for (i = 0; i < N; i += 1) {
-        toWrite += model.serialize({ _id: 'anid_' + i, hello: 'world' }) + '\n';
+        toWrite += model.serialize({ _id: 'anid_' + i, hello: 'world' }) + '\n'
       }
-      fs.writeFileSync('workspace/lac.db', toWrite, 'utf8');
+      fs.writeFileSync('workspace/lac.db', toWrite, 'utf8')
 
-      var datafileLength = fs.readFileSync('workspace/lac.db', 'utf8').length;
+      const datafileLength = fs.readFileSync('workspace/lac.db', 'utf8').length
+
+      assert(datafileLength > 5000)
 
       // Loading it in a separate process that we will crash before finishing the loadDatabase
-      child_process.fork('test_lac/loadAndCrash.test').on('exit', function (code) {
-        code.should.equal(1);   // See test_lac/loadAndCrash.test.js
+      fork('test_lac/loadAndCrash.test').on('exit', function (code) {
+        code.should.equal(1) // See test_lac/loadAndCrash.test.js
 
-        fs.existsSync('workspace/lac.db').should.equal(true);
-        fs.existsSync('workspace/lac.db~').should.equal(true);
-        fs.readFileSync('workspace/lac.db', 'utf8').length.should.equal(datafileLength);
-        fs.readFileSync('workspace/lac.db~', 'utf8').length.should.equal(5000);
+        fs.existsSync('workspace/lac.db').should.equal(true)
+        fs.existsSync('workspace/lac.db~').should.equal(true)
+        fs.readFileSync('workspace/lac.db', 'utf8').length.should.equal(datafileLength)
+        fs.readFileSync('workspace/lac.db~', 'utf8').length.should.equal(5000)
 
         // Reload database without a crash, check that no data was lost and fs state is clean (no temp file)
-        var db = new Datastore({ filename: 'workspace/lac.db' });
+        const db = new Datastore({ filename: 'workspace/lac.db' })
         db.loadDatabase(function (err) {
-          assert.isNull(err);
+          assert.isNull(err)
 
-          fs.existsSync('workspace/lac.db').should.equal(true);
-          fs.existsSync('workspace/lac.db~').should.equal(false);
-          fs.readFileSync('workspace/lac.db', 'utf8').length.should.equal(datafileLength);
+          fs.existsSync('workspace/lac.db').should.equal(true)
+          fs.existsSync('workspace/lac.db~').should.equal(false)
+          fs.readFileSync('workspace/lac.db', 'utf8').length.should.equal(datafileLength)
 
+          // eslint-disable-next-line n/handle-callback-err
           db.find({}, function (err, docs) {
-            docs.length.should.equal(N);
+            docs.length.should.equal(N)
             for (i = 0; i < N; i += 1) {
-              doc_i = _.find(docs, function (d) { return d._id === 'anid_' + i; });
-              assert.isDefined(doc_i);
-              assert.deepEqual({ hello: 'world', _id: 'anid_' + i }, doc_i);
+              docI = docs.find(function (d) { return d._id === 'anid_' + i })
+              assert.isDefined(docI)
+              assert.deepStrictEqual({ hello: 'world', _id: 'anid_' + i }, docI)
             }
-            return done();
-          });
-        });
-      });
-    });
+            return done()
+          })
+        })
+      })
+    })
 
     // Not run on Windows as there is no clean way to set maximum file descriptors. Not an issue as the code itself is tested.
-    it("Cannot cause EMFILE errors by opening too many file descriptors", function (done) {
-      this.timeout(10000);
-      if (process.platform === 'win32' || process.platform === 'win64') { return done(); }
-      child_process.execFile('test_lac/openFdsLaunch.sh', function (err, stdout, stderr) {
-        if (err) { return done(err); }
+    it('Cannot cause EMFILE errors by opening too many file descriptors', function (done) {
+      this.timeout(5000)
+      if (process.platform === 'win32' || process.platform === 'win64') { return done() }
+      execFile('test_lac/openFdsLaunch.sh', function (err, stdout, stderr) {
+        if (err) { return done(err) }
 
         // The subprocess will not output anything to stdout unless part of the test fails
         if (stdout.length !== 0) {
-          return done(stdout);
+          return done(stdout)
         } else {
-          return done();
+          return done()
         }
-      });
-    });
+      })
+    })
+  }) // ==== End of 'Prevent dataloss when persisting data' ====
 
-  });   // ==== End of 'Prevent dataloss when persisting data' ====
+  describe('Flushing to storage', function () {
+    const { open } = fs.promises
+    afterEach(() => { fs.promises.open = open })
 
+    const failWith = code => async () => { throw Object.assign(new Error(code), { code }) }
 
-  describe('ensureFileDoesntExist', function () {
+    // Returns the handle which the next flush gets
+    const fakeHandle = ({ sync = async () => {}, close = async () => {} } = {}) => {
+      const handle = { isClosed: false, sync, close: () => { handle.isClosed = true; return close() } }
+      fs.promises.open = async () => handle
+      return handle
+    }
 
-    it('Doesnt do anything if file already doesnt exist', function (done) {
-      storage.ensureFileDoesntExist('workspace/nonexisting', function (err) {
-        assert.isNull(err);
-        fs.existsSync('workspace/nonexisting').should.equal(false);
-        done();
-      });
-    });
+    const folder = { filename: 'x', isDir: true }
 
-    it('Deletes file if it exists', function (done) {
-      fs.writeFileSync('workspace/existing', 'hello world', 'utf8');
-      fs.existsSync('workspace/existing').should.equal(true);
+    it('The folder is also flushed after a rewrite has replaced the datafile', async function () {
+      const { rename } = fs.promises
+      const calls = []
+      fs.promises.open = async (name, ...args) => {
+        const handle = await open(name, ...args)
+        const sync = handle.sync.bind(handle)
+        handle.sync = () => {
+          calls.push(`flush ${name}`)
+          return sync()
+        }
+        return handle
+      }
+      fs.promises.rename = (...args) => {
+        calls.push('rename')
+        return rename(...args)
+      }
+      try {
+        await storage.crashSafeWriteFileLinesAsync(testDb, ['a'])
+      } finally {
+        fs.promises.rename = rename
+      }
+      assert.deepEqual(calls, ['flush workspace', `flush ${testDb}`, `flush ${testDb}~`, 'rename', 'flush workspace'])
+    })
 
-      storage.ensureFileDoesntExist('workspace/existing', function (err) {
-        assert.isNull(err);
-        fs.existsSync('workspace/existing').should.equal(false);
-        done();
-      });
-    });
+    it('A folder that can\'t be opened for flushing is ignored', async function () {
+      fs.promises.open = failWith('EISDIR')
+      await storage.flushToStorageAsync(folder)
+    })
 
-  });   // ==== End of 'ensureFileDoesntExist' ====
+    it('A folder that can\'t be flushed is ignored, and closed', async function () {
+      for (const code of ['EPERM', 'EISDIR']) {
+        const handle = fakeHandle({ sync: failWith(code) })
+        await storage.flushToStorageAsync(folder)
+        assert.isTrue(handle.isClosed)
+      }
+    })
 
+    it('Other errors of a folder are reported', async function () {
+      fs.promises.open = failWith('EACCES')
+      await assertRejects(storage.flushToStorageAsync(folder), 'EACCES')
+      const handle = fakeHandle({ sync: failWith('EIO') })
+      await assertRejects(storage.flushToStorageAsync(folder), 'Failed to flush to storage')
+      assert.isTrue(handle.isClosed)
+    })
 
-});
+    it('An error when flushing a file is always reported', async function () {
+      fs.promises.open = failWith('EISDIR')
+      await assertRejects(storage.flushToStorageAsync('x'), 'EISDIR')
+      for (const code of ['EPERM', 'EISDIR']) {
+        const handle = fakeHandle({ sync: failWith(code) })
+        await assertRejects(storage.flushToStorageAsync({ filename: 'x' }), 'Failed to flush to storage')
+        assert.isTrue(handle.isClosed)
+      }
+    })
+
+    it('An error while closing is reported', async function () {
+      for (const options of ['x', folder]) {
+        fakeHandle({ close: failWith('EIO') })
+        const error = await storage.flushToStorageAsync(options).then(() => assert.fail('should reject'), err => err)
+        assert.equal(error.message, 'Failed to flush to storage')
+        assert.equal(error.errorOnClose.code, 'EIO')
+      }
+    })
+  })
+
+  describe('Leftover temporary file', function () {
+    const { open, rename, rm } = fs.promises
+    const file = 'workspace/leftover.db'
+
+    const clean = () => { for (const name of [file, file + '~']) fs.rmSync(name, { force: true }) }
+    beforeEach(clean)
+    afterEach(() => {
+      Object.assign(fs.promises, { open, rename, rm })
+      clean()
+    })
+
+    const load = async () => {
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      return db
+    }
+    const ioError = async () => { throw new Error('EIO') }
+    const failRename = () => { fs.promises.rename = ioError }
+    const failFlushingTempFile = () => {
+      fs.promises.open = (name, ...args) => name === file + '~' ? ioError() : open(name, ...args)
+    }
+
+    it('A rewrite which fails before the rename removes it, and leaves the datafile unchanged', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      await db.removeAsync({ a: 1 })
+      await db.insertAsync({ a: 2 })
+      const contents = fs.readFileSync(file, 'utf8')
+      for (const fail of [failRename, failFlushingTempFile]) {
+        fail()
+        await assertRejects(db.compactDatafileAsync(), 'EIO')
+        Object.assign(fs.promises, { open, rename })
+        assert.isFalse(fs.existsSync(file + '~'))
+        assert.equal(fs.readFileSync(file, 'utf8'), contents)
+      }
+    })
+
+    it('The disk is full during a rewrite: the datafile stays as it is, and the next save works', async function () {
+      const { write, writev } = fs
+      const diskFull = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+      const db = await load()
+      await db.insertAsync([{ _id: '1' }, { _id: '2' }, { _id: '3' }])
+      await db.removeAsync({ _id: '2' })
+      await db.insertAsync({ _id: '4' })
+      const contents = fs.readFileSync(file, 'utf8')
+      const failAfterAPart = (fd, ...args) => {
+        fs.writeSync(fd, '{"_id"')
+        setImmediate(args.pop(), diskFull)
+      }
+      Object.assign(fs, { write: failAfterAPart, writev: failAfterAPart }) // What the stream calls
+      try {
+        assert.strictEqual(await db.compactDatafileAsync().catch(err => err), diskFull)
+      } finally {
+        Object.assign(fs, { write, writev })
+      }
+      assert.equal(fs.readFileSync(file, 'utf8'), contents)
+      assert.isFalse(fs.existsSync(file + '~'))
+
+      await db.insertAsync({ _id: '5' })
+      assert.equal(fs.readFileSync(file, 'utf8'), contents + '{"_id":"5"}\n')
+      await db.compactDatafileAsync()
+      assert.deepEqual((await load()).getAllData().map(({ _id }) => _id).sort(), ['1', '3', '4', '5'])
+    })
+
+    it('The error of the rewrite is reported if it can\'t be removed', async function () {
+      const db = await load()
+      failRename()
+      fs.promises.rm = async (...args) => {
+        if (fs.existsSync(file + '~')) throw new Error('EBUSY')
+        return rm(...args)
+      }
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+    })
+
+    it('It is removed if there is no datafile too, so that no later rewrite has to delete the only copy', async function () {
+      const db = await load()
+      await db.insertAsync([{ _id: '1' }, { _id: '2' }])
+      fs.unlinkSync(file)
+      failRename()
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+      assert.isFalse(fs.existsSync(file + '~'))
+      fs.promises.rename = rename
+      await db.compactDatafileAsync()
+      assert.isFalse(fs.existsSync(file + '~'))
+      assert.deepEqual((await load()).getAllData().map(({ _id }) => _id).sort(), ['1', '2'])
+    })
+
+    it('No document comes back after a failed compaction and dropDatabase', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      failRename()
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+      fs.promises.rename = rename
+      await db.dropDatabaseAsync()
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('No document comes back after dropDatabase if an earlier process left it', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.copyFileSync(file, file + '~')
+      await db.dropDatabaseAsync()
+      assert.isFalse(fs.existsSync(file + '~'))
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('dropDatabase also removes it if there is no datafile', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.renameSync(file, file + '~')
+      await db.dropDatabaseAsync()
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('dropDatabase removes it before the datafile, so that stopping in between brings nothing back', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.writeFileSync(file + '~', '{"_id":"old"}\n')
+      const { unlinkAsync } = storage
+      const removed = []
+      storage.unlinkAsync = async name => { removed.push(name); return unlinkAsync(name) }
+      try {
+        await db.dropDatabaseAsync()
+      } finally {
+        storage.unlinkAsync = unlinkAsync
+      }
+      assert.deepEqual(removed, [file + '~', file])
+    })
+  })
+
+  describe('Looking for the datafile fails', function () {
+    const { access } = fs.promises
+    const directory = 'workspace/lookup'
+    const file = directory + '/data.db'
+    const contents = '{"_id":"1"}\n'
+    const old = '{"_id":"old"}\n'
+
+    beforeEach(() => {
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.mkdirSync(directory, { recursive: true })
+    })
+
+    afterEach(() => {
+      fs.promises.access = access
+      fs.rmSync(directory, { recursive: true, force: true })
+    })
+
+    const failAccessOnce = (failing, code = 'EIO') => {
+      fs.promises.access = async (name, ...args) => {
+        if (name !== failing) return access(name, ...args)
+        fs.promises.access = access
+        throw Object.assign(new Error(`${code}: lookup failed`), { code })
+      }
+    }
+    const read = name => fs.readFileSync(name, 'utf8')
+
+    it('A load fails and leaves the datafile and a temporary file next to it alone', async function () {
+      fs.writeFileSync(file, contents)
+      fs.writeFileSync(file + '~', old)
+      const db = new Datastore({ filename: file })
+      failAccessOnce(file)
+      await assertRejects(db.loadDatabaseAsync(), 'EIO: lookup failed')
+      assert.equal(read(file), contents)
+      assert.equal(read(file + '~'), old)
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [{ _id: '1' }])
+    })
+
+    it('A load fails and keeps the temporary file if that can not be looked for', async function () {
+      fs.writeFileSync(file + '~', contents)
+      const db = new Datastore({ filename: file })
+      failAccessOnce(file + '~')
+      await assertRejects(db.loadDatabaseAsync(), 'EIO: lookup failed')
+      assert.isFalse(fs.existsSync(file))
+      assert.equal(read(file + '~'), contents)
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [{ _id: '1' }])
+    })
+
+    it('A datafile which exists after all is not emptied', async function () {
+      fs.writeFileSync(file, contents)
+      failAccessOnce(file, 'ENOENT')
+      await storage.ensureDatafileIntegrityAsync(file)
+      assert.equal(read(file), contents)
+    })
+
+    it('dropDatabase fails instead of reporting success', async function () {
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      failAccessOnce(file)
+      await assertRejects(db.dropDatabaseAsync(), 'EIO: lookup failed')
+      assert.equal(read(file), contents)
+    })
+
+    it('A missing datafile is still created, also in a folder which does not exist yet', async function () {
+      for (const filename of [file, directory + '/new/folder/data.db']) {
+        await new Datastore({ filename }).loadDatabaseAsync()
+        assert.equal(read(filename), '')
+      }
+    })
+
+    it('A link whose target does not exist yet still works', async function () {
+      if (process.platform === 'win32') this.skip()
+      fs.symlinkSync('target.db', file)
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      assert.include(read(file), '"_id":"1"')
+    })
+  })
+
+  describe('Partial writes', function () {
+    const { appendFile, stat, truncate } = fs.promises
+    const diskFull = new Error('ENOSPC: no space left on device')
+    const newDb = 'workspace/partial.db'
+
+    beforeEach(() => fs.rmSync(newDb, { force: true }))
+
+    afterEach(function () {
+      Object.assign(fs.promises, { appendFile, stat, truncate })
+      fs.rmSync(newDb, { force: true })
+    })
+
+    // The next append writes part of its data then fails, the following ones work
+    const failNextAppendAfter = nbChars => {
+      fs.promises.appendFile = async (filename, data) => {
+        fs.promises.appendFile = appendFile
+        fs.appendFileSync(filename, data.substring(0, nbChars))
+        throw diskFull
+      }
+    }
+
+    const failsWith = async (promise, expected) => assert.strictEqual(await promise.catch(e => e), expected)
+
+    const checkReloadedIds = async expected => {
+      const db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData().map(doc => doc._id).sort(), expected)
+    }
+
+    it('A line that was partially written does not corrupt the next one', async function () {
+      failNextAppendAfter(8)
+      await failsWith(d.insertAsync({ _id: 'failed' }), diskFull)
+      await d.insertAsync({ _id: 'next' })
+      await checkReloadedIds(['next'])
+    })
+
+    it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', async function () {
+      failNextAppendAfter(20) // First line and part of the second one
+      await failsWith(d.insertAsync([{ _id: 'failed1' }, { _id: 'failed2' }]), diskFull)
+      await checkReloadedIds([])
+    })
+
+    it('Undoing a failed index write does not affect documents inserted at the same time', async function () {
+      failNextAppendAfter(8)
+      const creation = d.ensureIndexAsync({ fieldName: 'a' })
+      const insertion = d.insertAsync({ _id: 'next' })
+      await failsWith(creation, diskFull)
+      await insertion
+      assert.deepEqual(Object.keys(d.indexes), ['_id'])
+      await checkReloadedIds(['next'])
+    })
+
+    it('A failed append leaves the file at its previous size in bytes, or empty if it did not exist', async function () {
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), '')
+
+      await storage.appendFileAsync(newDb, 'é€😀\n', 'utf8')
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), 'é€😀\n')
+    })
+
+    it('The error of the append is returned even if the file can not be cut back', async function () {
+      for (const brokenTruncate of [async () => { throw new Error('truncate') }, () => { throw new Error('truncate') }]) {
+        fs.promises.truncate = brokenTruncate
+        failNextAppendAfter(3)
+        await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      }
+    })
+
+    it('Nothing is written or cut if the size of the file can not be read', async function () {
+      const statError = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+      fs.writeFileSync(newDb, 'line\n')
+      fs.promises.stat = async () => { throw statError }
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'next\n', 'utf8'), statError)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), 'line\n')
+    })
+  }) // ==== End of 'Partial writes' ====
+
+  describe('TTL indexes', function () {
+    const { appendFileAsync } = storage
+    const hour = 3600 * 1000
+
+    afterEach(function () { storage.appendFileAsync = appendFileAsync })
+
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    const checkIds = async (db, expected) => {
+      const docs = await db.findAsync({})
+      assert.deepEqual(docs.map(doc => doc._id).sort(), expected)
+    }
+
+    const writeDatafile = (indexOptions, oldDate = new Date(Date.now() - 2 * hour)) => {
+      fs.writeFileSync(testDb, [
+        { _id: 'old', at: oldDate },
+        { _id: 'recent', at: new Date() },
+        { $$indexCreated: indexOptions }
+      ].map(line => model.serialize(line) + '\n').join(''), 'utf8')
+    }
+
+    it('Documents still expire after a reload', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await d.insertAsync([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'recent', at: new Date() }])
+      await checkIds(await load(), ['recent'])
+    })
+
+    it('Documents still expire after the datafile was compacted, even with a TTL of 0', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 0 })
+      await d.insertAsync([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'future', at: new Date(Date.now() + hour) }])
+      // Loading compacts the datafile, so the second load only sees what compaction wrote
+      await load()
+      await checkIds(await load(), ['future'])
+    })
+
+    it('A datafile whose index lost its TTL loads, and ensureIndex brings the TTL back without changing the index', async function () {
+      writeDatafile({ fieldName: 'at', unique: true, sparse: false })
+
+      const db = await load()
+      await checkIds(db, ['old', 'recent'])
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await checkIds(db, ['recent'])
+
+      const reloaded = await load()
+      assert.equal(reloaded.ttlIndexes.at, 3600)
+      assert.equal(reloaded.indexes.at.unique, true)
+    })
+
+    it('ensureIndex does not change the TTL of an index that already has one', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3 * 3600 })
+
+      const db = await load()
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await checkIds(db, ['old', 'recent'])
+    })
+
+    it('If the TTL added to an existing index can not be persisted, it is not applied', async function () {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false })
+
+      const db = await load()
+      storage.appendFileAsync = async () => { throw new Error('ENOSPC') }
+      await assertRejects(db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }), 'ENOSPC')
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'at'])
+      await checkIds(db, ['old', 'recent'])
+    })
+
+    it('A TTL that JSON can not represent, such as Infinity, does not become an immediate expiry', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: Infinity })
+      assert.include(fs.readFileSync(testDb, 'utf8'), '"expireAfterSeconds":null')
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('Removing a TTL index removes its TTL, which is not persisted if the index is created again without one', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
+
+      const db = await load()
+      await db.removeIndexAsync('at')
+      await db.ensureIndexAsync({ fieldName: 'at' })
+      await checkIds(db, ['old', 'recent'])
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('An index that could not be created does not leave its TTL behind', async function () {
+      const date = new Date(Date.now() - 2 * hour)
+      await d.insertAsync([{ _id: '1', at: date }, { _id: '2', at: date }])
+      const err = await d.ensureIndexAsync({ fieldName: 'at', unique: true, expireAfterSeconds: 3600 }).catch(e => e)
+      assert.equal(err.errorType, 'uniqueViolated')
+      await checkIds(d, ['1', '2'])
+    })
+
+    it('Calling ensureIndex with a null expireAfterSeconds does not add a TTL', async function () {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false })
+
+      const db = await load()
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      await checkIds(db, ['old', 'recent'])
+
+      await db.removeIndexAsync('at')
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      await checkIds(db, ['old', 'recent'])
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('Documents expire if the TTL index is on a nested field', async function () {
+      await d.ensureIndexAsync({ fieldName: 'nested.at', expireAfterSeconds: 3600 })
+      await d.insertAsync([
+        { _id: 'old', nested: { at: new Date(Date.now() - 2 * hour) } },
+        { _id: 'recent', nested: { at: new Date() } },
+        { _id: 'array', nested: [{ at: new Date(Date.now() - 2 * hour) }] },
+        { _id: 'null', nested: null },
+        { _id: 'none' }
+      ])
+      await checkIds(d, ['array', 'none', 'null', 'recent'])
+    })
+
+    it('An expiry of null is not written, and the index does not wait for it', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), '{"$$indexCreated":{"fieldName":"at"}}\n')
+      assert.equal(d._unsavedIndexes.size, 0)
+    })
+
+    it('ensureIndex without a TTL before the load has ended turns off the one which the datafile has', async function () {
+      for (const waits of [true, false]) {
+        writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
+        const db = new Datastore({ filename: testDb })
+        const creation = waits ? await db.ensureIndexAsync({ fieldName: 'at' }) : null
+        await Promise.all([creation, db.loadDatabaseAsync(), waits ? null : db.ensureIndexAsync({ fieldName: 'at' })])
+        await checkIds(db, ['old', 'recent'])
+        assert.deepEqual((await load()).ttlIndexes, {})
+      }
+    })
+
+    it('The _id index can not be given a TTL', async function () {
+      await d.insertAsync({ _id: new Date(0) })
+      await d.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 3600 })
+      await checkIds(d, [new Date(0)])
+    })
+
+    it('A datafile with expireAfterSeconds on several fields loads, and nothing expires', async function () {
+      const both = { _id: 'both', at: new Date(0), b: new Date(0) }
+      // An index on a field with a comma in its name is dropped, so it doesn't expire anything either
+      for (const [doc, expected] of [[both, ['_id', 'at,b']], [{ ...both, 'at,b': new Date(0) }, ['_id']]]) {
+        writeDatafile({ fieldName: 'at,b', unique: false, sparse: false, expireAfterSeconds: 3600 })
+        fs.appendFileSync(testDb, model.serialize(doc) + '\n')
+
+        for (let i = 0; i < 2; i += 1) {
+          const db = new Datastore({ filename: testDb })
+          db.on('warning', () => {})
+          await db.loadDatabaseAsync()
+          assert.deepEqual(Object.keys(db.indexes), expected)
+          assert.deepEqual(db.ttlIndexes, {})
+          await checkIds(db, ['both', 'old', 'recent'])
+        }
+      }
+    })
+  }) // ==== End of 'TTL indexes' ====
+
+  describe('Loading again', function () {
+    const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream } = storage
+    const diskError = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+
+    afterEach(function () { Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream }) })
+
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    const stateOf = db => ({
+      docs: db.getAllData(),
+      indexes: Object.keys(db.indexes).map(name => [db._getIndexOptions(name), db.indexes[name].getAll().length]),
+      saved: [...db._savedIndexes].map(([name, { index, expireAfterSeconds }]) => [name, index.unique, expireAfterSeconds]),
+      waiting: [...db._unsavedIndexes.keys()]
+    })
+
+    it('A load that fails leaves the datastore as it was, and compacting does not erase the datafile', async () => {
+      await d.insertAsync(Array.from({ length: 20 }, (_, i) => ({ _id: 'k' + i })))
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      const contents = fs.readFileSync(testDb, 'utf8')
+      fs.writeFileSync(testDb, 'garbage\n'.repeat(5) + contents)
+      await assertRejects(d.loadDatabaseAsync(), /corrupt/)
+      assert.equal(d.getAllData().length, 20)
+      assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+      await d.compactDatafileAsync()
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      assert.equal(reloaded.getAllData().length, 20)
+    })
+
+    const failures = {
+      'the datafile can not be read': {
+        prepare: () => {
+          storage.readFileStream = () => {
+            storage.readFileStream = readFileStream
+            return new Readable({ read () { this.destroy(diskError) } })
+          }
+        },
+        check: err => assert.equal(err.code, 'EIO')
+      },
+      'the datafile violates a unique index that is set in memory': {
+        prepare: () => fs.writeFileSync(testDb, '{"_id":"x","a":1}\n{"_id":"y","a":1}\n'),
+        check: err => assert.equal(err.errorType, 'uniqueViolated')
+      }
+    }
+    for (const [reason, { prepare, check }] of Object.entries(failures)) {
+      it(`Nothing changes and nothing is lost if ${reason}`, async function () {
+        await d.insertAsync(Array.from({ length: 20 }, (_, i) => ({ _id: 'k' + i, a: i, at: new Date() })))
+        await d.ensureIndexAsync({ fieldName: 'a', unique: true })
+        await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+        const before = stateOf(d)
+        prepare()
+        check(await d.loadDatabaseAsync().then(() => null, e => e))
+        assert.deepEqual(stateOf(d), before)
+
+        await d.compactDatafileAsync()
+        assert.deepEqual(stateOf(await load()), before)
+      })
+    }
+
+    const failRewrite = () => {
+      storage.crashSafeWriteFileLinesAsync = async () => {
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        throw diskError
+      }
+    }
+
+    it('If only the rewrite of a load fails, what it has read is kept, also by the next compaction', async function () {
+      await d.insertAsync({ _id: 'mine', a: 1, at: new Date() })
+      await d.ensureIndexAsync({ fieldName: 'a', unique: true })
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      fs.appendFileSync(testDb, '{"_id":"external","a":2}\n{"$$indexCreated":{"fieldName":"c","sparse":true}}\n')
+      failRewrite()
+      await assertRejects(d.loadDatabaseAsync(), /EIO/)
+      await assertRejects(d.insertAsync({ _id: 'other', a: 2 }), /unique/)
+      await d.insertAsync({ _id: 'later', a: 3 })
+      for (const compacts of [false, true]) {
+        if (compacts) await d.compactDatafileAsync()
+        const reloaded = await load()
+        assert.deepEqual(stateOf(reloaded), stateOf(d))
+        assert.sameMembers(reloaded.getAllData().map(doc => doc._id), ['mine', 'external', 'later'])
+        assert.deepEqual(Object.keys(reloaded.indexes), ['_id', 'a', 'at', 'c'])
+      }
+    })
+
+    describe('The datafile ends without a line feed, and the load does not rewrite it', function () {
+      const ids = db => db.getAllData().map(doc => doc._id).sort()
+      const external = '{"_id":"external"}'
+      const failAppend = () => {
+        storage.appendFileAsync = async () => {
+          storage.appendFileAsync = appendFileAsync
+          throw diskError
+        }
+      }
+
+      for (const count of [1, 30]) {
+        it(`What is written next starts a new line, after ${count} documents`, async function () {
+          await d.insertAsync(Array.from({ length: count }, (_, i) => ({ _id: 'k' + i })))
+          fs.appendFileSync(testDb, external)
+          failRewrite()
+          await assertRejects(d.loadDatabaseAsync(), /EIO/)
+          failAppend()
+          await assertRejects(d.insertAsync({ _id: 'failed' }), /EIO/) // The line is still unfinished
+          await d.insertAsync({ _id: 'later' })
+          await d.insertAsync({ _id: 'later2' })
+          assert.equal(fs.readFileSync(testDb, 'utf8').split('\n').length, count + 4)
+          const reloaded = await load()
+          assert.deepEqual(ids(reloaded), ids(d))
+          assert.equal(reloaded.getAllData().length, count + 3)
+        })
+      }
+
+      it('An index change starts a new line, too', async function () {
+        fs.appendFileSync(testDb, external)
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.ensureIndexAsync({ fieldName: 'a' })
+        assert.deepEqual(stateOf(await load()), stateOf(d))
+      })
+
+      it('Nothing is written to the unfinished line if the load was refused', async function () {
+        await d.ensureIndexAsync({ fieldName: 'a', unique: true })
+        await d.insertAsync({ _id: '1', a: 1 })
+        fs.appendFileSync(testDb, '{"_id":"external","a":1}')
+        await assertRejects(d.loadDatabaseAsync(), /unique/)
+        await d.insertAsync({ _id: 'later', a: 2 })
+        const lines = fs.readFileSync(testDb, 'utf8').split('\n')
+        assert.deepEqual(lines.slice(-3), ['{"_id":"external","a":1}', '{"_id":"later","a":2}', ''])
+      })
+
+      it('The same if the load was refused because the datafile is corrupt', async function () {
+        const contents = 'garbage\n'.repeat(5) + '{"_id":"1"}\n{"_id":"hal'
+        fs.writeFileSync(testDb, contents)
+        await assertRejects(d.loadDatabaseAsync(), /corrupt/)
+        await d.insertAsync({ _id: 'later' })
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents + '\n{"_id":"later"}\n')
+      })
+
+      const docs = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('')
+
+      it('A line which was only partly written stays as it is, also if it ends within a character', async function () {
+        const line = Buffer.from('{"_id":"€"}')
+        for (const length of [3, 9, 10, 11]) { // 9 and 10 end within the character
+          const contents = Buffer.concat([Buffer.from(docs), line.subarray(0, length)])
+          fs.writeFileSync(testDb, contents)
+          failRewrite()
+          await assertRejects(d.loadDatabaseAsync(), /EIO/)
+          failAppend()
+          await assertRejects(d.insertAsync({ _id: 'failed' }), /EIO/)
+          await d.insertAsync({ _id: 'later' })
+          await d.insertAsync({ _id: 'later2' })
+          const later = Buffer.from('\n{"_id":"later"}\n{"_id":"later2"}\n')
+          assert.equal(fs.readFileSync(testDb, 'latin1'), Buffer.concat([contents, later]).toString('latin1'))
+          assert.deepEqual(ids(await load()), ids(d))
+          assert.equal(d.getAllData().length, 22)
+        }
+      })
+
+      for (const [what, change, otherIds] of [
+        ['finishes that line', () => fs.appendFileSync(testDb, 'ternal"}'), ['external']],
+        ['finishes that line and adds another one', () => fs.appendFileSync(testDb, 'ternal"}\n{"_id":"external2"}'), ['external', 'external2']],
+        ['replaces the datafile', () => fs.writeFileSync(testDb, '{"_id":"external"}'), ['external']],
+        ['deletes the datafile', () => fs.unlinkSync(testDb), []]
+      ]) {
+        it(`Nothing is lost if something else ${what} before the next write`, async function () {
+          fs.writeFileSync(testDb, docs + '{"_id":"ex')
+          failRewrite()
+          await assertRejects(d.loadDatabaseAsync(), /EIO/)
+          change()
+          const before = fs.existsSync(testDb) ? fs.readFileSync(testDb, 'utf8') : ''
+          await d.insertAsync({ _id: 'later' })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), before + '\n{"_id":"later"}\n')
+          assert.includeMembers(ids(await load()), [...otherIds, 'later'])
+        })
+      }
+
+      it('A small datafile with such a line is refused, but nothing is erased, and compacting repairs it', async function () {
+        fs.writeFileSync(testDb, '{"_id":"ex')
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.insertAsync({ _id: 'later' })
+        const contents = '{"_id":"ex\n{"_id":"later"}\n'
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await assertRejects(load(), /corrupt/)
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+        await d.compactDatafileAsync()
+        assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":"later"}\n')
+        assert.deepEqual(ids(await load()), ['later'])
+      })
+
+      it('Compacting ends this, and a failed read does not', async function () {
+        fs.writeFileSync(testDb, external)
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        failures['the datafile can not be read'].prepare()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.insertAsync({ _id: '1' })
+        assert.equal(fs.readFileSync(testDb, 'utf8'), external + '\n{"_id":"1"}\n')
+
+        fs.writeFileSync(testDb, external)
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.compactDatafileAsync()
+        await d.insertAsync({ _id: '1' })
+        assert.equal(fs.readFileSync(testDb, 'utf8'), external + '\n{"_id":"1"}\n')
+      })
+    })
+
+    it('ensureIndex saves the expiry if the datafile has another one or none, and the load could not rewrite it', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      for (const expireAfterSeconds of [undefined, 7200]) {
+        fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'at', expireAfterSeconds } }) + '\n')
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+        for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 3600 })
+      }
+      const contents = fs.readFileSync(testDb, 'utf8')
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+    })
+
+    for (const [before, now, docs] of [
+      ['unique', 'not unique', [{ _id: '1', b: 1 }, { _id: '2', b: 1 }]],
+      ['not sparse', 'sparse', [{ _id: '1' }, { _id: '2' }]]
+    ]) {
+      it(`An expiry is saved with the options which the index has in the datafile by then, if it was ${before} and is ${now}`, async function () {
+        await d.ensureIndexAsync({ fieldName: 'b', unique: true })
+        const options = now === 'sparse' ? { fieldName: 'b', unique: true, sparse: true } : { fieldName: 'b' }
+        fs.writeFileSync(testDb, [...docs, { $$indexCreated: options }].map(line => model.serialize(line) + '\n').join(''))
+        failRewrite()
+        const loading = d.loadDatabaseAsync()
+        const changes = [d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.removeIndexAsync('b')]
+        const errors = []
+        storage.appendFileAsync = async (filename, ...args) => {
+          await appendFileAsync(filename, ...args)
+          const contents = fs.readFileSync(filename, 'utf8')
+          errors.push(await load().then(() => null, e => e)) // This rewrites the datafile
+          fs.writeFileSync(filename, contents)
+        }
+        await assertRejects(loading, /EIO/)
+        await Promise.all(changes)
+        assert.deepEqual(errors, [null, null])
+        assert.deepEqual(Object.keys((await load()).indexes), ['_id'])
+      })
+    }
+
+    it('Calls of ensureIndex around the reading of the datafile count as calls before it, whatever expiry it has', async function () {
+      for (const isLoaded of [true, false]) {
+        fs.writeFileSync(testDb, '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}\n')
+        const db = isLoaded ? d : new Datastore({ filename: testDb })
+        const changes = []
+        storage.crashSafeWriteFileLinesAsync = async () => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          assert.deepEqual(db.ttlIndexes, {})
+          changes.push(db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }))
+          throw diskError
+        }
+        const loading = db.loadDatabaseAsync()
+        changes.push(db.ensureIndexAsync({ fieldName: 'at' }))
+        await assertRejects(loading, /EIO/)
+        await Promise.all(changes)
+        if (!isLoaded) await db.loadDatabaseAsync()
+        for (const loaded of [db, await load()]) assert.deepEqual(loaded.ttlIndexes, { at: 3600 })
+      }
+    })
+
+    it('An index which something else has removed from the datafile is saved again, also if the load could not do it', async function () {
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      fs.writeFileSync(testDb, '{"_id":"1"}\n')
+      failRewrite()
+      await assertRejects(d.loadDatabaseAsync(), /EIO/)
+      assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      assert.deepEqual(stateOf(await load()), stateOf(d))
+    })
+
+    it('What was called before a load which can not rewrite the datafile is saved, whatever it has read', async function () {
+      await d.ensureIndexAsync({ fieldName: 'b', unique: true })
+      // The removal still has to be saved, although this can't be loaded with the index
+      fs.writeFileSync(testDb, [
+        '{"$$indexCreated":{"fieldName":"b","unique":true}}', '{"_id":"1","b":1,"at":1}', '{"_id":"2","b":1,"at":2}',
+        '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}'
+      ].join('\n') + '\n')
+      failRewrite()
+      const loading = d.loadDatabaseAsync()
+      const changes = [d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'at', unique: true, expireAfterSeconds: 3600 })]
+      await assertRejects(loading, /EIO/)
+      await Promise.all(changes)
+      for (const db of [d, await load()]) {
+        assert.equal(db.getAllData().length, 2)
+        assert.equal(db.indexes.at.unique, true)
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'at'])
+        assert.deepEqual(db.ttlIndexes, { at: 3600 })
+      }
+    })
+
+    it('ensureIndex fails if a load before its turn has refused the index, unless a later one accepts it', async function () {
+      for (const isAccepted of [false, true]) {
+        fs.writeFileSync(testDb, '{"_id":"1","b":1}\n{"_id":"2","b":1}\n')
+        const loads = [d.loadDatabaseAsync()]
+        if (isAccepted) {
+          loads[0].catch(() => {
+            fs.writeFileSync(testDb, '{"_id":"1","b":1}\n')
+            failRewrite()
+          })
+          loads.push(d.loadDatabaseAsync())
+        }
+        const creation = d.ensureIndexAsync({ fieldName: 'b', unique: true })
+        const errors = (await Promise.allSettled([creation, ...loads])).map(({ reason }) => reason?.errorType || reason?.code)
+        assert.deepEqual(errors, isAccepted ? [undefined, 'uniqueViolated', 'EIO'] : ['uniqueViolated', 'uniqueViolated'])
+        const reloaded = await load()
+        assert.deepEqual(Object.keys(reloaded.indexes), isAccepted ? ['_id', 'b'] : ['_id'])
+      }
+    })
+
+    it('An expiry is not lost if neither the rewrite of a load nor the removal of its index can be saved', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at' })
+      failRewrite()
+      const loading = d.loadDatabaseAsync()
+      const creation = d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      const removal = d.removeIndexAsync('at')
+      storage.appendFileAsync = async (filename, data, ...args) => {
+        if (data.includes('$$indexRemoved')) throw diskError
+        return appendFileAsync(filename, data, ...args)
+      }
+      await assertRejects(loading, /EIO/)
+      await creation
+      await assertRejects(removal, /EIO/)
+      for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 3600 })
+    })
+
+    it('Index changes around a load which can not rewrite the datafile are all made', async function () {
+      await d.insertAsync([{ _id: '1', a: 1, b: 1, f: 1 }, { _id: '2', a: 2, b: 2, f: 2 }])
+      for (const fieldName of ['a', 'b', 'e']) await d.ensureIndexAsync({ fieldName, unique: fieldName !== 'e' })
+
+      const changes = []
+      storage.crashSafeWriteFileLinesAsync = async () => {
+        changes.push(
+          d.removeIndexAsync('b'),
+          d.ensureIndexAsync({ fieldName: 'c', expireAfterSeconds: 3600 }), // was already waiting
+          d.ensureIndexAsync({ fieldName: 'e', expireAfterSeconds: 3600 }),
+          d.ensureIndexAsync({ fieldName: 'f', sparse: true })
+        )
+        throw diskError
+      }
+      const loading = d.loadDatabaseAsync()
+      changes.push(d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'c' }))
+      await assertRejects(loading, /EIO/)
+      storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+      await Promise.all(changes)
+
+      await d.insertAsync({ _id: '3', a: 1, b: 1 })
+      for (const db of [d, await load()]) {
+        assert.sameDeepMembers(stateOf(db).indexes, [
+          [{ fieldName: '_id', unique: true, sparse: false }, 3],
+          [{ fieldName: 'c', unique: false, sparse: false, expireAfterSeconds: 3600 }, 3],
+          [{ fieldName: 'e', unique: false, sparse: false, expireAfterSeconds: 3600 }, 3],
+          [{ fieldName: 'f', unique: false, sparse: true }, 2]
+        ])
+      }
+      // They hold the documents which are in use, not the ones that were loaded
+      for (const index of d._getAllIndexes()) {
+        assert.sameMembers(index.getAll(), d.getAllData().filter(doc => !index.sparse || doc.f))
+      }
+      assert.deepEqual(stateOf(d).waiting, [])
+    })
+
+    it('If an error comes after the datafile was replaced, memory is what the datafile holds', async function () {
+      const replaceThenFail = async (...args) => {
+        await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+      }
+      const failures = [
+        () => { storage.crashSafeWriteFileLinesAsync = replaceThenFail },
+        () => { d.once('compaction.done', () => { throw new Error('listener') }) }
+      ]
+      for (const fail of failures) {
+        fs.writeFileSync(testDb, '{"_id":"1","b":1}\n')
+        fail()
+        const loading = d.loadDatabaseAsync()
+        const creation = d.ensureIndexAsync({ fieldName: 'b', unique: true })
+        storage.appendFileAsync = async () => { throw diskError }
+        await assertRejects(loading, /last flush|listener/)
+        Object.assign(storage, { crashSafeWriteFileLinesAsync })
+        await creation // It was saved by the load
+
+        await assertRejects(d.removeIndexAsync('b'), /EIO/)
+        storage.appendFileAsync = appendFileAsync
+        await assertRejects(d.insertAsync({ _id: '2', b: 1 }), /unique/)
+        assert.deepEqual(stateOf(await load()), stateOf(d))
+        await d.removeIndexAsync('b')
+      }
+    })
+
+    it('A first load which can not rewrite the datafile keeps what it has read, but the calls which wait for a load still wait', async function () {
+      const contents = '{"_id":"1","b":1}\n{"_id":"2","b":1}\n{"$$indexCreated":{"fieldName":"a","unique":true,"sparse":true}}\n{"$$indexCreated":{"fieldName":"b"}}\n'
+      for (const isReplaced of [false, true]) {
+        fs.writeFileSync(testDb, contents)
+        const db = new Datastore({ filename: testDb })
+        let isInserted = false
+        const insertion = db.insertAsync({ _id: '3' }).then(() => { isInserted = true })
+        const changes = []
+        storage.crashSafeWriteFileLinesAsync = async (...args) => {
+          if (isReplaced) await crashSafeWriteFileLinesAsync(...args)
+          changes.push(db.ensureIndexAsync({ fieldName: 'b' }), db.ensureIndexAsync({ fieldName: 'c' }), db.removeIndexAsync('a'))
+          throw Object.assign(new Error('EIO'), isReplaced ? { datafileReplaced: true } : {})
+        }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await Promise.all(changes)
+        await assertRejects(db.ensureIndexAsync({ fieldName: 'd', unique: true }), /unique/)
+        await wait(5)
+        assert.equal(isInserted, false)
+        assert.deepEqual(db.getAllData().map(doc => doc._id), ['1', '2'])
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'c'])
+        assert.notInclude(fs.readFileSync(testDb, 'utf8'), '"c"')
+
+        await db.loadDatabaseAsync()
+        await insertion
+        for (const loaded of [db, await load()]) {
+          assert.equal(loaded.getAllData().length, 3)
+          assert.deepEqual(Object.keys(loaded.indexes), ['_id', 'b', 'c'])
+        }
+      }
+    })
+
+    for (const inFile of [false, true]) {
+      it(`An index which a failed write has taken out of memory is not saved by a load before its turn${inFile ? ', which takes the one of the datafile' : ''}`, async function () {
+        await d.insertAsync([{ _id: '1', b: 1 }, { _id: '2', b: 1 }])
+        if (inFile) fs.appendFileSync(testDb, '{"$$indexCreated":{"fieldName":"b"}}\n')
+        let creation
+        storage.appendFileAsync = async () => {
+          storage.appendFileAsync = appendFileAsync
+          creation = d.ensureIndexAsync({ fieldName: 'b', unique: true }).catch(e => e.errorType)
+          throw diskError
+        }
+        const removal = d.removeAsync({ _id: '1' })
+        const loading = d.loadDatabaseAsync()
+        await assertRejects(removal, /EIO/)
+        await loading
+        assert.equal(await creation, 'uniqueViolated')
+        for (const db of [d, await load()]) {
+          assert.equal(db.getAllData().length, 2)
+          assert.deepEqual(Object.keys(db.indexes), inFile ? ['_id', 'b'] : ['_id'])
+        }
+      })
+    }
+
+    it('Loading a datastore which is only in memory still empties it and keeps its indexes', async function () {
+      const db = new Datastore()
+      await db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 3600 })
+      await db.insertAsync({ a: 1 })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [])
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'a'])
+      assert.deepEqual(db.ttlIndexes, { a: 3600 })
+      await db.insertAsync({ a: 1 })
+      assert.equal(db.indexes.a.getAll().length, 1)
+    })
+
+    it('Loading a datastore which is only in memory after dropDatabase lets the waiting calls run', async function () {
+      const db = new Datastore()
+      await db.insertAsync({ _id: '1', b: 1 })
+      await db.dropDatabaseAsync()
+      const insertion = db.insertAsync({ _id: '2', b: 1 })
+      await db.loadDatabaseAsync()
+      await insertion
+      assert.deepEqual(db.getAllData(), [{ _id: '2', b: 1 }])
+
+      // But not if it's dropped once more
+      const loading = db.loadDatabaseAsync()
+      const drop = db.dropDatabaseAsync()
+      let isInserted = false
+      const waiting = db.insertAsync({ _id: '3' }).then(() => { isInserted = true })
+      await Promise.all([loading, drop])
+      await wait(5)
+      assert.equal(isInserted, false)
+      await db.loadDatabaseAsync()
+      await waiting
+      assert.deepEqual(db.getAllData(), [{ _id: '3' }])
+    })
+  }) // ==== End of 'Loading again' ====
+
+  describe('Indexes changed around loading', function () {
+    const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
+    const newFolder = 'workspace/missing'
+    const uniqueB = { fieldName: 'b', unique: true }
+    const duplicates = [{ _id: '1', b: 1 }, { _id: '2', b: 1 }]
+
+    beforeEach(() => fs.rmSync(newFolder, { recursive: true, force: true }))
+
+    afterEach(function () {
+      Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
+      fs.rmSync(newFolder, { recursive: true, force: true })
+    })
+
+    const writeLines = (...lines) => fs.writeFileSync(testDb, lines.map(line => model.serialize(line) + '\n').join(''))
+    const indexNames = db => Object.keys(db.indexes).slice(1) // without _id
+    const open = options => {
+      const db = new Datastore({ filename: testDb, ...options })
+      db.warnings = []
+      db.on('warning', w => db.warnings.push(w))
+      return db
+    }
+    const load = async (filename = testDb) => {
+      const db = open({ filename })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    it('ensureIndex before loading writes nothing, calls back, and is saved by the load', async function () {
+      const filename = newFolder + '/test.db'
+      const db = new Datastore({ filename })
+      const err = await new Promise(resolve => db.ensureIndex(uniqueB, resolve))
+      assert.isNull(err)
+      assert.equal(fs.existsSync(newFolder), false)
+
+      await db.loadDatabaseAsync()
+      assert.equal(db._unsavedIndexes.size, 0)
+      for (const loaded of [db, await load(filename)]) assert.equal(loaded.indexes.b.unique, true)
+    })
+
+    it('ensureIndex before loading does not damage a datafile with an unfinished last line', async function () {
+      writeLines(...[1, 2, 3, 4, 5].map(i => ({ _id: i })))
+      fs.appendFileSync(testDb, '{"_id":6,"b')
+      const db = open()
+      await db.ensureIndexAsync({ fieldName: 'b' })
+      await db.loadDatabaseAsync()
+      for (const loaded of [db, await load()]) {
+        assert.equal(loaded.getAllData().length, 5)
+        assert.deepEqual(indexNames(loaded), ['b'])
+      }
+    })
+
+    it('removeIndex before loading removes an index stored in the datafile', async function () {
+      writeLines(duplicates[0], { $$indexCreated: uniqueB })
+      const contents = fs.readFileSync(testDb, 'utf8')
+      const db = open()
+      await db.removeIndexAsync('b')
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+      // It is also remembered if the first load fails
+      storage.readFileStream = () => { throw new Error('EIO') }
+      await assertRejects(db.loadDatabaseAsync(), 'EIO')
+      storage.readFileStream = readFileStream
+      await db.loadDatabaseAsync()
+      assert.equal(db._unsavedIndexes.size, 0)
+      await db.insertAsync(duplicates[1])
+      for (const loaded of [db, await load()]) assert.deepEqual(indexNames(loaded), [])
+    })
+
+    it('removeIndex then ensureIndex before loading keeps the index', async function () {
+      for (const waits of [true, false]) {
+        writeLines(duplicates[0], { $$indexCreated: { ...uniqueB, expireAfterSeconds: 3600 } })
+        const db = open()
+        const loading = waits ? null : db.loadDatabaseAsync()
+        const changes = [db.removeIndexAsync('b'), db.ensureIndexAsync({ fieldName: 'b', sparse: true })]
+        if (waits) await Promise.all(changes)
+        await (loading || db.loadDatabaseAsync())
+        await Promise.all(changes)
+
+        // With the new options, since the old index was removed
+        await db.insertAsync(duplicates[1])
+        for (const loaded of [db, await load()]) {
+          assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: true })
+        }
+      }
+    })
+
+    it('If the datafile has the same index as ensureIndex before loading, it is only filled once', async function () {
+      const docs = [{ _id: 1, at: new Date() }, { _id: 2, at: new Date(Date.now() - 1) }]
+      const fills = async (inFile, options) => {
+        writeLines(...docs, { $$indexCreated: { fieldName: 'at', ...inFile } })
+        const db = open()
+        await db.ensureIndexAsync({ fieldName: 'at', ...options })
+        const { insert } = Index.prototype
+        let nbFills = 0
+        Index.prototype.insert = function (doc) {
+          if (this.fieldName === 'at' && Array.isArray(doc)) nbFills += 1
+          return insert.call(this, doc)
+        }
+        try {
+          await db.loadDatabaseAsync()
+        } finally {
+          Index.prototype.insert = insert
+        }
+        assert.equal(db._unsavedIndexes.size, 0)
+        for (const loaded of [db, await load()]) {
+          assert.deepEqual(loaded._getIndexOptions('at'), { fieldName: 'at', unique: false, sparse: false, ...options })
+          assert.sameDeepMembers(loaded.indexes.at.getAll(), docs)
+        }
+        return nbFills
+      }
+
+      const all = { unique: true, sparse: true, expireAfterSeconds: 3600 }
+      for (const options of [{}, all]) assert.equal(await fills(options, options), 1)
+      assert.equal(await fills({ unique: false, sparse: false }, {}), 1)
+      // The one of the datafile is still needed if the datafile can't be rewritten
+      for (const other of [{ unique: false }, { sparse: false }, { expireAfterSeconds: 3601 }, { expireAfterSeconds: undefined }]) {
+        assert.equal(await fills({ ...all, ...other }, all), 2)
+      }
+    })
+
+    it('ensureIndex called right after loadDatabase, without waiting, is kept after a reload', async function () {
+      for (const autoload of [false, true]) {
+        writeLines(duplicates[0])
+        const db = open({ autoload, onload: () => {} })
+        const loading = autoload ? db.autoloadPromise : db.loadDatabaseAsync()
+        await Promise.all([loading, db.ensureIndexAsync(uniqueB)])
+        for (const loaded of [db, await load()]) {
+          assert.equal(loaded.indexes.b.unique, true)
+          assert.equal(loaded.indexes.b.getAll().length, 1)
+        }
+      }
+    })
+
+    it('removeIndex called right after loadDatabase, without waiting, stays removed after a reload', async function () {
+      writeLines(duplicates[0], { $$indexCreated: uniqueB })
+      const db = open()
+      await Promise.all([db.loadDatabaseAsync(), db.removeIndexAsync('b')])
+      for (const loaded of [db, await load()]) assert.deepEqual(indexNames(loaded), [])
+    })
+
+    for (const moment of ['read', 'rewritten']) {
+      it(`removeIndex called while the datafile is being ${moment} again stays removed`, async function () {
+        await d.insertAsync(duplicates[0])
+        await d.ensureIndexAsync(uniqueB)
+        let removal
+        const change = () => { removal = d.removeIndexAsync('b') }
+        if (moment === 'read') storage.readFileStream = (...args) => { change(); return readFileStream(...args) }
+        else storage.crashSafeWriteFileLinesAsync = (...args) => { change(); return crashSafeWriteFileLinesAsync(...args) }
+        await d.loadDatabaseAsync()
+        Object.assign(storage, { readFileStream, crashSafeWriteFileLinesAsync })
+        assert.deepEqual(indexNames(d), [])
+
+        await removal
+        await d.insertAsync(duplicates[1])
+        for (const loaded of [d, await load()]) assert.deepEqual(indexNames(loaded), [])
+      })
+
+      it(`ensureIndex called while the datafile is being ${moment} again is saved`, async function () {
+        await d.insertAsync(duplicates[0])
+        let creation
+        const change = () => { creation = d.ensureIndexAsync(uniqueB) }
+        if (moment === 'read') storage.readFileStream = (...args) => { change(); return readFileStream(...args) }
+        else storage.crashSafeWriteFileLinesAsync = (...args) => { change(); return crashSafeWriteFileLinesAsync(...args) }
+        await d.loadDatabaseAsync()
+        Object.assign(storage, { readFileStream, crashSafeWriteFileLinesAsync })
+
+        await creation
+        await assertRejects(d.insertAsync(duplicates[1]), /unique/)
+        for (const loaded of [d, await load()]) {
+          assert.deepEqual(indexNames(loaded), ['b'])
+          assert.equal(loaded.indexes.b.getAll().length, 1)
+        }
+      })
+    }
+
+    it('After a failed first load, index changes do not write to the datafile', async function () {
+      const contents = 'garbage\n{"_id":"1"}\n{"$$indexCreated":{"fieldName":"a"}}\n'
+      fs.writeFileSync(testDb, contents)
+      const db = open()
+      await assertRejects(db.loadDatabaseAsync(), /corrupt/)
+      await db.removeIndexAsync('a')
+      await db.ensureIndexAsync({ fieldName: 'b' })
+      await db.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+      fs.writeFileSync(testDb, contents.replace('garbage\n', ''))
+      await db.loadDatabaseAsync()
+      for (const loaded of [db, await load()]) {
+        assert.deepEqual(indexNames(loaded), ['b'])
+        assert.deepEqual(loaded.ttlIndexes, { b: 3600 })
+      }
+    })
+
+    it('A TTL set by ensureIndex before the load takes precedence over the one in the datafile', async function () {
+      for (const waits of [true, false]) {
+        writeLines({ _id: 'old', at: new Date(Date.now() - 2 * 3600 * 1000) }, { _id: 'recent', at: new Date() }, { $$indexCreated: { fieldName: 'at', expireAfterSeconds: 3600 } })
+        const db = open()
+        const loading = waits ? null : db.loadDatabaseAsync()
+        await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3 * 3600 })
+        await (loading || db.loadDatabaseAsync())
+        for (const loaded of [db, await load()]) {
+          assert.equal((await loaded.findAsync({})).length, 2)
+          assert.deepEqual(loaded.ttlIndexes, { at: 3 * 3600 })
+        }
+      }
+    })
+
+    // When ensureIndex is called. Returns what it and the load have returned
+    const moments = {
+      'before loading': async (db, options) => {
+        await db.ensureIndexAsync(options)
+        return [db.loadDatabaseAsync()]
+      },
+      'right after loadDatabase': async (db, options) => [db.loadDatabaseAsync(), db.ensureIndexAsync(options)],
+      'while the datafile is read': async (db, options) => {
+        let creation
+        storage.readFileStream = (...args) => {
+          creation = db.ensureIndexAsync(options)
+          return readFileStream(...args)
+        }
+        await db.loadDatabaseAsync()
+        return [creation]
+      },
+      'while the datafile is rewritten': async (db, options) => {
+        let creation
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          creation = db.ensureIndexAsync(options)
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        await db.loadDatabaseAsync()
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        return [creation]
+      }
+    }
+
+    for (const [moment, call] of Object.entries(moments)) {
+      it(`Options given to ensureIndex ${moment} win over the ones in the datafile, and are saved`, async function () {
+        const variants = [{}, { unique: true }, { sparse: true }, { unique: true, sparse: true, expireAfterSeconds: 3600 }, { expireAfterSeconds: 7200 }]
+        for (const inFile of variants) {
+          for (const given of variants) {
+            writeLines({ _id: '1', b: 1 }, { _id: '2', b: 2 }, { $$indexCreated: { fieldName: 'b', ...inFile } })
+            const db = open()
+            await Promise.all(await call(db, { fieldName: 'b', ...given }))
+            Object.assign(storage, { readFileStream })
+            assert.equal(db._unsavedIndexes.size, 0)
+            for (const loaded of [db, await load()]) {
+              // What the call leaves out is off
+              assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false, ...given })
+              assert.equal(loaded.indexes.b.getAll().length, 2)
+              assert.equal(loaded._getAllIndexes().length, 2)
+            }
+          }
+        }
+      })
+    }
+
+    it('With autoload, options given to ensureIndex win over the ones in the datafile', async function () {
+      writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b' } })
+      const db = open({ autoload: true })
+      await db.ensureIndexAsync(uniqueB)
+      await assertRejects(db.insertAsync(duplicates[1]), /unique/)
+      await assertRejects((await load()).insertAsync(duplicates[1]), /unique/)
+    })
+
+    it('If the documents violate an option given before loading, each load fails and leaves the datafile as it is, until they don\'t', async function () {
+      for (const waits of [true, false]) {
+        writeLines(...duplicates, { $$indexCreated: { fieldName: 'b' } })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const db = open()
+        let inserted = false
+        const insertion = db.insertAsync({ _id: '3', b: 3 }).then(() => { inserted = true })
+        const creation = waits ? await db.ensureIndexAsync(uniqueB) : null
+        const results = await Promise.allSettled([db.loadDatabaseAsync(), waits ? creation : db.ensureIndexAsync(uniqueB)])
+        assert.deepEqual(results.map(({ reason }) => reason?.errorType), ['uniqueViolated', undefined])
+        assert.equal((await db.loadDatabaseAsync().catch(e => e)).errorType, 'uniqueViolated')
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(db.getAllData(), [])
+        assert.equal(inserted, false)
+
+        writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b' } })
+        await db.loadDatabaseAsync()
+        await insertion
+        for (const loaded of [db, await load()]) {
+          assert.equal(loaded.indexes.b.unique, true)
+          assert.equal(loaded.getAllData().length, 2)
+        }
+      }
+    })
+
+    it('ensureIndex before loading does not replace the index on _id', async function () {
+      writeLines(duplicates[0])
+      const db = open()
+      await db.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 0 })
+      await db.loadDatabaseAsync()
+      await assertRejects(db.insertAsync(duplicates[0]), /unique/)
+      assert.equal(fs.readFileSync(testDb, 'utf8'), model.serialize(duplicates[0]) + '\n')
+    })
+
+    it('Once loaded, ensureIndex does not change the options of an index', async function () {
+      writeLines(...duplicates, { $$indexCreated: { fieldName: 'b' } })
+      const db = await load()
+      const contents = fs.readFileSync(testDb, 'utf8')
+      await db.ensureIndexAsync(uniqueB)
+      await Promise.all([db.loadDatabaseAsync(), db.ensureIndexAsync(uniqueB)])
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      for (const loaded of [db, await load()]) {
+        assert.equal(loaded.indexes.b.unique, false)
+        assert.equal(loaded.indexes.b.getAll().length, 2)
+      }
+    })
+
+    it('Of two calls of ensureIndex before loading, the first one decides, and the second one can add an expiry', async function () {
+      writeLines({ _id: '1' }, { $$indexCreated: { fieldName: 'b', expireAfterSeconds: 7200 } })
+      const db = open()
+      await db.ensureIndexAsync({ fieldName: 'b', sparse: true })
+      await db.ensureIndexAsync({ fieldName: 'b', unique: true })
+      const loading = db.loadDatabaseAsync()
+      await db.ensureIndexAsync({ fieldName: 'b', unique: true, expireAfterSeconds: 3600 })
+      await db.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 1800 })
+      await loading
+      for (const loaded of [db, await load()]) {
+        assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: true, expireAfterSeconds: 3600 })
+      }
+    })
+
+    it('If the first load could only read the datafile, options given to ensureIndex after it still win', async function () {
+      for (const lines of [duplicates, duplicates.slice(1)]) {
+        writeLines(...lines, { $$indexCreated: { fieldName: 'b', sparse: true, expireAfterSeconds: 3600 } })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const db = open()
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        const creation = await db.ensureIndexAsync(uniqueB).catch(e => e.errorType)
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await db.loadDatabaseAsync()
+
+        // If the documents violate it, ensureIndex fails, since they are already in memory
+        const isViolated = lines === duplicates
+        assert.equal(creation, isViolated ? 'uniqueViolated' : undefined)
+        const expected = isViolated ? { fieldName: 'b', unique: false, sparse: true, expireAfterSeconds: 3600 } : { fieldName: 'b', unique: true, sparse: false }
+        for (const loaded of [db, await load()]) assert.deepEqual(loaded._getIndexOptions('b'), expected)
+      }
+    })
+
+    it('Loading again, an index which waits to be saved wins over the datafile, and other ones do not', async function () {
+      for (const canRewrite of [true, false]) {
+        await d.ensureIndexAsync({ fieldName: 'a' })
+        writeLines({ _id: '1', a: 1, b: 1 }, { $$indexCreated: { fieldName: 'a', unique: true } }, { $$indexCreated: { fieldName: 'b', sparse: true, expireAfterSeconds: 3600 } })
+        if (!canRewrite) storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        const loading = d.loadDatabaseAsync().catch(e => e.message)
+        const creation = d.ensureIndexAsync(uniqueB)
+        assert.equal(await loading, canRewrite ? undefined : 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await creation
+        for (const loaded of [d, await load()]) {
+          assert.deepEqual(loaded._getIndexOptions('a'), { fieldName: 'a', unique: true, sparse: false })
+          assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: true, sparse: false })
+        }
+        await d.dropDatabaseAsync()
+        await d.loadDatabaseAsync()
+      }
+    })
+
+    it('If the new options can not be saved after the load, the index is what the datafile holds', async function () {
+      writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b', expireAfterSeconds: 3600 } })
+      const db = open()
+      let creation
+      storage.crashSafeWriteFileLinesAsync = (...args) => {
+        creation = db.ensureIndexAsync(uniqueB).catch(e => e.message)
+        return crashSafeWriteFileLinesAsync(...args)
+      }
+      storage.appendFileAsync = async () => { throw new Error('EIO') }
+      await db.loadDatabaseAsync()
+      assert.equal(await creation, 'EIO')
+      Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync })
+      await db.insertAsync(duplicates[1])
+      for (const loaded of [db, await load()]) {
+        assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false, expireAfterSeconds: 3600 })
+        assert.equal(loaded.indexes.b.getAll().length, 2)
+      }
+    })
+
+    it('A unique index which the documents of the datafile violate makes the load fail, and is not written', async function () {
+      writeLines(...duplicates)
+      const contents = fs.readFileSync(testDb, 'utf8')
+      const db = open()
+      const loading = db.loadDatabaseAsync()
+      const creation = db.ensureIndexAsync(uniqueB)
+      assert.equal((await loading.catch(e => e)).errorType, 'uniqueViolated')
+      await creation
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      await db.removeIndexAsync('b')
+      await db.loadDatabaseAsync()
+      assert.equal(db.getAllData().length, 2)
+
+      // Also if something else has written these documents since the last load. Then ensureIndex can't succeed
+      await d.insertAsync({ _id: '3', b: 1 })
+      fs.writeFileSync(testDb, contents)
+      const results = await Promise.allSettled([d.loadDatabaseAsync(), d.ensureIndexAsync(uniqueB)])
+      assert.deepEqual(results.map(({ reason }) => reason?.errorType), ['uniqueViolated', 'uniqueViolated'])
+      assert.deepEqual(indexNames(d), [])
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+    })
+
+    it('After dropDatabase, index changes write nothing until the next load, which saves them', async function () {
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.dropDatabaseAsync()
+      await d.ensureIndexAsync(uniqueB)
+      await d.removeIndexAsync('a')
+      assert.equal(fs.existsSync(testDb), false)
+      await d.loadDatabaseAsync()
+      for (const loaded of [d, await load()]) assert.deepEqual(indexNames(loaded), ['b'])
+    })
+
+    it('If dropDatabase can not delete the datafile, index changes do not damage it', async function () {
+      await d.insertAsync(duplicates)
+      const contents = fs.readFileSync(testDb, 'utf8')
+      storage.unlinkAsync = async () => { throw new Error('EBUSY') }
+      await assertRejects(d.dropDatabaseAsync(), 'EBUSY')
+      await d.ensureIndexAsync(uniqueB)
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      assert.equal((await load()).getAllData().length, 2)
+    })
+
+    it('An index removed right before dropDatabase is not in the datafile, even if that can not be deleted', async function () {
+      await d.ensureIndexAsync(uniqueB)
+      storage.unlinkAsync = async () => { throw new Error('EBUSY') }
+      const [, insertion, drop] = await Promise.allSettled([d.removeIndexAsync('b'), d.insertAsync(duplicates), d.dropDatabaseAsync()])
+      assert.equal(insertion.status, 'fulfilled')
+      assert.equal(drop.reason.message, 'EBUSY')
+      const loaded = await load()
+      assert.deepEqual(indexNames(loaded), [])
+      assert.equal(loaded.getAllData().length, 2)
+    })
+
+    describe('Dropped with a warning', function () {
+      // Also checks that it isn't in the datafile anymore
+      const checkDropped = async (db, indexName, nbDocs, otherIndexes = []) => {
+        await wait(5) // Warnings are sent from a timer
+        assert.deepEqual(db.warnings.map(w => [w.type, w.indexName, w.filename]), [['index-dropped', indexName, testDb]])
+        assert.include(db.warnings[0].message, `"${indexName}"`)
+        assert.notInclude(db.warnings[0].message, 'secret')
+        const reloaded = await load()
+        await wait(5)
+        assert.deepEqual(reloaded.warnings, [])
+        for (const loaded of [db, reloaded]) {
+          assert.equal(loaded.getAllData().length, nbDocs)
+          assert.deepEqual(indexNames(loaded), otherIndexes)
+          assert.deepEqual(loaded.ttlIndexes, {})
+        }
+      }
+
+      it('An index of 2.x on a field whose name contains a comma is dropped with a warning', async function () {
+        fs.writeFileSync(testDb, [
+          '{"_id":1,"a,b":1}',
+          '{"_id":2,"a,b":2}',
+          '{"$$indexCreated":{"fieldName":"a,b","unique":true,"sparse":false}}'
+        ].join('\n') + '\n')
+        await checkDropped(await load(), 'a,b', 2)
+      })
+
+      it('An index over several fields is kept, also if one of them is in a list, or if it is already in memory', async function () {
+        const index = { $$indexCreated: { fieldName: 'list.a,owner', unique: true, sparse: false } }
+        writeLines({ _id: 1, list: [{ a: 1 }, {}], owner: 1 }, { _id: 2, list: [], owner: 2 }, index)
+        const db = await load()
+        assert.deepEqual(indexNames(db), ['list.a,owner'])
+
+        await db.ensureIndexAsync({ fieldName: ['a', 'b'] })
+        await db.insertAsync({ _id: 3, 'a,b': 1 })
+        await db.loadDatabaseAsync()
+        assert.deepEqual(indexNames(db), ['list.a,owner', 'a,b'])
+        await wait(5)
+        assert.deepEqual(db.warnings, [])
+
+        // Also with the options from memory, if the datafile can't be rewritten
+        await d.ensureIndexAsync({ fieldName: ['a', 'b'], unique: true })
+        writeLines({ _id: 1, a: 1, 'a,b': 1 }, { $$indexCreated: { fieldName: 'a,b' } })
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(d.loadDatabaseAsync(), 'EIO')
+        assert.equal(d.indexes['a,b'].unique, true)
+        await assertRejects(d.insertAsync({ _id: 2, a: 1 }), /unique/)
+      })
+
+      // Written by version 4.1.2 of @seald-io/nedb
+      const writeSealdFile = fieldName => fs.writeFileSync(testDb, [
+        `{"$$indexCreated":{"fieldName":"${fieldName}","unique":true,"sparse":true}}`,
+        '{"$$indexCreated":{"fieldName":"n","unique":true,"sparse":true}}',
+        '{"_id":"secret1","n":1,"at":{"$$date":1000000000000},"o":{},"list":[{"y":"secret"}]}',
+        '{"_id":"secret2","n":2,"at":{"$$date":1000000000000},"o":{},"list":[{"y":"secret"}]}',
+        '{"_id":"secret3","at":5,"o":{"x":"secret"},"list":[{"x":"secret"}]}'
+      ].join('\n') + '\n')
+
+      for (const fieldName of ['at', 'o', 'list.x']) {
+        it(`A unique sparse index of @seald-io/nedb on ${fieldName}, which left out documents that violate it, is dropped with a warning`, async function () {
+          writeSealdFile(fieldName)
+          await checkDropped(await load(), fieldName, 3, ['n'])
+        })
+      }
+
+      it('ensureIndex for an index which is dropped fails, or is undone if it was called before the load', async function () {
+        const options = { fieldName: 'at', unique: true, sparse: true, expireAfterSeconds: 1e10 }
+        writeSealdFile('at')
+        const db = open()
+        const loading = db.loadDatabaseAsync()
+        assert.equal((await db.ensureIndexAsync(options).catch(e => e)).errorType, 'uniqueViolated')
+        await loading
+        await checkDropped(db, 'at', 3, ['n'])
+
+        writeSealdFile('at')
+        const db2 = open()
+        await db2.ensureIndexAsync(options)
+        await db2.loadDatabaseAsync()
+        assert.equal(db2._unsavedIndexes.size, 0)
+        await checkDropped(db2, 'at', 3, ['n'])
+      })
+
+      it('If the datafile has the index with other options, the load fails instead and leaves it as it is, until the documents allow it', async function () {
+        const options = { fieldName: 'at', unique: true, sparse: true }
+        for (const at of [new Date(1e12), {}]) {
+          for (const inFile of [{}, { sparse: true }, { expireAfterSeconds: 1e10 }, { sparse: true, unique: false, expireAfterSeconds: 1e10 }]) {
+            for (const changes of [db => [db.ensureIndexAsync(options)], db => [db.removeIndexAsync('at'), db.ensureIndexAsync(options)]]) {
+              writeLines({ _id: 1, at }, { _id: 2, at }, { $$indexCreated: { fieldName: 'at', ...inFile } })
+              const contents = fs.readFileSync(testDb, 'utf8')
+              const db = open()
+              await Promise.all(changes(db))
+              for (let i = 0; i < 2; i++) assert.equal((await db.loadDatabaseAsync().catch(e => e)).errorType, 'uniqueViolated')
+              await wait(1)
+              assert.deepEqual(db.warnings, [])
+              assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+              writeLines({ _id: 1, at }, { $$indexCreated: { fieldName: 'at', ...inFile } })
+              await db.loadDatabaseAsync()
+              for (const loaded of [db, await load()]) assert.deepEqual(loaded._getIndexOptions('at'), options)
+            }
+          }
+        }
+      })
+
+      it('With ensureIndex before every load, such a datafile of @seald-io/nedb can be opened every time', async function () {
+        const options = { fieldName: 'at', unique: true, sparse: true }
+        writeSealdFile('at')
+        for (let i = 0; i < 3; i += 1) {
+          const db = open()
+          await db.ensureIndexAsync(options)
+          if (i === 2) { // A load that fails does not make it forget the index
+            storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+            await assertRejects(db.loadDatabaseAsync(), 'EIO')
+            storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          }
+          const loading = db.loadDatabaseAsync()
+          const creation = db.ensureIndexAsync({ ...options, fieldName: 'o' }).catch(e => e.errorType)
+          await loading
+          assert.equal(await creation, 'uniqueViolated')
+          await wait(5)
+          // After the failed load, the documents are already in memory when the second index is asked for
+          assert.deepEqual(db.warnings.map(w => w.indexName), i === 2 ? ['at'] : ['at', 'o'])
+          db.warnings = db.warnings.slice(0, 1)
+          await checkDropped(db, 'at', 3, ['n'])
+        }
+      })
+
+      it('An index which was left out by a load that fails is created by the next one, if the documents allow it then', async function () {
+        writeSealdFile('o')
+        const db = open()
+        await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true, expireAfterSeconds: 1e10 })
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.deepEqual(indexNames(db), ['n'])
+        writeLines({ _id: 1, at: new Date(1) }, { _id: 2, at: new Date(2) })
+        await db.loadDatabaseAsync()
+        for (const loaded of [db, await load()]) {
+          assert.equal(loaded.indexes.at.getAll().length, 2)
+          assert.deepEqual(loaded.ttlIndexes, { at: 1e10 })
+        }
+      })
+
+      it('An index which was dropped while the datafile could not be rewritten can still be removed', async function () {
+        await d.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
+        writeSealdFile('at')
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        const loading = d.loadDatabaseAsync()
+        const creation = d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }).catch(e => e.errorType)
+        await assertRejects(loading, 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.equal(await creation, 'uniqueViolated')
+        await d.removeIndexAsync('at')
+        const reloaded = await load()
+        await wait(5)
+        assert.deepEqual(reloaded.warnings, [])
+        assert.deepEqual(indexNames(reloaded), ['n'])
+      })
+
+      it('If the load could not rewrite the datafile, the warning comes when the index is gone from it', async function () {
+        for (const ending of ['compaction', 'load', 'dropDatabase']) {
+          const db = open()
+          await db.loadDatabaseAsync()
+          writeSealdFile('at')
+          storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+          await assertRejects(db.loadDatabaseAsync(), 'EIO')
+          await assertRejects(db.compactDatafileAsync(), 'EIO')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          await wait(5)
+          assert.deepEqual(db.warnings, [])
+
+          if (ending === 'compaction') {
+            await db.compactDatafileAsync()
+            await db.compactDatafileAsync() // Only once
+            await checkDropped(db, 'at', 3, ['n'])
+          } else {
+            if (ending === 'load') fs.writeFileSync(testDb, '{"_id":1}\n') // There is no such index anymore
+            else await db.dropDatabaseAsync()
+            await db.loadDatabaseAsync()
+            await db.compactDatafileAsync()
+            await wait(5)
+            assert.deepEqual(db.warnings, [])
+          }
+          await db.dropDatabaseAsync()
+        }
+      })
+
+      for (const [what, change, indexes] of [
+        ['creates the index again', db => db.ensureIndexAsync({ fieldName: 'at' }), ['n', 'at']],
+        ['removes the index', db => db.removeIndexAsync('at'), ['n']],
+        ['creates the index again and removes it', async db => { await db.ensureIndexAsync({ fieldName: 'at' }); await db.removeIndexAsync('at') }, ['n']]
+      ]) {
+        it(`There is no warning if the load could not rewrite the datafile, and the app ${what} before the next rewrite`, async function () {
+          const db = open()
+          await db.loadDatabaseAsync()
+          writeSealdFile('at')
+          storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+          await assertRejects(db.loadDatabaseAsync(), 'EIO')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          const changing = change(db)
+          await db.compactDatafileAsync()
+          await changing
+          await db.compactDatafileAsync()
+          await wait(5)
+          assert.deepEqual(db.warnings, [])
+          assert.deepEqual(indexNames(await load()), indexes)
+        })
+      }
+
+      it('If the datafile does not have the index which the load has dropped, the warning comes with the next rewrite, too', async function () {
+        const db = open()
+        await db.loadDatabaseAsync()
+        await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
+        writeSealdFile('at')
+        fs.writeFileSync(testDb, fs.readFileSync(testDb, 'utf8').split('\n').slice(1).join('\n'))
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await db.removeIndexAsync('n') // Another one
+        await db.compactDatafileAsync()
+        await checkDropped(db, 'at', 3)
+      })
+
+      it('There is no warning if the load fails, and the index is still in the datafile', async function () {
+        writeSealdFile('at')
+        const contents = fs.readFileSync(testDb, 'utf8')
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        const db = open()
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await wait(5)
+        assert.deepEqual(db.warnings, [])
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await db.loadDatabaseAsync()
+        await checkDropped(db, 'at', 3, ['n'])
+      })
+
+      it('Any other violation still makes the load fail', async function () {
+        const at = new Date(1e12)
+        for (const [lines, options] of [
+          [[{ _id: 1, at: 5 }, { _id: 2, at: 5 }, { _id: 3, at }, { _id: 4, at }], { sparse: true }],
+          [[{ _id: 1, at: null }, { _id: 2, at: null }], { sparse: true }],
+          [[{ _id: 1, at }, { _id: 2, at }], { sparse: false }],
+          [[{ _id: 1 }, { _id: 2 }], { sparse: false }]
+        ]) {
+          writeLines(...lines, { $$indexCreated: { fieldName: 'at', unique: true, ...options } })
+          const contents = fs.readFileSync(testDb, 'utf8')
+          const db = open()
+          assert.equal((await db.loadDatabaseAsync().catch(e => e)).errorType, 'uniqueViolated')
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        }
+      })
+    })
+  }) // ==== End of 'Indexes changed around loading' ====
+
+  describe('dropDatabase', function () {
+    it('deletes data in memory', done => {
+      const inMemoryDB = new Datastore({ inMemoryOnly: true })
+      inMemoryDB.insert({ hello: 'world' }, err => {
+        assert.equal(err, null)
+        inMemoryDB.dropDatabase(err => {
+          assert.equal(err, null)
+          assert.equal(inMemoryDB.getAllData().length, 0)
+          return done()
+        })
+      })
+    })
+
+    it('deletes data in memory & on disk', done => {
+      d.insert({ hello: 'world' }, err => {
+        if (err) return done(err)
+        d.dropDatabase(err => {
+          if (err) return done(err)
+          assert.equal(d.getAllData().length, 0)
+          existsCallback(testDb, bool => {
+            assert.equal(bool, false)
+            done()
+          })
+        })
+      })
+    })
+
+    it('check that executor is drained before drop', done => {
+      for (let i = 0; i < 100; i++) {
+        d.insert({ hello: 'world' }) // no await
+      }
+      d.dropDatabase(err => { // it should await the end of the inserts
+        if (err) return done(err)
+        assert.equal(d.getAllData().length, 0)
+        existsCallback(testDb, bool => {
+          assert.equal(bool, false)
+          done()
+        })
+      })
+    })
+
+    it('check that autocompaction is stopped', done => {
+      d.setAutocompactionInterval(5000)
+      d.insert({ hello: 'world' }, err => {
+        if (err) return done(err)
+        d.dropDatabase(err => {
+          if (err) return done(err)
+          assert.equal(d.autocompactionIntervalId, null)
+          assert.equal(d.getAllData().length, 0)
+          existsCallback(testDb, bool => {
+            assert.equal(bool, false)
+            done()
+          })
+        })
+      })
+    })
+
+    it('check that we can reload and insert afterwards', done => {
+      d.insert({ hello: 'world' }, err => {
+        if (err) return done(err)
+        d.dropDatabase(err => {
+          if (err) return done(err)
+          assert.equal(d.getAllData().length, 0)
+          existsCallback(testDb, bool => {
+            assert.equal(bool, false)
+            d.loadDatabase(err => {
+              if (err) return done(err)
+              d.insert({ hello: 'world' }, err => {
+                if (err) return done(err)
+                assert.equal(d.getAllData().length, 1)
+                d.compactDatafile(err => {
+                  if (err) return done(err)
+                  existsCallback(testDb, bool => {
+                    assert.equal(bool, true)
+                    done()
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+
+    it('check that we can dropDatatabase if the file is already deleted', done => {
+      callbackify(ensureFileDoesntExistAsync)(testDb, err => {
+        if (err) return done(err)
+        existsCallback(testDb, bool => {
+          assert.equal(bool, false)
+          d.dropDatabase(err => {
+            if (err) return done(err)
+            existsCallback(testDb, bool => {
+              assert.equal(bool, false)
+              done()
+            })
+          })
+        })
+      })
+    })
+
+    it('Check that TTL indexes are reset', done => {
+      d.ensureIndex({ fieldName: 'expire', expireAfterSeconds: 10 })
+      const date = new Date()
+      d.insert({ hello: 'world', expire: new Date(date.getTime() - 1000 * 20) }, err => { // expired by 10 seconds
+        if (err) return done(err)
+        d.find({}, (err, docs) => {
+          if (err) return done(err)
+          assert.equal(docs.length, 0) // the TTL makes it so that the document is not returned
+          d.dropDatabase(err => {
+            if (err) return done(err)
+            assert.equal(d.getAllData().length, 0)
+            existsCallback(testDb, bool => {
+              assert.equal(bool, false)
+              d.loadDatabase(err => {
+                if (err) return done(err)
+                d.insert({ hello: 'world', expire: new Date(date.getTime() - 1000 * 20) }, err => {
+                  if (err) return done(err)
+                  d.find({}, (err, docs) => {
+                    if (err) return done(err)
+                    assert.equal(docs.length, 1) // the TTL makes it so that the document is not returned
+                    d.compactDatafile(err => {
+                      if (err) return done(err)
+                      existsCallback(testDb, bool => {
+                        assert.equal(bool, true)
+                        done()
+                      })
+                    })
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+
+    it('Check that index changes made meanwhile are kept for the next load', async () => {
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.ensureIndexAsync({ fieldName: 'b' })
+      await d.insertAsync([{ _id: '1', c: 1 }])
+      const before = d.ensureIndexAsync({ fieldName: 'before' })
+      const drop = d.dropDatabaseAsync()
+      await Promise.all([before, drop, d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync({ fieldName: 'c', expireAfterSeconds: 3600 })])
+      assert.deepEqual(Object.keys(d.indexes), ['_id', 'b', 'c'])
+      assert.equal(d.indexes.c.getAll().length, 0)
+      assert.equal(fs.existsSync(testDb), false)
+
+      await d.loadDatabaseAsync()
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      for (const db of [d, reloaded]) {
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'c'])
+        assert.deepEqual(db.ttlIndexes, { c: 3600 })
+      }
+    })
+
+    const calls = {
+      'the same index that was created right before': {
+        before: () => { d.ensureIndex({ fieldName: 'b', unique: true }) },
+        options: { fieldName: 'b', unique: true, sparse: false }
+      },
+      'an index with other options': {
+        before: () => d.ensureIndexAsync({ fieldName: 'b' }),
+        options: { fieldName: 'b', unique: true, sparse: false }
+      },
+      'another expiry': {
+        before: () => d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 1 }),
+        options: { fieldName: 'b', unique: false, sparse: false, expireAfterSeconds: 3600 }
+      }
+    }
+    for (const [what, { before, options }] of Object.entries(calls)) {
+      it(`Check that ensureIndex called after it without waiting creates ${what}`, async () => {
+        await before()
+        await Promise.all([d.dropDatabaseAsync(), d.ensureIndexAsync(options)])
+        await d.loadDatabaseAsync()
+        const reloaded = new Datastore({ filename: testDb })
+        await reloaded.loadDatabaseAsync()
+        for (const db of [d, reloaded]) assert.deepEqual(db._getIndexOptions('b'), options)
+      })
+    }
+
+    it('Check that ensureIndex called after it does not concern the documents from before', async () => {
+      fs.writeFileSync(testDb, '{"_id":"1","b":1}\n{"_id":"2","b":1}\n')
+      const db = new Datastore({ filename: testDb, autoload: true, onload: () => {} })
+      await Promise.all([db.autoloadPromise, db.dropDatabaseAsync(), db.ensureIndexAsync({ fieldName: 'b', unique: true })])
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [])
+      assert.equal(db.indexes.b.unique, true)
+    })
+
+    it('Check that index changes called after it are made in the order of the calls', async () => {
+      const { readFileStream } = storage
+      await d.insertAsync({ _id: '1' })
+      const removals = []
+      storage.readFileStream = (...args) => {
+        storage.readFileStream = readFileStream
+        removals.push(d.removeIndexAsync('b')) // dropDatabase has ended, but the creation still waits
+        return readFileStream(...args)
+      }
+      const options = { fieldName: 'c' }
+      const changes = [d.dropDatabaseAsync(), d.loadDatabaseAsync(), d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync(options)]
+      options.unique = true // It's too late for this
+      await Promise.all(changes)
+      assert.equal(removals.length, 1)
+      await removals[0]
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      for (const db of [d, reloaded]) {
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'c'])
+        assert.equal(db.indexes.c.unique, false)
+      }
+      const creation = d.ensureIndexAsync({ fieldName: 'e' })
+      assert.property(d.indexes, 'e') // Made right away again
+      await creation
+    })
+
+    it('Check that index changes made around a load after it are saved', async () => {
+      const { unlinkAsync } = storage
+      for (const fails of [false, true]) {
+        fs.writeFileSync(testDb, '{"_id":"1"}\n{"$$indexCreated":{"fieldName":"a"}}\n{"$$indexCreated":{"fieldName":"b"}}\n')
+        await d.loadDatabaseAsync()
+        if (fails) storage.unlinkAsync = async () => { throw new Error('EBUSY') }
+        const drop = d.dropDatabaseAsync().catch(e => e.message)
+        const changes = [d.removeIndexAsync('a'), d.loadDatabaseAsync(), d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'c' })]
+        assert.equal(await drop, fails ? 'EBUSY' : undefined)
+        storage.unlinkAsync = unlinkAsync
+        await Promise.all(changes)
+
+        const reloaded = new Datastore({ filename: testDb })
+        await reloaded.loadDatabaseAsync()
+        for (const db of [d, reloaded]) {
+          assert.equal(db.getAllData().length, fails ? 1 : 0)
+          assert.deepEqual(Object.keys(db.indexes), ['_id', 'c'])
+        }
+      }
+    })
+
+    it('Check that the buffer is reset', done => {
+      d.dropDatabase(err => {
+        if (err) return done(err)
+        // these 3 will hang until load
+        d.insert({ hello: 'world' })
+        d.insert({ hello: 'world' })
+        d.insert({ hello: 'world' })
+        assert.equal(d.getAllData().length, 0)
+        d.dropDatabase(err => {
+          if (err) return done(err)
+          d.insert({ hi: 'world' })
+          d.loadDatabase(err => {
+            if (err) return done(err)
+            assert.equal(d.getAllData().length, 1)
+            assert.equal(d.getAllData()[0].hi, 'world')
+            done()
+          })
+        })
+      })
+    })
+  }) // ==== End of 'dropDatabase' ====
+})

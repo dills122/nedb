@@ -1,13 +1,15 @@
 {
   "name": "@dills1220/nedb",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "author": {
     "name": "Dylan Steele",
     "email": "dylansteele57@gmail.com"
   },
   "contributors": [
     "Louis Chatriot",
-    "Dylan Steele"
+    "Timothée Rebours",
+    "Eliot Akira",
+    "Loïc Hermann"
   ],
   "description": "File-based embedded data store for node.js",
   "keywords": [
@@ -27,20 +29,41 @@
   "engines": {
     "node": ">=22.12.0"
   },
+  "files": [
+    "lib/**/*.js",
+    "browser-version/lib/**/*.js",
+    "browser-version/out/*",
+    "index.js",
+    "index.d.ts",
+    "CHANGELOG*.md",
+    "API.md"
+  ],
+  "types": "index.d.ts",
+  "main": "index.js",
   "dependencies": {
-    "@yetzt/binary-search-tree": "^0.2.6",
-    "async": "^3.2.6",
+    "events": "^3.3.0",
     "localforage": "^1.10.0",
-    "lodash": "^4.18.1"
+    "sorted-btree": "^2.1.0"
   },
   "devDependencies": {
+    "@types/node": "^22",
+    "async": "^3.2.6",
     "chai": "^6.2.2",
     "commander": "15.0.0",
     "exec-time": "0.0.4",
+    "jsdoc-to-markdown": "^9.1.0",
     "mocha": "^11.8.0",
+    "nedb-2.1.0": "npm:@dills1220/nedb@2.1.0",
+    "nedb-seald": "npm:@seald-io/nedb@4.1.2",
     "nyc": "^18.0.0",
+    "semver": "^7.3.8",
     "sinon": "^22.1.0",
-    "underscore": "^1.13.8"
+    "standard": "^17.0.0",
+    "terser-webpack-plugin": "^5.3.6",
+    "typescript": "^5.9.0",
+    "underscore": "^1.13.8",
+    "webpack": "^5.75.0",
+    "webpack-cli": "^5.0.1"
   },
   "overrides": {
     "mocha": {
@@ -49,17 +72,36 @@
     }
   },
   "scripts": {
-    "test": "mocha \"./test/**/*.test.js\"",
+    "test": "mocha --timeout 10000 \"./test/**/*.test.js\"",
     "test:integration": "mocha \"./integration/**/*.integration.test.js\"",
     "test:all": "npm test && npm run test:integration",
+    "test:browser": "mocha ./browser-version/test/builtFiles.test.js",
     "coverage": "nyc --reporter=text-summary --reporter=lcov npm run test:all",
     "coverage:check": "nyc --check-coverage --lines 90 --functions 90 --branches 85 --statements 90 --reporter=text-summary --reporter=lcov npm run test:all",
-    "example:basic": "node ./examples/basic-usage.js"
+    "example:basic": "node ./examples/basic-usage.js",
+    "lint": "standard",
+    "test:typings": "tsc --noEmit --skipLibCheck ./typings-tests.ts",
+    "build:browser": "webpack && webpack --optimization-minimize",
+    "generateDocs:markdown": "jsdoc2md --no-cache -c jsdoc.conf.js --param-list-format list --files ./lib/*.js > API.md"
   },
-  "main": "index",
   "browser": {
-    "./lib/customUtils.js": "./browser-version/browser-specific/lib/customUtils.js",
-    "./lib/storage.js": "./browser-version/browser-specific/lib/storage.js"
+    "./lib/customUtils.js": "./browser-version/lib/customUtils.js",
+    "./lib/storage.js": "./browser-version/lib/storage.browser.js"
   },
-  "license": "SEE LICENSE IN LICENSE"
+  "react-native": {
+    "./lib/customUtils.js": "./browser-version/lib/customUtils.js",
+    "./lib/storage.js": "./browser-version/lib/storage.react-native.js"
+  },
+  "license": "MIT",
+  "standard": {
+    "ignore": [
+      "benchmarks",
+      "browser-version/out",
+      "browser-version/test",
+      "examples",
+      "integration",
+      "test/benchmarks.test.js",
+      "**/*.ts"
+    ]
+  }
 }

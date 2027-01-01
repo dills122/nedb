@@ -5,803 +5,985 @@
 
 ## The JavaScript Database
 
-This is Identical in features to the original `nedb` just with updated packages and the security vulnerabilities fixed. I plan to keep it as is with regards to features because I do believe this is feature complete, but PRs are welcome if you have new ideas or refreshes in mind.
+This package is built on [nedb](https://github.com/louischatriot/nedb) by Louis
+Chatriot and on [@seald-io/nedb](https://github.com/seald/nedb) by
+[Seald](https://www.seald.io). Thank you to them, and to everyone who
+contributed to these projects. This is an independent project, and neither of
+them endorses it.
 
-**Embedded persistent or in memory database for Node.js, nw.js, Electron and browsers, 100% JavaScript, no binary dependency**. API is a subset of MongoDB's and it's <a href="#speed">plenty fast</a>.
+**NeDB is an embedded database for Node.js, Electron and browsers, written in
+JavaScript only.** It keeps your documents in memory and, if you want, in a
+file. You search them with a part of MongoDB's API. There is no server to run,
+and no binary dependency.
 
-## Installation, tests
-
-Module name on npm and bower is `@dills1220/nedb`.
+## Installation
 
 ```
-npm install @dills1220/nedb --save    # Put latest version in your package.json
-npm test                   # You'll need the dev dependencies to launch tests
-bower install @dills1220/nedb         # For the browser versions, which will be in browser-version/out
+npm install @dills1220/nedb
 ```
+
+```js
+const Datastore = require('@dills1220/nedb')
+```
+
+In an ES module, use `import Datastore from '@dills1220/nedb'`.
+
+TypeScript types are included. If you compile to CommonJS, switch on
+`esModuleInterop`. With `"module": "nodenext"`, the types only work in files
+which compile to CommonJS.
+
+With Bower, `bower install dills122/nedb` gets you the files for browsers, in
+`browser-version/out`.
 
 ### Runtime compatibility
 
-- Version 2 requires Node.js 22.12.0 or newer and is tested on Node.js 22, 24, and 26.
-- Version 1.9.2 is the final compatibility release for applications that still need older Node.js versions.
+- Version 3 needs Node.js 22.12.0 or newer. It is tested on Node.js 22.12, 24
+  and 26.
+- Version 1.9.2 is the last one for older versions of Node.js.
+- Electron has to contain Node.js 22.12.0 or newer. We don't test it ourselves.
+- The files for browsers need Chrome or Edge 80, Firefox 74, Safari 13.1, or
+  newer. They are tested in Chromium.
 
-Upgrading from 1.9.2 to 2.0.0 does not change the documented CommonJS callback API or the on-disk persistence format. The breaking change is the supported Node.js runtime floor.
+Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x).
 
-Upgrading from 2.0.0 to 2.1.0 is recommended for everyone, as it fixes several ways to lose data. The callback API and the persistence format do not change. What you may notice:
+## Documentation
 
-- An insert, update, remove or index change that can't be written to the datafile is also undone in memory.
-- Documents which should have expired already but did not, because `expireAfterSeconds` was lost when the datafile was compacted, are removed by the first query that finds them. Calling `ensureIndex` again with `expireAfterSeconds` restores it on such datafiles.
-- The files in `browser-version/out` include all changes made since 2021. They need a browser which supports ES2015, so Internet Explorer can't run them anymore.
-- In browsers, storage errors are now given to your callbacks, and several tabs can write to the same datastore. See <a href="#using-the-same-datastore-in-several-tabs">what is supported</a>. This needs all open tabs to run 2.1.0 or newer.
+Every function that has to wait for something exists twice. The first one takes
+a callback. The name of the second one ends in `Async`, and it returns a
+promise:
 
-## API
+```js
+const db = new Datastore()
 
-It is a subset of MongoDB's API (the most used operations).
+db.insert({ planet: 'Earth' }, (err, newDoc) => {
+  if (err) console.error(err)
+  else console.log(newDoc)
+})
 
-- <a href="#creatingloading-a-database">Creating/loading a database</a>
-- <a href="#persistence">Persistence</a>
-- <a href="#inserting-documents">Inserting documents</a>
-- <a href="#finding-documents">Finding documents</a>
-  - <a href="#basic-querying">Basic Querying</a>
-  - <a href="#operators-lt-lte-gt-gte-in-nin-ne-exists-regex">Operators ($lt, $lte, $gt, $gte, $in, $nin, $ne, $exists, $regex)</a>
-  - <a href="#array-fields">Array fields</a>
-  - <a href="#logical-operators-or-and-not-where">Logical operators $or, $and, $not, $where</a>
-  - <a href="#sorting-and-paginating">Sorting and paginating</a>
-  - <a href="#projections">Projections</a>
-- <a href="#counting-documents">Counting documents</a>
-- <a href="#updating-documents">Updating documents</a>
-- <a href="#removing-documents">Removing documents</a>
-- <a href="#indexing">Indexing</a>
-- <a href="#browser-version">Browser version</a>
+const newDoc = await db.insertAsync({ planet: 'Mars' })
+```
+
+They do the same. The examples below use the promises, and [`API.md`](./API.md)
+describes all functions and options. NeDB runs your calls one at a time, in the
+order you made them.
+
+* [Creating/loading a database](#creatingloading-a-database)
+* [Dropping a database](#dropping-a-database)
+* [Persistence](#persistence)
+  * [If a save fails](#if-a-save-fails)
+  * [What can still be lost](#what-can-still-be-lost)
+  * [Permissions of the datafile](#permissions-of-the-datafile)
+  * [Serialization hooks](#serialization-hooks)
+* [Warnings](#warnings)
+* [Inserting documents](#inserting-documents)
+* [Finding documents](#finding-documents)
+  * [Basic querying](#basic-querying)
+  * [Operators ($lt, $lte, $gt, $gte, $in, $nin, $ne, $exists, $regex)](#operators-lt-lte-gt-gte-in-nin-ne-exists-regex)
+  * [Array fields](#array-fields)
+  * [Logical operators $or, $and, $not, $where](#logical-operators-or-and-not-where)
+  * [Sorting and paginating](#sorting-and-paginating)
+  * [Projections](#projections)
+* [Counting documents](#counting-documents)
+* [Updating documents](#updating-documents)
+* [Removing documents](#removing-documents)
+* [Indexing](#indexing)
+* [Browsers](#browsers)
+  * [Using the same datastore in several tabs](#using-the-same-datastore-in-several-tabs)
+  * [Bundling it yourself](#bundling-it-yourself)
+* [React Native](#react-native)
+* [Performance](#performance)
+* [Upgrading from 2.x](#upgrading-from-2x)
 
 ### Creating/loading a database
 
-You can use NeDB as an in-memory only datastore or as a persistent datastore. One datastore is the equivalent of a MongoDB collection. The constructor is used as follows `new Datastore(options)` where `options` is an object with the following fields:
+A datastore is what MongoDB calls a collection. It can live in memory only, or
+be saved in a file, the datafile.
 
-- `filename` (optional): path to the file where the data is persisted. If left blank, the datastore is automatically considered in-memory only. It cannot end with a `~` which is used in the temporary files NeDB uses to perform crash-safe writes.
-- `inMemoryOnly` (optional, defaults to `false`): as the name implies.
-- `timestampData` (optional, defaults to `false`): timestamp the insertion and last update of all documents, with the fields `createdAt` and `updatedAt`. User-specified values override automatic generation, usually useful for testing.
-- `autoload` (optional, defaults to `false`): if used, the database will automatically be loaded from the datafile upon creation (you don't need to call `loadDatabase`). Any command issued before load is finished is buffered and will be executed when load is done.
-- `onload` (optional): if you use autoloading, this is the handler called after the `loadDatabase`. It takes one `error` argument. If you use autoloading without specifying this handler, and an error happens during load, an error will be thrown.
-- `afterSerialization` (optional): hook you can use to transform data after it was serialized and before it is written to disk. Can be used for example to encrypt data before writing database to disk. This function takes a string as parameter (one line of an NeDB data file) and outputs the transformed string, **which must absolutely not contain a `\n` character** (or data will be lost).
-- `beforeDeserialization` (optional): inverse of `afterSerialization`. Make sure to include both and not just one or you risk data loss. For the same reason, make sure both functions are inverses of one another. Some failsafe mechanisms are in place to prevent data loss if you misuse the serialization hooks: NeDB checks that never one is declared without the other, and checks that they are reverse of one another by testing on random strings of various lengths. In addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the deserialization hook corresponding to the serialization hook used before (see below).
-- `corruptAlertThreshold` (optional): between 0 and 1, defaults to 10%. NeDB will refuse to start if more than this percentage of the datafile is corrupt. 0 means you don't tolerate any corruption, 1 means you don't care.
-- `compareStrings` (optional): function compareStrings(a, b) compares
-  strings a and b and return -1, 0 or 1. If specified, it overrides
-  default string comparison which is not well adapted to non-US characters
-  in particular accented letters. Native `localCompare` will most of the
-  time be the right choice
-- `nodeWebkitAppName` (optional, **DEPRECATED**): if you are using NeDB from whithin a Node Webkit app, specify its name (the same one you use in the `package.json`) in this field and the `filename` will be relative to the directory Node Webkit uses to store the rest of the application's data (local storage etc.). It works on Linux, OS X and Windows. Now that you can use `require('nw.gui').App.dataPath` in Node Webkit to get the path to the data directory for your application, you should not use this option anymore and it will be removed.
-
-If you use a persistent datastore without the `autoload` option, you need to call `loadDatabase` manually.
-This function fetches the data from datafile and prepares the database. **Don't forget it!** If you use a
-persistent datastore, no command (insert, find, update, remove) will be executed before `loadDatabase`
-is called, so make sure to call it yourself or use the `autoload` option.
-
-Also, if `loadDatabase` fails, all commands registered to the executor afterwards will not be executed. They will be registered and executed, in sequence, only after a successful `loadDatabase`.
-
-```javascript
-// Type 1: In-memory only datastore (no need to load the database)
-var Datastore = require("nedb"),
-  db = new Datastore();
-
-// Type 2: Persistent datastore with manual loading
-var Datastore = require("nedb"),
-  db = new Datastore({ filename: "path/to/datafile" });
-db.loadDatabase(function (err) {
-  // Callback is optional
-  // Now commands will be executed
-});
-
-// Type 3: Persistent datastore with automatic loading
-var Datastore = require("nedb"),
-  db = new Datastore({ filename: "path/to/datafile", autoload: true });
-// You can issue commands right away
-
-// Type 4: Persistent datastore for a Node Webkit app called 'nwtest'
-// For example on Linux, the datafile will be ~/.config/nwtest/nedb-data/something.db
-var Datastore = require("nedb"),
-  path = require("path"),
-  db = new Datastore({
-    filename: path.join(require("nw.gui").App.dataPath, "something.db"),
-  });
-
-// Of course you can create multiple datastores if you need several
-// collections. In this case it's usually a good idea to use autoload for all collections.
-db = {};
-db.users = new Datastore("path/to/users.db");
-db.robots = new Datastore("path/to/robots.db");
-
-// You need to load each database (here we do it asynchronously)
-db.users.loadDatabase();
-db.robots.loadDatabase();
+```js
+// In memory only. There is nothing to load
+const db = new Datastore()
 ```
+
+```js
+// Saved in a file, which you load yourself
+const db = new Datastore({ filename: 'path/to/datafile' })
+await db.loadDatabaseAsync()
+```
+
+```js
+// Saved in a file, and loaded right away
+const db = new Datastore({
+  filename: 'path/to/datafile',
+  autoload: true,
+  onload: err => {
+    if (err) console.error('Loading failed', err)
+  }
+})
+```
+
+Loading creates the datafile, and its folder, if they don't exist. **Don't forget
+to load:** until that has succeeded, all calls which search or change documents
+wait.
+
+- **Only use one datastore for each `filename` at a time.** Every datastore has its
+  own copy of the documents, so two of them, also in two programs, can delete what
+  the other one saved. Only in browsers,
+  [several tabs](#using-the-same-datastore-in-several-tabs) can share one.
+- If loading fails, these calls keep waiting, and run after the next load which
+  succeeds.
+- With `autoload` and no `onload`, a failed load throws an uncaught exception.
+  Catching `db.autoloadPromise` doesn't prevent that.
+- You can load again at any time, to read a datafile which was changed by
+  something else. If the file can't be read, is damaged, or violates a unique
+  index, your datastore stays as it was.
+
+If you need several collections, create one datastore for each of them:
+
+```js
+const db = {
+  users: new Datastore({ filename: 'path/to/users.db', autoload: true }),
+  robots: new Datastore({ filename: 'path/to/robots.db', autoload: true })
+}
+```
+
+The options are:
+
+* **filename**: path of the datafile. Without it, the datastore is in memory
+  only. It can't end with a `~`, because NeDB uses `<datafile>~` while it
+  rewrites the file.
+* **inMemoryOnly** (default `false`): don't save anything, even if there is a
+  `filename`.
+* **autoload** (default `false`) and **onload**: see above.
+* **timestampData** (default `false`): add the fields `createdAt` and
+  `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
+  document which has these fields, it keeps its values.
+* **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
+  fails if more than this part of the lines is damaged. With `0`, a single damaged
+  line is enough. A last line which was only partly written doesn't count. See
+  [What can still be lost](#what-can-still-be-lost).
+* **compareStrings**: function which `sort` uses to compare two strings, for
+  example `(a, b) => a.localeCompare(b)` for accented letters.
+* **afterSerialization**, **beforeDeserialization** and
+  **testSerializationHooks**: see [Serialization hooks](#serialization-hooks).
+* **modes**: see [Permissions of the datafile](#permissions-of-the-datafile).
+
+### Dropping a database
+
+`dropDatabaseAsync` removes all documents and indexes, and the datafile. Calls
+which were still waiting for the first load are forgotten.
+
+```js
+const fs = require('fs')
+
+const db = new Datastore({ filename: 'path/to/datafile', autoload: true })
+await db.insertAsync({ hello: 'world' })
+await db.dropDatabaseAsync()
+fs.existsSync('path/to/datafile') // false
+```
+
+It is best to create a new datastore after that. If you keep using the old one,
+load it again first, even if it is in memory only.
 
 ### Persistence
 
-Under the hood, NeDB's persistence uses an append-only format, meaning that all updates and deletes actually result in lines added at the end of the datafile, for performance reasons. The database is automatically compacted (i.e. put back in the one-line-per-document format) every time you load each database within your application.
+NeDB writes every change to the end of the datafile. To keep the file from
+growing forever, it is compacted, which means rewritten with one line per
+document. This happens every time you load the datastore. You can also do it
+yourself:
 
-You can manually call the compaction function with `yourDatabase.persistence.compactDatafile` which takes no argument. It queues a compaction of the datafile in the executor, to be executed sequentially after all pending operations. The datastore will fire a `compaction.done` event once compaction is finished.
+```js
+await db.compactDatafileAsync()
 
-You can also set automatic compaction at regular intervals with `yourDatabase.persistence.setAutocompactionInterval(interval)`, `interval` in milliseconds (a minimum of 5s is enforced), and stop automatic compaction with `yourDatabase.persistence.stopAutocompaction()`.
+db.setAutocompactionInterval(60 * 60 * 1000) // Every hour. The minimum is 5 seconds
+db.stopAutocompaction()
+```
 
-Keep in mind that compaction takes a bit of time (not too much: 130ms for 50k records on a typical development machine) and no other operation can happen when it does, so most projects actually don't need to use it.
+All other operations wait meanwhile, and most projects don't need more than the
+compaction at loading. An interval keeps a Node.js program running until you stop
+it. After every compaction, also the one at loading, the datastore emits the
+event `compaction.done`.
 
-Compaction will also immediately remove any documents whose data line has become corrupted, assuming that the total percentage of all corrupted documents in that database still falls below the specified `corruptAlertThreshold` option's value.
+A compaction writes a new file, has it flushed to the disk, and only then
+replaces the datafile. If it is interrupted, the previous datafile is still
+there.
 
-If an insert, update, remove, `ensureIndex` or `removeIndex` can't be written to the datafile (e.g. the disk is full), its callback gets the error and the change is also undone in memory. Queries keep working: expired documents (see `expireAfterSeconds`) that can't be removed from the datafile are left out of the results, and removed by a later query.
+#### If a save fails
 
-Durability works similarly to major databases: compaction forces the OS to physically flush data to disk, while appends to the data file do not (the OS is responsible for flushing the data). That guarantees that a server crash can never cause complete data loss, while preserving performance. The worst that can happen is a crash between two syncs, causing a loss of all data between the two syncs. Usually syncs are 30 seconds appart so that's at most 30 seconds of data. <a href="http://oldblog.antirez.com/post/redis-persistence-demystified.html" target="_blank">This post by Antirez on Redis persistence</a> explains this in more details, NeDB being very close to Redis AOF persistence with `appendfsync` option set to `no`.
+If a change can't be written, for example because the disk is full, you get the
+error, and the change is undone in memory. What was only partly written is cut off
+from the datafile again. Searching still works then.
+
+If your program stops in the middle of a save, the next load ignores what was only
+partly written. If you were saving several documents at once, some of them can be
+there, and others not.
+
+#### What can still be lost
+
+- **Saves which the operating system hasn't written to the disk yet.** NeDB
+  reports success as soon as the system has the data. That is enough if only your
+  program crashes. But if the power fails, or the whole system crashes, the last
+  saves can be gone. With its default settings, Linux writes them after about 30
+  seconds.
+- **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
+  them out without a warning, and removes them from the datafile. It does the same
+  with lines of JSON which mean nothing to NeDB, however many there are.
+- **Files which aren't datafiles.** Loading rewrites the file, so make sure that
+  `filename` is a datafile. NeDB refuses most other files, but not all.
+- **What another program changes while your datastore is open.** NeDB doesn't
+  notice it. The next compaction overwrites it, and your next save can be lost,
+  too. So call `loadDatabaseAsync` after such a change, before you save anything.
+- **Documents whose `_id`s become the same when they are saved,** such as `Infinity`
+  and `null`, or `{ a: undefined }` and `{}`. Only one of them is left after loading.
+
+#### Permissions of the datafile
+
+Without `modes`, a new datafile gets the permissions `0o644`, and a new folder
+`0o755`, less what the umask of your program removes. An existing datafile keeps
+its permissions, and its owner and group if NeDB is allowed to keep them. You can
+choose other permissions:
+
+```js
+const db = new Datastore({
+  filename: 'path/to/datafile',
+  modes: { fileMode: 0o600, dirMode: 0o700 }
+})
+```
+
+Both are optional, and the umask applies to them, too. `fileMode` is used every
+time the file is rewritten, and `dirMode` only for folders which NeDB creates. On
+Windows, `modes` doesn't work.
+
+#### Serialization hooks
+
+With these two functions, you can change every line before it is written to the
+datafile, for example to encrypt it, and change it back when it is read:
+
+```js
+// Only to show how it works. Base64 doesn't protect anything
+const db = new Datastore({
+  filename: 'path/to/datafile',
+  afterSerialization: line => Buffer.from(line).toString('base64'),
+  beforeDeserialization: line => Buffer.from(line, 'base64').toString()
+})
+```
+
+- You always need both, and each has to undo the other. They can return a
+  promise.
+- `afterSerialization` must not return a line break (`\n`), or the save fails.
+- The first load tests them with random strings, before it touches the datafile.
+  If the same string doesn't come back, loading fails.
+  `testSerializationHooks: false` switches this test off.
+
+### Warnings
+
+Some problems have no callback or promise to go to. The datastore emits them as
+`warning` events:
+
+```js
+db.on('warning', ({ type, message, filename, operation, error, indexName }) => {
+  console.warn(filename, type, message)
+})
+```
+
+| `type` | What happened | Details |
+|---|---|---|
+| `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
+| `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
+
+If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
+print it with `console.warn`. A warning never stops your program.
+
+`message` never contains values from your documents. `error` can, for example the
+value which violates a unique index. Keep that in mind if you log it.
+
+The functions ending in `Async` always give you the error through their promise.
 
 ### Inserting documents
 
-The native types are `String`, `Number`, `Boolean`, `Date` and `null`. You can also use
-arrays and subdocuments (objects). If a field is `undefined`, it will not be saved (this is different from
-MongoDB which transforms `undefined` in `null`, something I find counter-intuitive).
+A document is an object. Its fields can hold strings, numbers, booleans, dates,
+`null`, arrays and other objects.
 
-If the document does not contain an `_id` field, NeDB will automatically generated one for you (a 16-characters alphanumerical string). The `_id` of a document, once set, cannot be modified.
+- Without an `_id`, the document gets one, with 16 letters and digits. An `_id`
+  can't be changed later.
+- Field names can't start with `$`, and can't contain a `.`.
+- A field which is `undefined` isn't saved. MongoDB would make it `null`.
+- `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null` in
+  the datafile, so they are `null` after loading.
 
-Field names cannot begin by '$' or contain a '.'.
-
-```javascript
-var doc = {
-  hello: "world",
+```js
+const doc = {
+  hello: 'world',
   n: 5,
   today: new Date(),
   nedbIsAwesome: true,
-  notthere: null,
-  notToBeSaved: undefined, // Will not be saved
-  fruits: ["apple", "orange", "pear"],
-  infos: { name: "nedb" },
-};
+  nothing: null,
+  notToBeSaved: undefined,
+  fruits: ['apple', 'orange', 'pear'],
+  infos: { name: 'nedb' }
+}
 
-db.insert(doc, function (err, newDoc) {
-  // Callback is optional
-  // newDoc is the newly inserted document, including its _id
-  // newDoc has no key called notToBeSaved since its value was undefined
-});
+try {
+  const newDoc = await db.insertAsync(doc)
+  // newDoc is a copy of the document, with its _id
+} catch (err) {
+  // It wasn't inserted
+}
 ```
 
-You can also bulk-insert an array of documents. This operation is atomic, meaning that if one insert fails due to a unique constraint being violated, all changes are rolled back.
+You can also insert an array of documents. If one of them can't be inserted,
+none of them is:
 
-```javascript
-db.insert([{ a: 5 }, { a: 42 }], function (err, newDocs) {
-  // Two documents were inserted in the database
-  // newDocs is an array with these documents, augmented with their _id
-});
+```js
+await db.ensureIndexAsync({ fieldName: 'a', unique: true })
 
-// If there is a unique constraint on field 'a', this will fail
-db.insert([{ a: 5 }, { a: 42 }, { a: 5 }], function (err) {
-  // err is a 'uniqueViolated' error
-  // The database was not modified
-});
+const newDocs = await db.insertAsync([{ a: 5 }, { a: 42 }])
+// newDocs is an array with both documents and their _ids
+
+try {
+  await db.insertAsync([{ a: 1 }, { a: 2 }, { a: 1 }])
+} catch (err) {
+  // err.errorType is 'uniqueViolated', and nothing was inserted
+}
 ```
 
 ### Finding documents
 
-Use `find` to look for multiple documents matching you query, or `findOne` to look for one specific document. You can select documents based on field equality or use comparison operators (`$lt`, `$lte`, `$gt`, `$gte`, `$in`, `$nin`, `$ne`). You can also use logical operators `$or`, `$and`, `$not` and `$where`. See below for the syntax.
-
-You can use regular expressions in two ways: in basic querying in place of a string, or with the `$regex` operator.
-
-You can sort and paginate results using the cursor API (see below).
-
-You can use standard projections to restrict the fields to appear in the results (see below).
+`findAsync` gives you all documents which match your query, and `findOneAsync`
+only one of them. The result is a copy, so you can change it without changing the
+datastore.
 
 #### Basic querying
 
-Basic querying means are looking for documents whose fields match the ones you specify. You can use regular expression to match strings.
-You can use the dot notation to navigate inside nested documents, arrays, arrays of subdocuments and to match a specific element of an array.
+A query says which values the fields of a document should have. To look for a
+field in a nested object or an array, use the dot notation. To look for a part of
+a string, use a regular expression.
 
-```javascript
-// Let's say our datastore contains the following collection
-// { _id: 'id1', planet: 'Mars', system: 'solar', inhabited: false, satellites: ['Phobos', 'Deimos'] }
-// { _id: 'id2', planet: 'Earth', system: 'solar', inhabited: true, humans: { legs: 2, eyes: true } }
-// { _id: 'id3', planet: 'Jupiter', system: 'solar', inhabited: false }
-// { _id: 'id4', planet: 'Omicron Persei 8', system: 'futurama', inhabited: true, humans: { legs: 7 } }
-// { _id: 'id5', completeData: { planets: [ { name: 'Earth', number: 3 }, { name: 'Mars', number: 2 }, { name: 'Pluton', number: 9 } ] } }
+The following examples all use these documents:
 
-// Finding all planets in the solar system
-db.find({ system: "solar" }, function (err, docs) {
-  // docs is an array containing documents Mars, Earth, Jupiter
-  // If no document is found, docs is equal to []
-});
+```js
+await db.insertAsync([
+  { _id: 'id1', planet: 'Mars', system: 'solar', inhabited: false, satellites: ['Phobos', 'Deimos'] },
+  { _id: 'id2', planet: 'Earth', system: 'solar', inhabited: true, humans: { genders: 2, eyes: true } },
+  { _id: 'id3', planet: 'Jupiter', system: 'solar', inhabited: false },
+  { _id: 'id4', planet: 'Omicron Persei 8', system: 'futurama', inhabited: true, humans: { genders: 7 } },
+  { _id: 'id5', completeData: { planets: [{ name: 'Earth', number: 3 }, { name: 'Mars', number: 2 }, { name: 'Pluton', number: 9 }] } }
+])
+```
 
-// Finding all planets whose name contain the substring 'ar' using a regular expression
-db.find({ planet: /ar/ }, function (err, docs) {
-  // docs contains Mars and Earth
-});
+```js
+// All planets in the solar system
+await db.findAsync({ system: 'solar' })
+// Mars, Earth and Jupiter. If nothing matches, you get an empty array
 
-// Finding all inhabited planets in the solar system
-db.find({ system: "solar", inhabited: true }, function (err, docs) {
-  // docs is an array containing document Earth only
-});
+// All planets whose name contains 'ar'
+await db.findAsync({ planet: /ar/ })
+// Mars and Earth
 
-// Use the dot-notation to match fields in subdocuments
-db.find({ "humans.legs": 2 }, function (err, docs) {
-  // docs contains Earth
-});
+// All inhabited planets in the solar system
+await db.findAsync({ system: 'solar', inhabited: true })
+// Earth
 
-// Use the dot-notation to navigate arrays of subdocuments
-db.find({ "completeData.planets.name": "Mars" }, function (err, docs) {
-  // docs contains document 5
-});
+// A field in a nested object
+await db.findAsync({ 'humans.genders': 2 })
+// Earth
 
-db.find({ "completeData.planets.name": "Jupiter" }, function (err, docs) {
-  // docs is empty
-});
+// A field of the objects in an array
+await db.findAsync({ 'completeData.planets.name': 'Mars' })
+// Document id5
 
-db.find({ "completeData.planets.0.name": "Earth" }, function (err, docs) {
-  // docs contains document 5
-  // If we had tested against "Mars" docs would be empty because we are matching against a specific array element
-});
+await db.findAsync({ 'completeData.planets.name': 'Jupiter' })
+// Nothing
 
-// You can also deep-compare objects. Don't confuse this with dot-notation!
-db.find({ humans: { legs: 2 } }, function (err, docs) {
-  // docs is empty, because { legs: 2 } is not equal to { legs: 2, eyes: true }
-});
+// A field of one certain element of an array
+await db.findAsync({ 'completeData.planets.0.name': 'Earth' })
+// Document id5. With 'Mars', it would be nothing, since that is the second element
 
-// Find all documents in the collection
-db.find({}, function (err, docs) {});
+// A whole object. This isn't the same as the dot notation
+await db.findAsync({ humans: { genders: 2 } })
+// Nothing, because { genders: 2 } isn't equal to { genders: 2, eyes: true }
 
-// The same rules apply when you want to only find one document
-db.findOne({ _id: "id1" }, function (err, doc) {
-  // doc is the document Mars
-  // If no document is found, doc is null
-});
+// All documents
+await db.findAsync({})
+
+// The same rules apply if you look for one document
+await db.findOneAsync({ _id: 'id1' })
+// Mars. If nothing matches, you get null
 ```
 
 #### Operators ($lt, $lte, $gt, $gte, $in, $nin, $ne, $exists, $regex)
 
-The syntax is `{ field: { $op: value } }` where `$op` is any comparison operator:
+To compare values in another way, write `{ field: { $op: value } }`, where `$op`
+is one of these:
 
-- `$lt`, `$lte`: less than, less than or equal
-- `$gt`, `$gte`: greater than, greater than or equal
-- `$in`: member of. `value` must be an array of values
-- `$ne`, `$nin`: not equal, not a member of
-- `$exists`: checks whether the document posses the property `field`. `value` should be true or false
-- `$regex`: checks whether a string is matched by the regular expression. Contrary to MongoDB, the use of `$options` with `$regex` is not supported, because it doesn't give you more power than regex flags. Basic queries are more readable so only use the `$regex` operator when you need to use another operator with it (see example below)
+* `$lt`, `$lte`: less than, less than or equal
+* `$gt`, `$gte`: greater than, greater than or equal
+* `$in`, `$nin`: one of these values, none of these values. `value` is an array
+* `$ne`: not equal
+* `$exists`: whether the document has the field. `value` is `true` or `false`
+* `$regex`: matches this regular expression. You only need it together with
+  another operator. MongoDB's `$options` doesn't exist, use the flags of the
+  regular expression
 
-```javascript
-// $lt, $lte, $gt and $gte work on numbers and strings
-db.find({ "humans.legs": { $gt: 5 } }, function (err, docs) {
-  // docs contains Omicron Persei 8, whose humans have more than 5 legs (7).
-});
+```js
+// $lt, $lte, $gt and $gte work on numbers, strings and dates
+await db.findAsync({ 'humans.genders': { $gt: 5 } })
+// Omicron Persei 8
 
-// When used with strings, lexicographical order is used
-db.find({ planet: { $gt: "Mercury" } }, function (err, docs) {
-  // docs contains Omicron Persei 8
-});
+// Strings are compared in the order of their characters
+await db.findAsync({ planet: { $gt: 'Mercury' } })
+// Omicron Persei 8
 
-// Using $in. $nin is used in the same way
-db.find({ planet: { $in: ["Earth", "Jupiter"] } }, function (err, docs) {
-  // docs contains Earth and Jupiter
-});
+await db.findAsync({ planet: { $in: ['Earth', 'Jupiter'] } })
+// Earth and Jupiter
 
-// Using $exists
-db.find({ satellites: { $exists: true } }, function (err, docs) {
-  // docs contains only Mars
-});
+await db.findAsync({ satellites: { $exists: true } })
+// Mars
 
-// Using $regex with another operator
-db.find(
-  { planet: { $regex: /ar/, $nin: ["Jupiter", "Earth"] } },
-  function (err, docs) {
-    // docs only contains Mars because Earth was excluded from the match by $nin
-  }
-);
+await db.findAsync({ planet: { $regex: /ar/, $nin: ['Jupiter', 'Earth'] } })
+// Mars, because $nin leaves out Earth
 ```
 
 #### Array fields
 
-When a field in a document is an array, NeDB first tries to see if the query value is an array to perform an exact match, then whether there is an array-specific comparison function (for now there is only `$size` and `$elemMatch`) being used. If not, the query is treated as a query on every element and there is a match if at least one element matches.
+If a field holds an array, a query for an array has to match it exactly. Any other
+query matches if at least one of the elements does. Two operators are only for
+arrays:
 
-- `$size`: match on the size of the array
-- `$elemMatch`: matches if at least one array element matches the query entirely
+* `$size`: the array has this length
+* `$elemMatch`: at least one element matches this whole query
 
-```javascript
-// Exact match
-db.find({ satellites: ["Phobos", "Deimos"] }, function (err, docs) {
-  // docs contains Mars
-});
-db.find({ satellites: ["Deimos", "Phobos"] }, function (err, docs) {
-  // docs is empty
-});
+```js
+// The whole array
+await db.findAsync({ satellites: ['Phobos', 'Deimos'] })
+// Mars
 
-// Using an array-specific comparison function
-// $elemMatch operator will provide match for a document, if an element from the array field satisfies all the conditions specified with the `$elemMatch` operator
-db.find(
-  { completeData: { planets: { $elemMatch: { name: "Earth", number: 3 } } } },
-  function (err, docs) {
-    // docs contains documents with id 5 (completeData)
-  }
-);
+await db.findAsync({ satellites: ['Deimos', 'Phobos'] })
+// Nothing
 
-db.find(
-  { completeData: { planets: { $elemMatch: { name: "Earth", number: 5 } } } },
-  function (err, docs) {
-    // docs is empty
-  }
-);
+// One of the elements
+await db.findAsync({ satellites: 'Phobos' })
+// Mars. You get it with 'Deimos', too
 
-// You can use inside #elemMatch query any known document query operator
-db.find(
-  {
-    completeData: {
-      planets: { $elemMatch: { name: "Earth", number: { $gt: 2 } } },
-    },
-  },
-  function (err, docs) {
-    // docs contains documents with id 5 (completeData)
-  }
-);
+// Also with operators
+await db.findAsync({ satellites: { $lt: 'Amos' } })
+// Nothing, since Phobos and Deimos both come after Amos
 
-// Note: you can't use nested comparison functions, e.g. { $size: { $lt: 5 } } will throw an error
-db.find({ satellites: { $size: 2 } }, function (err, docs) {
-  // docs contains Mars
-});
+await db.findAsync({ satellites: { $in: ['Moon', 'Deimos'] } })
+// Mars
 
-db.find({ satellites: { $size: 1 } }, function (err, docs) {
-  // docs is empty
-});
+await db.findAsync({ satellites: { $size: 2 } })
+// Mars. $size only takes a number, not another operator
 
-// If a document's field is an array, matching it means matching any element of the array
-db.find({ satellites: "Phobos" }, function (err, docs) {
-  // docs contains Mars. Result would have been the same if query had been { satellites: 'Deimos' }
-});
+// One element which matches all conditions
+await db.findAsync({ 'completeData.planets': { $elemMatch: { name: 'Earth', number: 3 } } })
+// Document id5
 
-// This also works for queries that use comparison operators
-db.find({ satellites: { $lt: "Amos" } }, function (err, docs) {
-  // docs is empty since Phobos and Deimos are after Amos in lexicographical order
-});
+await db.findAsync({ 'completeData.planets': { $elemMatch: { name: 'Earth', number: 5 } } })
+// Nothing
 
-// This also works with the $in and $nin operator
-db.find({ satellites: { $in: ["Moon", "Deimos"] } }, function (err, docs) {
-  // docs contains Mars (the Earth document is not complete!)
-});
+// $elemMatch can contain operators
+await db.findAsync({ 'completeData.planets': { $elemMatch: { name: 'Earth', number: { $gt: 2 } } } })
+// Document id5
 ```
 
 #### Logical operators $or, $and, $not, $where
 
-You can combine queries using logical operators:
+* `$or` and `$and` take an array of queries: `{ $or: [query1, query2] }`
+* `$not` takes a query: `{ $not: query }`
+* `$where` takes a function. `this` is the document, and the function has to
+  return `true` or `false`. An arrow function doesn't work, because it has no
+  `this` of its own. Don't change the document in it
 
-- For `$or` and `$and`, the syntax is `{ $op: [query1, query2, ...] }`.
-- For `$not`, the syntax is `{ $not: query }`
-- For `$where`, the syntax is `{ $where: function () { /* object is "this", return a boolean */ } }`
+```js
+await db.findAsync({ $or: [{ planet: 'Earth' }, { planet: 'Mars' }] })
+// Earth and Mars
 
-```javascript
-db.find(
-  { $or: [{ planet: "Earth" }, { planet: "Mars" }] },
-  function (err, docs) {
-    // docs contains Earth and Mars
-  }
-);
+await db.findAsync({ $not: { planet: 'Earth' } })
+// All documents except Earth
 
-db.find({ $not: { planet: "Earth" } }, function (err, docs) {
-  // docs contains Mars, Jupiter, Omicron Persei 8
-});
+await db.findAsync({ $where: function () { return Object.keys(this).length > 4 } })
+// Mars, Earth and Omicron Persei 8, which have more than 4 fields
 
-db.find(
-  {
-    $where: function () {
-      return Object.keys(this) > 6;
-    },
-  },
-  function (err, docs) {
-    // docs with more than 6 properties
-  }
-);
-
-// You can mix normal queries, comparison queries and logical operators
-db.find(
-  { $or: [{ planet: "Earth" }, { planet: "Mars" }], inhabited: true },
-  function (err, docs) {
-    // docs contains Earth
-  }
-);
+// You can combine them with everything else
+await db.findAsync({ $or: [{ planet: 'Earth' }, { planet: 'Mars' }], inhabited: true })
+// Earth
 ```
 
 #### Sorting and paginating
 
-If you don't specify a callback to `find`, `findOne` or `count`, a `Cursor` object is returned. You can modify the cursor with `sort`, `skip` and `limit` and then execute it with `exec(callback)`.
+`findAsync`, `findOneAsync` and `countAsync` return a [`Cursor`](./API.md#Cursor).
+It starts to search once you `await` it. Before that, you can add
+[`sort`](./API.md#Cursor+sort), [`skip`](./API.md#Cursor+skip),
+[`limit`](./API.md#Cursor+limit) and
+[`projection`](./API.md#Cursor+projection). Without `sort`, you can't rely on
+the order of the results.
 
-```javascript
-// Let's say the database contains these 4 documents
-// doc1 = { _id: 'id1', planet: 'Mars', system: 'solar', inhabited: false, satellites: ['Phobos', 'Deimos'] }
-// doc2 = { _id: 'id2', planet: 'Earth', system: 'solar', inhabited: true, humans: { legs: 2, eyes: true } }
-// doc3 = { _id: 'id3', planet: 'Jupiter', system: 'solar', inhabited: false }
-// doc4 = { _id: 'id4', planet: 'Omicron Persei 8', system: 'futurama', inhabited: true, humans: { legs: 7 } }
+```js
+await db.findAsync({ system: 'solar' }).sort({ planet: 1 })
+// Earth, Jupiter, Mars
 
-// No query used means all results are returned (before the Cursor modifiers)
-db.find({}).sort({ planet: 1 }).skip(1).limit(2).exec(function (err, docs) {
-  // docs is [doc3, doc1]
-});
+// In reverse order
+await db.findAsync({ system: 'solar' }).sort({ planet: -1 })
+// Mars, Jupiter, Earth
 
-// You can sort in reverse order like this
-db.find({ system: 'solar' }).sort({ planet: -1 }).exec(function (err, docs) {
-  // docs is [doc1, doc3, doc2]
-});
+// Leave out the first one, and take the next one
+await db.findAsync({ system: 'solar' }).sort({ planet: 1 }).skip(1).limit(1)
+// Jupiter
 
-// You can sort on one field, then another, and so on like this:
-db.find({}).sort({ firstField: 1, secondField: -1 }) ...   // You understand how this works!
+// First by one field, then by another
+await db.findAsync({ system: 'solar' }).sort({ inhabited: 1, planet: -1 })
+// Mars, Jupiter, Earth
+```
+
+With callbacks, leave out the callback of `find`, `findOne` or `count` to get the
+cursor, and give it to `exec`:
+
+```js
+db.find({ system: 'solar' }).sort({ planet: 1 }).exec((err, docs) => {
+  // docs are Earth, Jupiter and Mars
+})
 ```
 
 #### Projections
 
-You can give `find` and `findOne` an optional second argument, `projections`. The syntax is the same as MongoDB: `{ a: 1, b: 1 }` to return only the `a` and `b` fields, `{ a: 0, b: 0 }` to omit these two fields. You cannot use both modes at the time, except for `_id` which is by default always returned and which you can choose to omit. You can project on nested documents.
+The second argument of `findAsync` and `findOneAsync` chooses the fields you get.
+`{ a: 1, b: 1 }` gives you only the fields `a` and `b`, and `{ a: 0, b: 0 }` all
+the others. You can't mix the two, except for `_id`, which you get unless you
+leave it out.
 
-```javascript
-// Same database as above
+```js
+await db.findAsync({ planet: 'Mars' }, { planet: 1, system: 1 })
+// [{ planet: 'Mars', system: 'solar', _id: 'id1' }]
 
-// Keeping only the given fields
-db.find({ planet: "Mars" }, { planet: 1, system: 1 }, function (err, docs) {
-  // docs is [{ planet: 'Mars', system: 'solar', _id: 'id1' }]
-});
+await db.findAsync({ planet: 'Mars' }, { planet: 1, system: 1, _id: 0 })
+// [{ planet: 'Mars', system: 'solar' }]
 
-// Keeping only the given fields but removing _id
-db.find(
-  { planet: "Mars" },
-  { planet: 1, system: 1, _id: 0 },
-  function (err, docs) {
-    // docs is [{ planet: 'Mars', system: 'solar' }]
-  }
-);
+await db.findAsync({ planet: 'Mars' }, { planet: 0, system: 0, _id: 0 })
+// [{ inhabited: false, satellites: ['Phobos', 'Deimos'] }]
 
-// Omitting only the given fields and removing _id
-db.find(
-  { planet: "Mars" },
-  { planet: 0, system: 0, _id: 0 },
-  function (err, docs) {
-    // docs is [{ inhabited: false, satellites: ['Phobos', 'Deimos'] }]
-  }
-);
-
-// Failure: using both modes at the same time
-db.find({ planet: "Mars" }, { planet: 0, system: 1 }, function (err, docs) {
-  // err is the error message, docs is undefined
-});
-
-// You can also use it in a Cursor way but this syntax is not compatible with MongoDB
-db.find({ planet: "Mars" })
-  .projection({ planet: 1, system: 1 })
-  .exec(function (err, docs) {
-    // docs is [{ planet: 'Mars', system: 'solar', _id: 'id1' }]
-  });
-
-// Project on a nested document
-db.findOne({ planet: "Earth" })
-  .projection({ planet: 1, "humans.legs": 1 })
-  .exec(function (err, doc) {
-    // doc is { planet: 'Earth', _id: 'id2', humans: { legs: 2 } }
-  });
+// You can also set it on the cursor, and use the dot notation
+await db.findOneAsync({ planet: 'Earth' }).projection({ planet: 1, 'humans.genders': 1 })
+// { planet: 'Earth', humans: { genders: 2 }, _id: 'id2' }
 ```
 
 ### Counting documents
 
-You can use `count` to count documents. It has the same syntax as `find`. For example:
+`countAsync` takes the same queries as `findAsync`:
 
-```javascript
-// Count all planets in the solar system
-db.count({ system: "solar" }, function (err, count) {
-  // count equals to 3
-});
-
-// Count all documents in the datastore
-db.count({}, function (err, count) {
-  // count equals to 4
-});
+```js
+await db.countAsync({ system: 'solar' }) // 3
+await db.countAsync({}) // 5
 ```
 
 ### Updating documents
 
-`db.update(query, update, options, callback)` will update all documents matching `query` according to the `update` rules:
+[`db.updateAsync(query, update, options)`](./API.md#Datastore+updateAsync)
+changes documents which match `query`. `update` is one of these:
 
-- `query` is the same kind of finding query you use with `find` and `findOne`
-- `update` specifies how the documents should be modified. It is either a new document or a set of modifiers (you cannot use both together, it doesn't make sense!)
-  - A new document will replace the matched docs
-  - The modifiers create the fields they need to modify if they don't exist, and you can apply them to subdocs. Available field modifiers are `$set` to change a field's value, `$unset` to delete a field, `$inc` to increment a field's value and `$min`/`$max` to change field's value, only if provided value is less/greater than current value. To work on arrays, you have `$push`, `$pop`, `$addToSet`, `$pull`, and the special `$each` and `$slice`. See examples below for the syntax.
-- `options` is an object with two possible parameters
-  - `multi` (defaults to `false`) which allows the modification of several documents if set to true
-  - `upsert` (defaults to `false`) if you want to insert a new document corresponding to the `update` rules if your `query` doesn't match anything. If your `update` is a simple object with no modifiers, it is the inserted document. In the other case, the `query` is stripped from all operator recursively, and the `update` is applied to it.
-  - `returnUpdatedDocs` (defaults to `false`, not MongoDB-compatible) if set to true and update is not an upsert, will return the array of documents matched by the find query and updated. Updated documents will be returned even if the update did not actually modify them.
-- `callback` (optional) signature: `(err, numAffected, affectedDocuments, upsert)`. **Warning**: the API was changed between v1.7.4 and v1.8. Please refer to the <a href="https://github.com/louischatriot/nedb/wiki/Change-log" target="_blank">change log</a> to see the change.
-  - For an upsert, `affectedDocuments` contains the inserted document and the `upsert` flag is set to `true`.
-  - For a standard update with `returnUpdatedDocs` flag set to `false`, `affectedDocuments` is not set.
-  - For a standard update with `returnUpdatedDocs` flag set to `true` and `multi` to `false`, `affectedDocuments` is the updated document.
-  - For a standard update with `returnUpdatedDocs` flag set to `true` and `multi` to `true`, `affectedDocuments` is the array of updated documents.
+* **a new document**, which replaces the one that was found. The `_id` stays the
+  same.
+* **modifiers**, which change certain fields: `$set`, `$unset`, `$inc`, `$min`,
+  `$max`, and for arrays `$push`, `$pop`, `$addToSet`, `$pull`, `$each` and
+  `$slice`. You can use the dot notation. A field which doesn't exist yet is
+  created, but `$pop` and `$pull` fail if there is no array.
 
-**Note**: you can't change a document's \_id.
+You can't use both at once. The options are:
 
-```javascript
-// Let's use the same example collection as in the "finding document" part
-// { _id: 'id1', planet: 'Mars', system: 'solar', inhabited: false }
-// { _id: 'id2', planet: 'Earth', system: 'solar', inhabited: true }
-// { _id: 'id3', planet: 'Jupiter', system: 'solar', inhabited: false }
-// { _id: 'id4', planet: 'Omicron Persia 8', system: 'futurama', inhabited: true }
+* **multi** (default `false`): change all documents which match, not only one.
+* **upsert** (default `false`): if nothing matches, insert a document. It is
+  `update` if that has no modifiers. Otherwise, it is made from the values in
+  `query`, changed by the modifiers.
+* **returnUpdatedDocs** (default `false`): also return the changed documents.
 
-// Replace a document by another
-db.update({ planet: 'Jupiter' }, { planet: 'Pluton'}, {}, function (err, numReplaced) {
-  // numReplaced = 1
-  // The doc #3 has been replaced by { _id: 'id3', planet: 'Pluton' }
-  // Note that the _id is kept unchanged, and the document has been replaced
-  // (the 'system' and inhabited fields are not here anymore)
-});
+The result is an object with these fields:
 
-// Set an existing field's value
-db.update({ system: 'solar' }, { $set: { system: 'solar system' } }, { multi: true }, function (err, numReplaced) {
-  // numReplaced = 3
-  // Field 'system' on Mars, Earth, Jupiter now has value 'solar system'
-});
+* **numAffected**: how many documents were updated or inserted.
+* **upsert**: whether a document was inserted.
+* **affectedDocuments**: the inserted document. Or, with `returnUpdatedDocs`, the
+  updated document (`undefined` if nothing matched), or an array of them with
+  `multi`. Otherwise `null`.
 
-// Setting the value of a non-existing field in a subdocument by using the dot-notation
-db.update({ planet: 'Mars' }, { $set: { "data.satellites": 2, "data.red": true } }, {}, function () {
-  // Mars document now is { _id: 'id1', system: 'solar', inhabited: false
-  //                      , data: { satellites: 2, red: true }
-  //                      }
-  // Not that to set fields in subdocuments, you HAVE to use dot-notation
-  // Using object-notation will just replace the top-level field
-  db.update({ planet: 'Mars' }, { $set: { data: { satellites: 3 } } }, {}, function () {
-    // Mars document now is { _id: 'id1', system: 'solar', inhabited: false
-    //                      , data: { satellites: 3 }
-    //                      }
-    // You lost the "data.red" field which is probably not the intended behavior
-  });
-});
+With `update`, the callback gets them as separate arguments: `(err, numAffected,
+affectedDocuments, upsert)`.
 
-// Deleting a field
-db.update({ planet: 'Mars' }, { $unset: { planet: true } }, {}, function () {
-  // Now the document for Mars doesn't contain the planet field
-  // You can unset nested fields with the dot notation of course
-});
+Each of these examples starts from the planets above:
 
-// Upserting a document
-db.update({ planet: 'Pluton' }, { planet: 'Pluton', inhabited: false }, { upsert: true }, function (err, numReplaced, upsert) {
-  // numReplaced = 1, upsert = { _id: 'id5', planet: 'Pluton', inhabited: false }
-  // A new document { _id: 'id5', planet: 'Pluton', inhabited: false } has been added to the collection
-});
+```js
+// Replace a document
+await db.updateAsync({ planet: 'Jupiter' }, { planet: 'Pluton' })
+// { numAffected: 1, affectedDocuments: null, upsert: false }
+// The document is { _id: 'id3', planet: 'Pluton' } now, without its other fields
 
-// If you upsert with a modifier, the upserted doc is the query modified by the modifier
-// This is simpler than it sounds :)
-db.update({ planet: 'Pluton' }, { $inc: { distance: 38 } }, { upsert: true }, function () {
-  // A new document { _id: 'id5', planet: 'Pluton', distance: 38 } has been added to the collection
-});
+// Change one field of several documents
+await db.updateAsync({ system: 'solar' }, { $set: { system: 'solar system' } }, { multi: true })
+// { numAffected: 3, affectedDocuments: null, upsert: false }
 
-// If we insert a new document { _id: 'id6', fruits: ['apple', 'orange', 'pear'] } in the collection,
-// let's see how we can modify the array field atomically
+// Set fields of a nested object
+await db.updateAsync({ planet: 'Mars' }, { $set: { 'data.satellites': 2, 'data.red': true } })
+// Mars has the new field data: { satellites: 2, red: true }
 
-// $push inserts new elements at the end of the array
-db.update({ _id: 'id6' }, { $push: { fruits: 'banana' } }, {}, function () {
-  // Now the fruits array is ['apple', 'orange', 'pear', 'banana']
-});
+// Replace a nested object. Without the dot notation, its other fields are gone
+await db.updateAsync({ planet: 'Earth' }, { $set: { humans: { genders: 3 } } })
+// humans is { genders: 3 } now, without eyes
 
-// $pop removes an element from the end (if used with 1) or the front (if used with -1) of the array
-db.update({ _id: 'id6' }, { $pop: { fruits: 1 } }, {}, function () {
-  // Now the fruits array is ['apple', 'orange']
-  // With { $pop: { fruits: -1 } }, it would have been ['orange', 'pear']
-});
+// Remove a field
+await db.updateAsync({ planet: 'Mars' }, { $unset: { satellites: true } })
 
-// $addToSet adds an element to an array only if it isn't already in it
-// Equality is deep-checked (i.e. $addToSet will not insert an object in an array already containing the same object)
-// Note that it doesn't check whether the array contained duplicates before or not
-db.update({ _id: 'id6' }, { $addToSet: { fruits: 'apple' } }, {}, function () {
-  // The fruits array didn't change
-  // If we had used a fruit not in the array, e.g. 'banana', it would have been added to the array
-});
+// Only change a number if the new one is smaller. $max is the opposite
+await db.updateAsync({ planet: 'Earth' }, { $min: { 'humans.genders': 1 } })
 
-// $pull removes all values matching a value or even any NeDB query from the array
-db.update({ _id: 'id6' }, { $pull: { fruits: 'apple' } }, {}, function () {
-  // Now the fruits array is ['orange', 'pear']
-});
-db.update({ _id: 'id6' }, { $pull: { fruits: $in: ['apple', 'pear'] } }, {}, function () {
-  // Now the fruits array is ['orange']
-});
+// Update a document, or insert it if it doesn't exist
+await db.updateAsync({ planet: 'Pluton' }, { planet: 'Pluton', inhabited: false }, { upsert: true })
+// Inserts { planet: 'Pluton', inhabited: false }
 
-// $each can be used to $push or $addToSet multiple values at once
-// This example works the same way with $addToSet
-db.update({ _id: 'id6' }, { $push: { fruits: { $each: ['banana', 'orange'] } } }, {}, function () {
-  // Now the fruits array is ['apple', 'orange', 'pear', 'banana', 'orange']
-});
+await db.updateAsync({ planet: 'Pluton' }, { $inc: { distance: 38 } }, { upsert: true })
+// Inserts { planet: 'Pluton', distance: 38 }
+```
 
-// $slice can be used in cunjunction with $push and $each to limit the size of the resulting array.
-// A value of 0 will update the array to an empty array. A positive value n will keep only the n first elements
-// A negative value -n will keep only the last n elements.
-// If $slice is specified but not $each, $each is set to []
-db.update({ _id: 'id6' }, { $push: { fruits: { $each: ['banana'], $slice: 2 } } }, {}, function () {
-  // Now the fruits array is ['apple', 'orange']
-});
+Each of these examples starts from this document:
 
-// $min/$max to update only if provided value is less/greater than current value
-// Let's say the database contains this document
-// doc = { _id: 'id', name: 'Name', value: 5 }
-db.update({ _id: 'id1' }, { $min: { value: 2 } }, {}, function () {
-  // The document will be updated to { _id: 'id', name: 'Name', value: 2 }
-});
+```js
+await db.insertAsync({ _id: 'id6', fruits: ['apple', 'orange', 'pear'] })
+```
 
-db.update({ _id: 'id1' }, { $min: { value: 8 } }, {}, function () {
-  // The document will not be modified
-});
+```js
+// $push adds an element at the end
+await db.updateAsync({ _id: 'id6' }, { $push: { fruits: 'banana' } })
+// ['apple', 'orange', 'pear', 'banana']
+
+// $pop removes the last element with 1, and the first one with -1
+await db.updateAsync({ _id: 'id6' }, { $pop: { fruits: 1 } })
+// ['apple', 'orange']
+
+// $addToSet adds an element if no equal one is there yet
+await db.updateAsync({ _id: 'id6' }, { $addToSet: { fruits: 'apple' } })
+// ['apple', 'orange', 'pear']
+
+// $pull removes all elements which are equal to a value, or match a query
+await db.updateAsync({ _id: 'id6' }, { $pull: { fruits: { $in: ['apple', 'pear'] } } })
+// ['orange']
+
+// $each adds several elements, with $push or $addToSet
+await db.updateAsync({ _id: 'id6' }, { $push: { fruits: { $each: ['banana', 'orange'] } } })
+// ['apple', 'orange', 'pear', 'banana', 'orange']
+
+// $slice keeps only the first elements. With a negative number, it keeps the last ones
+await db.updateAsync({ _id: 'id6' }, { $push: { fruits: { $each: ['banana'], $slice: 2 } } })
+// ['apple', 'orange']
 ```
 
 ### Removing documents
 
-`db.remove(query, options, callback)` will remove all documents matching `query` according to `options`
+[`db.removeAsync(query, options)`](./API.md#Datastore+removeAsync) removes one
+document which matches, or all of them with `multi`. It returns how many it
+removed.
 
-- `query` is the same as the ones used for finding and updating
-- `options` only one option for now: `multi` which allows the removal of multiple documents if set to true. Default is false
-- `callback` is optional, signature: err, numRemoved
-
-```javascript
-// Let's use the same example collection as in the "finding document" part
-// { _id: 'id1', planet: 'Mars', system: 'solar', inhabited: false }
-// { _id: 'id2', planet: 'Earth', system: 'solar', inhabited: true }
-// { _id: 'id3', planet: 'Jupiter', system: 'solar', inhabited: false }
-// { _id: 'id4', planet: 'Omicron Persia 8', system: 'futurama', inhabited: true }
-
-// Remove one document from the collection
-// options set to {} since the default for multi is false
-db.remove({ _id: "id2" }, {}, function (err, numRemoved) {
-  // numRemoved = 1
-});
-
-// Remove multiple documents
-db.remove({ system: "solar" }, { multi: true }, function (err, numRemoved) {
-  // numRemoved = 3
-  // All planets from the solar system were removed
-});
-
-// Removing all documents with the 'match-all' query
-db.remove({}, { multi: true }, function (err, numRemoved) {});
+```js
+await db.removeAsync({ _id: 'id2' }) // 1
+await db.removeAsync({ system: 'solar' }, { multi: true }) // 2, Mars and Jupiter
+await db.removeAsync({}, { multi: true }) // 2, everything which was left
 ```
 
 ### Indexing
 
-NeDB supports indexing. It gives a very nice speed boost and can be used to enforce a unique constraint on a field. You can index any field, including fields in nested documents using the dot notation. For now, indexes are only used to speed up basic queries and queries using `$in`, `$lt`, `$lte`, `$gt` and `$gte`. The indexed values cannot be of type array of object.
+An index makes searching faster, and can make sure that a value only exists
+once. There always is one on `_id`.
 
-To create an index, use `datastore.ensureIndex(options, cb)`, where callback is optional and get passed an error if any (usually a unique constraint that was violated). `ensureIndex` can be called when you want, even after some data was inserted, though it's best to call it at application startup. The options are:
+```js
+// Find documents by their system faster
+await db.ensureIndexAsync({ fieldName: 'system' })
 
-- **fieldName** (required): name of the field to index. Use the dot notation to index a field in a nested document.
-- **unique** (optional, defaults to `false`): enforce field uniqueness. Note that a unique index will raise an error if you try to index two documents for which the field is not defined.
-- **sparse** (optional, defaults to `false`): don't index documents for which the field is not defined. Use this option along with "unique" if you want to accept multiple documents for which it is not defined.
-- **expireAfterSeconds** (number of seconds, optional): if set, the created index is a TTL (time to live) index, that will automatically remove documents when the system date becomes larger than the date on the indexed field plus `expireAfterSeconds`. Documents where the indexed field is not specified or not a `Date` object are ignored
+// Each planet only once
+await db.ensureIndexAsync({ fieldName: 'planet', unique: true, sparse: true })
 
-Note: the `_id` is automatically indexed with a unique constraint, no need to call `ensureIndex` on it.
+try {
+  await db.insertAsync({ planet: 'Earth' })
+} catch (err) {
+  // err.errorType is 'uniqueViolated'
+  // err.key is 'Earth'
+  // err.message is 'Can\'t insert key "Earth", it violates the unique constraint'
+}
 
-You can remove a previously created index with `datastore.removeIndex(fieldName, cb)`.
+// An index over several fields
+await db.ensureIndexAsync({ fieldName: ['system', 'inhabited'] })
 
-If your datastore is persistent, the indexes you created are persisted in the datafile (including `expireAfterSeconds`), when you load the database a second time they are automatically created for you. No need to remove any `ensureIndex` though, if it is called on a database that already has the index, nothing happens. The only exception is that `expireAfterSeconds` is applied if the existing index doesn't have one: version 2.0.0 and earlier lost it when compacting the datafile, and calling `ensureIndex` again restores it. To change the `expireAfterSeconds` of an index, remove the index and create it again.
-
-```javascript
-db.ensureIndex({ fieldName: "somefield" }, function (err) {
-  // If there was an error, err is not null
-});
-
-// Using a unique constraint with the index
-db.ensureIndex({ fieldName: "somefield", unique: true }, function (err) {});
-
-// Using a sparse unique index
-db.ensureIndex(
-  { fieldName: "somefield", unique: true, sparse: true },
-  function (err) {}
-);
-
-// Format of the error message when the unique constraint is not met
-db.insert({ somefield: "nedb" }, function (err) {
-  // err is null
-  db.insert({ somefield: "nedb" }, function (err) {
-    // err is { errorType: 'uniqueViolated'
-    //        , key: 'name'
-    //        , message: 'Unique constraint violated for key name' }
-  });
-});
-
-// Remove index on field somefield
-db.removeIndex("somefield", function (err) {});
-
-// Example of using expireAfterSeconds to remove documents 1 hour
-// after their creation (db's timestampData option is true here)
-db.ensureIndex(
-  { fieldName: "createdAt", expireAfterSeconds: 3600 },
-  function (err) {}
-);
-
-// You can also use the option to set an expiration date like so
-db.ensureIndex(
-  { fieldName: "expirationDate", expireAfterSeconds: 0 },
-  function (err) {
-    // Now all documents will expire when system time reaches the date in their
-    // expirationDate field
-  }
-);
+// Remove indexes. Several fields can be in any order
+await db.removeIndexAsync('system')
+await db.removeIndexAsync(['inhabited', 'system'])
 ```
 
-**Note:** the `ensureIndex` function creates the index synchronously, so it's best to use it at application startup. It's quite fast so it doesn't increase startup time much (35 ms for a collection containing 10,000 documents).
+The options are:
 
-## Browser version
+* **fieldName** (required): the field. Use the dot notation for a field of a
+  nested object, and an array for an index over several fields. The names can't
+  contain a comma.
+* **unique** (default `false`): refuse documents with a value which is already
+  there. A missing field counts as a value, too, so only one document can be
+  without it, unless the index is also `sparse`.
+* **sparse** (default `false`): leave out documents which don't have the field.
+* **expireAfterSeconds**: remove documents once the date in this field is more
+  than this number of seconds ago.
 
-The browser version and its minified counterpart are in the `browser-version/out` directory. You only need to require `nedb.js` or `nedb.min.js` in your HTML file and the global object `Nedb` can be used right away, with the same API as the server version:
+Good to know:
 
+- **Which searches are faster:** the ones for a string, number, boolean, date or
+  `null` in the indexed field, and the ones with `$in`, `$lt`, `$lte`, `$gt` and
+  `$gte`. Inside of `$or`, `$and` and `$not`, indexes aren't used.
+- **Which index is used:** only one for each search. If your query has values for
+  several fields with their own index, it is the one of the first such field in
+  your query. An index over several fields is only used if there is no such field.
+- **What to index:** fields which hold simple values, or arrays of them. An array
+  is found by each of its elements, and with `unique`, no other document can have
+  any of them.
+- **Don't use `unique`** for fields which can hold `Infinity`. It is saved as
+  `null`, and next to another `null`, the datafile can't be loaded anymore. Don't
+  use it for fields which hold objects either: the names of their fields don't
+  count, so `{ a: 1 }` and `{ b: 1 }` are the same.
+- **Indexes are saved** in the datafile, and are there again after loading. You
+  can still call `ensureIndexAsync` every time your program starts. If the
+  datastore is loaded and has the index, nothing changes. To change its options,
+  remove it and create it again.
+- **Wait for your inserts before you create or remove a `unique` index.** Otherwise,
+  the new index can already refuse an insert which you called before it, and a
+  removed one still can.
+- **You can create and remove indexes before loading.** Loading then saves the
+  changes. If the datafile already has the index, your options replace all of its
+  options. If the documents violate a new unique index, loading fails, and the
+  datafile stays as it is. Only a `sparse` one can be left out instead, with a
+  [warning](#warnings).
+
+#### Documents which expire
+
+```js
+// Remove documents one hour after they were created
+const db = new Datastore({ timestampData: true })
+await db.ensureIndexAsync({ fieldName: 'createdAt', expireAfterSeconds: 3600 })
+
+// Remove documents at the time which is in their field expirationDate
+await db.ensureIndexAsync({ fieldName: 'expirationDate', expireAfterSeconds: 0 })
 ```
+
+A search never returns a document which has expired. It removes the ones it comes
+across, so an expired document can stay in the datafile until then. Documents
+where the field is missing, or isn't a date, don't expire.
+
+`expireAfterSeconds` only works for an index on a single field, and has no effect
+on `_id`. You can add it to an index which exists, and it is still there after
+loading.
+
+### Browsers
+
+The package contains two files for browsers, `nedb.js` and the smaller
+`nedb.min.js`, in the folder `browser-version/out`. Load one of them, and use the
+global `Nedb`:
+
+```html
 <script src="nedb.min.js"></script>
 <script>
-  var db = new Nedb();   // Create an in-memory only datastore
+  const db = new Nedb({ filename: 'planets', autoload: true })
 
-  db.insert({ planet: 'Earth' }, function (err) {
-   db.find({}, function (err, docs) {
-     // docs contains the two planets Earth and Mars
-   });
-  });
+  db.insert({ planet: 'Earth' }, err => {
+    db.find({}, (err, docs) => {
+      console.log(docs)
+    })
+  })
 </script>
 ```
 
-If you specify a `filename`, the database will be persistent, and automatically select the best storage method available (IndexedDB, WebSQL or localStorage) depending on the browser. In most cases that means a lot of data can be stored, typically in hundreds of MB. **WARNING**: the storage system changed between v1.3 and v1.4 and is NOT back-compatible! Your application needs to resync client-side when you upgrade NeDB.
+In a web worker, load it with `importScripts`. The files also work with
+`require()` and with AMD, which then give you `Nedb` instead of a global.
 
-If the browser cannot read or save the data, for example because the storage is full or blocked, the callback receives the error (without an `onload` handler, `autoload` throws it). As in the server version, changes that could not be saved are also undone in memory.
+Everything works as in Node.js, with these differences:
 
-NeDB is compatible with all major browsers which support ES2015: Chrome, Edge, Safari and Firefox released since about 2017. Internet Explorer is not supported. Tests are in the `browser-version/test` directory (files `index.html`, `testPersistence.html` and `testMultipleTabs.html`).
+- With a `filename`, the documents are saved in the browser, under this name.
+  [localforage](https://github.com/localForage/localForage) picks the place,
+  which is IndexedDB in today's browsers.
+- Every save writes all documents again, so saving takes longer the more you have.
+- If the browser can't read or save, for example because the storage is full or
+  blocked, you get the error, and the change is undone in memory.
+- There are no permissions, so `modes` has no effect.
 
-If you fork and modify nedb, you can build the browser version from the sources, the build script is `browser-version/build.js`.
+#### Using the same datastore in several tabs
 
-### Using the same datastore in several tabs
+Several tabs or windows of the same website can use the same `filename`. They
+take turns when they load, save and drop, so one tab doesn't overwrite what
+another one saved.
 
-Several tabs or windows of the same origin can write to a datastore with the same `filename` at the same time: everything they insert, update or remove is saved, including while one of them is opening the datastore. This relies on the <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API" target="_blank">Web Locks API</a>. **It is not the case, and changes can be lost without any error**, in browsers which don't have this API, on pages not served over HTTPS (`localhost` is fine), or as long as a tab still runs an older version of NeDB.
+This needs the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API).
+Chrome 69, Edge 79, Firefox 96, Safari 15.4 and newer versions have it, but only
+on pages from HTTPS, `localhost` or `file://`. All open tabs have to use version
+2.1.0 or newer of this package. **Otherwise, changes can be lost without an
+error.** Only use one datastore for each filename then, in one tab.
 
-There is no synchronization beyond that. Every tab works on its own copy of the data, made when it opened the datastore, so:
+Each tab still works with its own copy of the documents:
 
-- A tab doesn't see the changes made by the others until it calls `loadDatabase` again.
+- A tab only sees what the others saved after it has called `loadDatabaseAsync`
+  again.
 - If two tabs update the same document, the last one wins, for the whole document.
-- **Don't use `compactDatafile` or `setAutocompactionInterval`**. They replace the saved data by the copy of the tab, so all changes from other tabs it doesn't know about are lost. Call `loadDatabase` instead: it also compacts the data, and takes the changes of the other tabs into account.
-- Unique constraints are only checked against the copy of the tab. If two tabs insert the same value for a field with a unique constraint, both are saved and **the datastore cannot be loaded anymore** (`loadDatabase` returns a `uniqueViolated` error). Use unique constraints only if a single tab writes, or if values can't collide.
+- **Don't use `compactDatafileAsync` or `setAutocompactionInterval`.** A
+  compaction only writes what its own tab knows. So it deletes what the other tabs
+  saved in the meantime, and brings back what they removed. Call
+  `loadDatabaseAsync` instead, which compacts as well, and includes their changes.
+- **Only use unique indexes if two tabs can't save the same value.** Each tab only
+  checks its own copy, so both saves would succeed, and loading fails from then on.
+
+#### Bundling it yourself
+
+webpack, Vite, esbuild and Browserify use the `browser` field of `package.json` to
+replace the two files which need Node.js. You don't need any settings or polyfills
+for NeDB. webpack has to be version 5 or newer.
+
+### React Native
+
+Metro uses the `react-native` field of `package.json`. The documents are then
+saved with
+[@react-native-async-storage/async-storage](https://github.com/react-native-async-storage/async-storage),
+which you have to install yourself. You don't need any polyfills.
+
+We only test this with a small replacement for AsyncStorage, not in a real app.
 
 ## Performance
 
-### Speed
+NeDB is made for small datasets, and not for speed. But it is fast enough for
+most of them. On a cloud machine with Node.js 22 and small documents, we measured:
 
-NeDB is not intended to be a replacement of large-scale databases such as MongoDB, and as such was not designed for speed. That said, it is still pretty fast on the expected datasets, especially if you use indexing. On a typical, not-so-fast dev machine, for a collection containing 10,000 documents, with indexing:
+* loading 100,000 documents: 0.7 seconds
+* inserting one document: 0.15 milliseconds
+* finding one of 10,000 documents by its `_id`: 0.003 milliseconds
+* updating one of 10,000 documents by its `_id`: 0.15 milliseconds
 
-- Insert: **10,680 ops/s**
-- Find: **43,290 ops/s**
-- Update: **8,000 ops/s**
-- Remove: **11,750 ops/s**
+All documents are kept in memory. 10,000 documents of 2 KB need about 20 MB, and
+so do 100,000 documents of 90 bytes.
 
-You can run these simple benchmarks by executing the scripts in the `benchmarks` folder. Run them with the `--help` flag to see how they work.
+## Upgrading from 2.x
 
-### Memory footprint
+Version 3 has a new basis, which is @seald-io/nedb 4.1.2. The callbacks work as
+before, and it opens the datafiles of all versions we published, except for some
+with [damaged lines](#files).
 
-A copy of the whole database is kept in memory. This is not much on the
-expected kind of datasets (20MB for 10,000 2KB documents).
+These things have changed since version 2.1.0. The first ones are the most likely
+to matter to you. If you use an older version, also see
+[From 2.0.0 or older](#from-200-or-older).
 
-## Use in other services
+#### Calls
 
-- <a href="https://github.com/louischatriot/connect-nedb-session"
-    target="_blank">connect-nedb-session</a> is a session store for
-  Connect and Express, backed by nedb
-- If you mostly use NeDB for logging purposes and don't want the memory footprint of your application to grow too large, you can use <a href="https://github.com/louischatriot/nedb-logger" target="_blank">NeDB Logger</a> to insert documents in a NeDB-readable database
-- If you've outgrown NeDB, switching to MongoDB won't be too hard as it is the same API. Use <a href="https://github.com/louischatriot/nedb-to-mongodb" target="_blank">this utility</a> to transfer the data from a NeDB database to a MongoDB collection
-- An ODM for NeDB: <a href="https://github.com/scottwrobinson/camo" target="_blank">Camo</a>
+- **A call which fails without a callback is reported.** Before, nobody heard of
+  the error. Now there is a [warning](#warnings), which is printed if you don't
+  listen to it.
+- **The callback of `update` always gets four arguments** if it succeeds: `(null,
+  numAffected, affectedDocuments, upsert)`. Where the last two were left out before,
+  they are now `null` and `false`. This matters for code which counts arguments,
+  such as `async.waterfall`. All other callbacks get the same arguments as before.
+- **Deprecated:** `new Datastore('path/to/datafile')`, and the functions
+  `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
+  `db.persistence`. They still work, but print a warning. Use `new Datastore({
+  filename: 'path/to/datafile' })`, and call these functions on the datastore
+  itself. `setAutocompactionInterval` now throws an error if you leave out the
+  interval.
+- **The option `nodeWebkitAppName` is gone.** It isn't even looked at, so your
+  app would start with a new, empty datafile. Give the full path as `filename`:
+  the file is in the folder `nedb-data` in the data folder of your app, which is
+  `~/.config/<app>` on Linux, `~/Library/Application Support/<app>` on macOS and
+  `%LOCALAPPDATA%\<app>` on Windows.
+- **Bluebird's `promisifyAll` throws an error** for a datastore, since functions
+  ending in `Async` exist now. Remove it, and use these. `updateAsync` gives you an
+  object instead of a number.
+- Some error messages have other words. `errorType` is the same.
 
-## Pull requests
+#### Indexes
 
-**Important: I consider NeDB to be feature-complete, i.e. it does everything I think it should and nothing more. As a general rule I will not accept pull requests anymore, except for bugfixes (of course) or if I get convinced I overlook a strong usecase. Please make sure to open an issue before spending time on any PR.**
+- **The names of indexed fields can't contain a comma.** Loading drops the index
+  of such a field, with the [warning](#warnings) `index-dropped`. Your documents
+  don't change, and searching still works, only slower.
+- **A list of fields** now means an index over several fields. Before,
+  `['a', 'b']` was the path `'a.b'`, so write that in `ensureIndex` and
+  `removeIndex` if you used a list.
+- **`ensureIndex` and `removeIndex` don't write anything before you load.** Loading
+  saves the changes.
+- **They never call back before they return.** Before, they sometimes did.
+- **A removed index can still refuse an insert** which you called right before
+  `removeIndex`, without waiting for it.
 
-If you submit a pull request, thanks! There are a couple rules to follow though to make it manageable:
+#### Documents
 
-- The pull request should be atomic, i.e. contain only one feature. If it contains more, please submit multiple pull requests. Reviewing massive, 1000 loc+ pull requests is extremely hard.
-- Likewise, if for one unique feature the pull request grows too large (more than 200 loc tests not included), please get in touch first.
-- Please stick to the current coding style. It's important that the code uses a coherent style for readability.
-- Do not include sylistic improvements ("housekeeping"). If you think one part deserves lots of housekeeping, use a separate pull request so as not to pollute the code.
-- Don't forget tests for your new feature. Also don't forget to run the whole test suite before submitting to make sure you didn't introduce regressions.
-- Do not build the browser version in your branch, I'll take care of it once the code is merged.
-- Update the readme accordingly.
-- Last but not least: keep in mind what NeDB's mindset is! The goal is not to be a replacement for MongoDB, but to have a pure JS database, easy to use, cross platform, fast and expressive enough for the target projects (small and self contained apps on server/desktop/browser/mobile). Sometimes it's better to shoot for simplicity than for API completeness with regards to MongoDB.
+- **`NaN` and invalid dates count as equal to `null`** in sorting, in unique
+  indexes and for `$addToSet`. They are saved as `null`, so this is what they were
+  after loading anyway.
+- **`remove` counts a document once** if its `_id` is an array. Before, it counted
+  it once for each element.
+- **`$size` needs a number.** `{ $size: '2' }` now finds nothing, without an error.
 
-## Bug reporting guidelines
+#### Files
 
-If you report a bug, thank you! That said for the process to be manageable please strictly adhere to the following guidelines. I'll not be able to handle bug reports that don't:
+- **Fewer damaged lines are accepted.** 1 of 9 lines was within the limit of 10%
+  before. Now it is above it, and loading fails. To load such a datafile without
+  the damaged lines, set `corruptAlertThreshold` a little higher once, such as to
+  `0.12`.
+- **Serialization hooks are checked when you load.** So `loadDatabase` gives you
+  the error. Before, the constructor threw it.
+- **The datafile keeps its permissions.** Before, loading and compacting made it
+  readable for everyone, unless your umask prevented that. The ones of a new
+  datafile are stricter than before, see
+  [Permissions of the datafile](#permissions-of-the-datafile).
+- **If loading again fails, your datastore keeps its documents.** Before, it was
+  empty after that.
 
-- Your bug report should be a self-containing gist complete with a package.json for any dependencies you need. I need to run through a simple `git clone gist; npm install; node bugreport.js`, nothing more.
-- It should use assertions to showcase the expected vs actual behavior and be hysteresis-proof. It's quite simple in fact, see this example: https://gist.github.com/louischatriot/220cf6bd29c7de06a486
-- Simplify as much as you can. Strip all your application-specific code. Most of the time you will see that there is no bug but an error in your code :)
-- 50 lines max. If you need more, read the above point and rework your bug report. If you're **really** convinced you need more, please explain precisely in the issue.
-- The code should be Javascript, not Coffeescript.
+#### Code which goes deeper
+
+- The files for browsers need [newer browsers](#runtime-compatibility), from 2020
+  or later.
+- If you bundle NeDB with webpack, you need version 5 or newer.
+- `Datastore` is a class now. You can't call it without `new` anymore, also not
+  as `Datastore.call(this)` in your own constructor. Use `class MyDatastore
+  extends Datastore`.
+- You can `await` a cursor now. So if an `async` function returns one, its caller
+  gets the documents.
+- Internal functions, such as `db.getCandidates`, have other names.
+
+### From 2.0.0 or older
+
+- **Documents can be deleted by the first search.** These versions lost
+  `expireAfterSeconds` when they compacted the datafile, so documents stopped
+  expiring. If your app gives this option to `ensureIndex` again, it works again,
+  and the first search which comes across such documents deletes them. If you want
+  to keep them, take the option out first.
+- If a change can't be saved, it is now also [undone in memory](#if-a-save-fails).
+- In browsers, you now get the errors of the storage, and
+  [several tabs](#using-the-same-datastore-in-several-tabs) can share a datastore.
+
+### Going back
+
+Version 2.1.0 opens the datafiles of version 3. But before you go back, remove your
+indexes over several fields with `removeIndex`. It would take each of them for an
+index on one field, and if that is unique, loading can fail.
+
+@seald-io/nedb 4.1.2 opens them as well, but deletes some documents when it loads,
+without an error:
+
+- **Certain `_id`s, however many there are:** it deletes the documents whose `_id`
+  is `0`, `''`, `false` or `null`. If several `_id`s are the same as text, such as
+  `1` and `'1'`, it only keeps one of them.
+- **Certain characters, without serialization hooks:** it splits lines at U+2028,
+  U+2029 and U+0085, so documents which contain them become damaged lines. It only
+  refuses the datafile if more than 10% of the lines are damaged.
+
+It also forgets `expireAfterSeconds`.
+
+## Contributing
+
+If you find a bug, please
+[open an issue](https://github.com/dills122/nedb/issues), best with a short script
+which shows it.
+
+Pull requests are welcome. Please open an issue first if it is a large one.
+
+* One feature or fix for each pull request.
+* Add tests, and run `npm run test:all`, `npm run lint` and `npm run test:typings`.
+  The code style is [`standard`](https://standardjs.com/).
+* If you change how something works, update this README and the JSDoc. Then run
+  `npm run generateDocs:markdown`, which writes [`API.md`](./API.md).
+* Don't include a new build of `browser-version/out`. It is made for each release.
 
 ## License
 
-See [License](LICENSE)
+[MIT](LICENSE)

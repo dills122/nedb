@@ -17,8 +17,11 @@ Run the smallest reliable command that validates the changed area, followed by t
 - Integration tests: `npm run test:integration`
 - Full suite: `npm run test:all`
 - Coverage: `npm run coverage:check`
+- Lint: `npm run lint`
+- Types: `npm run test:typings`
+- Browser files: `npm run build:browser`, only for a release
 
-No standalone lint, typecheck, or build command is currently configured. If a command cannot run locally, document why and what risk remains.
+If a command cannot run locally, document why and what risk remains.
 
 ## Quality Gates
 

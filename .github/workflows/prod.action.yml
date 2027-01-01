@@ -49,6 +49,13 @@ jobs:
       - name: Run quality gates
         run: npm run test:all
 
+      - name: Check that the browser files and API.md are current
+        run: |
+          npm run build:browser
+          npm run generateDocs:markdown
+          git diff --exit-code
+          npm run test:browser
+
       - name: Verify package contents
         run: npm pack --dry-run
 

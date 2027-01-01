@@ -254,8 +254,7 @@ describe('Indexing', function () {
     db.insert({ a: 4 }, function () {
       db.insert({ a: 6 }, function () {
         db.insert({ a: 7 }, function () {
-          db.getCandidates({ a: 6 }, function (err, candidates) {
-            console.log(candidates);
+          db._getCandidatesAsync({ a: 6 }).then(function (candidates) {
             assert.equal(candidates.length, 3);
             assert.isDefined(_.find(candidates, function (doc) { return doc.a === 4; }));
             assert.isDefined(_.find(candidates, function (doc) { return doc.a === 6; }));
@@ -263,13 +262,13 @@ describe('Indexing', function () {
 
             db.ensureIndex({ fieldName: 'a' });
 
-            db.getCandidates({ a: 6 }, function (err, candidates) {
-              assert.equal(candidates.length, 1);
-              assert.isDefined(_.find(candidates, function (doc) { return doc.a === 6; }));
+            return db._getCandidatesAsync({ a: 6 });
+          }).then(function (candidates) {
+            assert.equal(candidates.length, 1);
+            assert.isDefined(_.find(candidates, function (doc) { return doc.a === 6; }));
 
-              done();
-            });
-          });
+            done();
+          }).catch(done);
         });
       });
     });
