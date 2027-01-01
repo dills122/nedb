@@ -117,6 +117,7 @@ describe('Persistence', function () {
   })
 
   it('Well formatted lines that have no _id are not included in the data', async function () {
+    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
     const now = new Date()
     const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
       model.serialize({ _id: '2', hello: 'world' }) + '\n' +
@@ -130,6 +131,7 @@ describe('Persistence', function () {
   })
 
   it('Well formatted lines that have no _id are not included in the data (with stream)', function (done) {
+    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
     const now = new Date()
     const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
       model.serialize({ _id: '2', hello: 'world' }) + '\n' +
@@ -631,6 +633,42 @@ describe('Persistence', function () {
           assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems: 1, dataLength: 1 })
           assert.equal(fs.readFileSync(testDb, 'utf8'), text)
         }
+      })
+
+      it(`Refuses a file whose lines can be read, but were not written by NeDB, and leaves it untouched, read as ${name}`, async function () {
+        const json = '{"name":"my-app","version":"1.0.0"}'
+        for (const [text, corruptItems] of [
+          [json, 1], [json + '\n', 1], ['\uFEFF' + json + '\r\n', 1], ['[1,2,3]', 1], ['[{"_id":1},{"$$deleted":true}]\n', 1], ['42', 1], ['42\n', 1],
+          ['"$$text"', 1], ['true\n', 1], ['{}', 1], ['{"a":1}\n{"a":2}\n', 2], ['{"a":1}\n{"a":2}', 2], ['{"a":{"_id":1}}\n\n{"$a":1}\n', 2]
+        ]) {
+          const error = await loadText(text).catch(err => err)
+          assert.instanceOf(error, Error, text)
+          assert.match(error.message, /^100% of the data file is corrupt/)
+          assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems, dataLength: corruptItems })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), text)
+          assert.isFalse(fs.existsSync(testDb + '~'))
+
+          assert.deepEqual((await loadText(text, { corruptAlertThreshold: 1 })).getAllData(), [])
+        }
+      })
+
+      it(`Counts such lines as corrupt next to documents, also an unfinished last one, read as ${name}`, async function () {
+        for (const last of ['{"a":1}', '{"a":1}\n']) {
+          const error = await loadText(toLines(makeDocs(3)) + last).catch(err => err)
+          assert.deepEqual({ ...error }, { corruptionRate: 0.25, corruptItems: 1, dataLength: 4 })
+          assert.sameDeepMembers((await loadText(toLines(makeDocs(9)) + last)).getAllData(), makeDocs(9))
+        }
+
+        const hooks = { afterSerialization: s => 'x' + s, beforeDeserialization: s => s.slice(1) }
+        const error = await loadText('x{"a":1}\n', hooks).catch(err => err)
+        assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems: 1, dataLength: 1 })
+      })
+
+      it(`Lines with an unknown key of NeDB are ignored, since a later version can write them, read as ${name}`, async function () {
+        const lines = '{"$$unknown":1}\n{"a":1,"$$other":{"b":2}}\n{"$$deleted":true}\n{"$$date":1}\n{"$$indexRemoved":1}\n'
+        const options = { corruptAlertThreshold: 0 }
+        assert.deepEqual((await loadText(lines, options)).getAllData(), [])
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(2)) + lines + '{"$$unknown":1}', options)).getAllData(), makeDocs(2))
       })
 
       it(`Opens what a crash can leave behind, read as ${name}`, async function () {
