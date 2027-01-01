@@ -872,6 +872,54 @@ describe('Indexes', function () {
     })
   })
 
+  describe('NaN and invalid dates', function () {
+    for (const [name, odd, value] of [
+      ['NaN', NaN, i => i],
+      ['an invalid date', new Date(NaN), i => new Date(i)]
+    ]) {
+      it(`Finds and removes every document after others next to ${name} were added and removed`, function () {
+        const idx = new Index({ fieldName: 'a' })
+        const docs = [1, 2, 3, 4, 5, 6, 7].map(i => ({ a: value(i) }))
+        const oddDoc = { a: odd }
+        idx.insert(docs)
+        idx.insert(oddDoc)
+        idx.remove([docs[3], docs[1]])
+        idx.insert([docs[1], docs[3]])
+
+        idx.getMatching(odd).should.deep.equal([oddDoc])
+        for (const doc of docs) assert.deepEqual(idx.getMatching(doc.a), [doc])
+
+        for (const doc of [...docs, oddDoc]) {
+          idx.remove(doc)
+          assert.notInclude(idx.getAll(), doc)
+        }
+        idx.tree.getNumberOfKeys().should.equal(0)
+      })
+    }
+  })
+
+  describe('Refused updates', function () {
+    // Both first and second are under key 1, which only `restore` allows. An inconsistent comparison can lead there
+    const first = { a: 1 }
+    const second = { a: 1 }
+    const third = { a: 2 }
+
+    for (const [name, update] of [
+      ['an update', idx => idx.update(second, { a: 2 })],
+      ['an update of several documents', idx => idx.update([{ oldDoc: second, newDoc: { a: 2 } }])]
+    ]) {
+      it(`Keeps every document when refusing ${name}`, function () {
+        const idx = new Index({ fieldName: 'a', unique: true })
+        idx.insert([first, third])
+        idx.restore([second])
+
+        assert.throws(() => update(idx), /unique constraint/)
+
+        assert.sameMembers(idx.getAll(), [first, second, third])
+      })
+    }
+  })
+
   describe('Resetting', function () {
     it('Can reset an index without any new data, the index will be empty afterwards', function () {
       const idx = new Index({ fieldName: 'tf' })

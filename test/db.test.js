@@ -926,10 +926,13 @@ describe('Database', function () {
     })
 
     it('Undoing never drops an index that existed before, even if it refuses the documents now', async function () {
-      // NaN compares as equal to any number, so whether these fit in a unique index depends on the order of insertion
+      // With a comparison which isn't consistent, here one where NaN equals any number, whether these fit in a unique index
+      // depends on the order of insertion
       const keys = [{ x: 2, y: 1 }, { x: 1, y: NaN }, { x: NaN, y: 3 }]
       await d.removeAsync({}, { multi: true })
       await d.ensureIndexAsync({ fieldName: 'k', unique: true })
+      d.indexes.k.treeOptions.compareKeys = (a, b) => Math.sign(a.x - b.x) || Math.sign(a.y - b.y) || 0
+      d.indexes.k.reset()
       await d.insertAsync(keys.map((key, i) => ({ _id: key, a: i, k: key })))
       const docs = d.getAllData()
 
