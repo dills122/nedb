@@ -54,7 +54,8 @@
 - `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
 - An array of a class of its own, such as `class List extends Array`, is saved as an array, also if the class has a function
   `toJSON`. Before, memory and the datafile could hold different values.
-- A list with holes, such as `new Array(2)`, can be in an indexed field.
+- A list with holes, such as `new Array(2)`, can be in an indexed field, also if an update leaves the holes there, as
+  `$set: { 'list.5': 1 }` on a short list does.
 - `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
 - An error which a listener of `compaction.done` throws is an uncaught exception, as for callbacks. Before, loading or compacting
   failed with it, although the datafile was already rewritten.

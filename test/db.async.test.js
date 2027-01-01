@@ -785,6 +785,31 @@ describe('Database async', function () {
     })
   })
 
+  describe('Holes which an update leaves in a list', function () {
+    it('Are filled in a datastore which is in memory only, too, so that the list can be indexed', async () => {
+      const db = new Datastore()
+      await db.ensureIndexAsync({ fieldName: 'list' })
+      await db.insertAsync([{ _id: 1, list: [1, 2, 3] }, { _id: 2, nested: [{ list: [] }] }])
+
+      await db.updateAsync({ _id: 1 }, { $unset: { 'list.0': true } })
+      await db.updateAsync({ _id: 1 }, { $set: { 'list.5': 6 } })
+      await db.updateAsync({ _id: 2 }, { $set: { 'nested.0.list.1': 1 } })
+
+      assert.deepEqual((await db.findOneAsync({ _id: 1 })).list, [undefined, 2, 3, undefined, undefined, 6])
+      assert.equal((await db.findAsync({ list: 6 })).length, 1)
+      await db.ensureIndexAsync({ fieldName: 'nested.0.list' })
+      assert.equal((await db.findAsync({ 'nested.0.list': 1 })).length, 1)
+    })
+
+    it('Are not there yet for the other modifiers of the same update, as with a datafile', async () => {
+      for (const db of [new Datastore(), d]) {
+        await db.insertAsync({ _id: 1, list: [] })
+        await db.updateAsync({ _id: 1 }, { $set: { 'list.2': 1 }, $inc: { 'list.0': 1 } })
+        assert.equal((await db.findOneAsync({ _id: 1 })).list[0], 1)
+      }
+    })
+  })
+
   describe('Upserts', function () {
     it('Can perform upserts if needed', async () => {
       const {
