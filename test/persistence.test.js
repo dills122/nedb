@@ -1800,6 +1800,49 @@ describe('Persistence', function () {
       }
       assert.equal(read(), 'a line\né€😀\n\nb\n')
     })
+
+    for (const failsIn of ['write', 'the hook', 'close']) {
+      it(`A rewrite which fails in ${failsIn} closes its file, and reports the first error`, async function () {
+        const openFile = fs.promises.open
+        const errors = Object.fromEntries(['write', 'the hook', 'close'].map(name => [name, new Error(name)]))
+        let isRewriting = false
+        const db = await open({
+          afterSerialization: line => {
+            if (isRewriting && failsIn === 'the hook') throw errors[failsIn]
+            return line
+          },
+          beforeDeserialization: line => line
+        })
+        await db.insertAsync({ _id: '1' })
+        const contents = read()
+
+        for (const closeFails of failsIn === 'close' ? [true] : [false, true]) {
+          let file
+          fs.promises.open = async (name, flags, ...args) => {
+            const handle = await openFile(name, flags, ...args)
+            if (name !== testDb + '~' || flags !== 'w') return handle
+            file = handle
+            isRewriting = true
+            if (failsIn === 'write') handle.write = async () => { throw errors.write }
+            const close = handle.close.bind(handle)
+            handle.close = async () => {
+              await close()
+              if (closeFails) throw errors.close
+            }
+            return handle
+          }
+          try {
+            assert.strictEqual(await db.compactDatafileAsync().catch(err => err), errors[failsIn])
+          } finally {
+            fs.promises.open = openFile
+            isRewriting = false
+          }
+          assert.equal(file.fd, -1) // It is closed
+          assert.equal(read(), contents)
+          assert.isFalse(fs.existsSync(testDb + '~'))
+        }
+      })
+    }
   })
 
   describe('Reading check lines', function () {
