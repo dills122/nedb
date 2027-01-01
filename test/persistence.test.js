@@ -2081,7 +2081,7 @@ describe('Persistence', function () {
       })
     })
 
-    it('A load which fails does not warn about damage, and the next one does', async function () {
+    it('Each load warns about damage, until one could rewrite the datafile', async function () {
       const text = small.replace('Grace', 'Grace Hopper')
       const contents = text + withCheckLine('$$batch', ['{"_id":"k8"}']).slice(0, -5)
       fs.writeFileSync(testDb, contents)
@@ -2090,18 +2090,20 @@ describe('Persistence', function () {
       db.on('warning', ({ type }) => types.push(type))
 
       storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('ENOSPC') }
-      await assertRejects(db.loadDatabaseAsync(), 'ENOSPC')
-      await new Promise(resolve => setTimeout(resolve, 0))
-      assert.deepEqual(types, [])
-      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      const both = ['incomplete-save', 'damaged']
+      for (const expected of [both, [...both, ...both]]) {
+        await db.loadDatabaseAsync()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.deepEqual(types, expected)
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      }
 
       storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-      await db.loadDatabaseAsync()
-      await new Promise(resolve => setTimeout(resolve, 0))
-      assert.sameMembers(types, ['incomplete-save', 'damaged'])
-      await db.loadDatabaseAsync()
-      await new Promise(resolve => setTimeout(resolve, 0))
-      assert.lengthOf(types, 2)
+      for (let i = 0; i < 2; i += 1) {
+        await db.loadDatabaseAsync()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.deepEqual(types, [...both, ...both, ...both])
+      }
     })
 
     it('Empty lines and lines which only match without their line end don\'t count as plain', async function () {
@@ -2273,7 +2275,7 @@ describe('Persistence', function () {
   })
 
   describe('Copies of a damaged datafile', function () {
-    const { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync } = storage
+    const { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync } = storage
     const { open } = fs.promises
     const from = 'workspace/original'
     const to = 'workspace/copy'
@@ -2284,7 +2286,7 @@ describe('Persistence', function () {
     afterEach(function () {
       clock?.restore()
       clock = null
-      Object.assign(storage, { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync })
+      Object.assign(storage, { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync })
       fs.promises.open = open
       removeFiles()
     })
@@ -2441,164 +2443,192 @@ describe('Persistence', function () {
       assert.deepEqual((await load()).db.getAllData().map(({ _id }) => _id), ['k1', 'k2', 'k4'])
     })
 
-    describe('If it can not be copied', function () {
-      const diskFull = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
-      const failCopies = () => { storage.copyFileAsync = async () => { throw diskFull } }
+    const diskFull = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
 
-      for (const [what, contents, type] of [['is damaged', damaged, 'damaged'], ['ends with an unfinished save', unfinished, 'incomplete-save']]) {
-        it(`A datafile which ${what} is loaded but stays as it is, and saves fail until there is a copy`, async function () {
-          failCopies()
-          let nbCompactions = 0
-          const { db, error, warnings } = await load(contents, { onCompaction: () => { nbCompactions += 1 } })
-          assert.isNull(error)
-          assert.deepEqual(warnings.map(({ type, copy }) => ({ type, copy })), [{ type, copy: null }])
-          assert.include(warnings[0].message, 'could not be copied (ENOSPC)')
-          assert.equal(nbCompactions, 0)
+    // With room for one more file of this size, but not for two, it can be copied, but not rewritten
+    const methods = { copied: 'copyFileAsync', 'rewritten after that': 'crashSafeWriteFileLinesAsync' }
+    for (const [what, method] of Object.entries(methods)) {
+      describe(`If it can not be ${what}`, function () {
+        const fail = () => { storage[method] = async () => { throw diskFull } }
+        const stopFailing = () => Object.assign(storage, { copyFileAsync, crashSafeWriteFileLinesAsync })
 
-          const docs = await db.findAsync({})
-          assert.lengthOf(docs, 2)
-          for (const change of [
-            () => db.insertAsync({ _id: 'new' }),
-            () => db.updateAsync({ _id: 'k1' }, { $set: { a: 1 } }),
-            () => db.removeAsync({ _id: 'k1' }),
-            () => db.ensureIndexAsync({ fieldName: 'a' }),
-            () => db.compactDatafileAsync()
-          ]) {
-            assert.strictEqual(await change().catch(err => err), diskFull)
-            assert.deepEqual(db.getAllData(), docs)
-            assert.deepEqual(Object.keys(db.indexes), ['_id'])
-            assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
-          }
-          // Nothing to save
-          assert.equal(await db.removeAsync({ _id: 'missing' }), 0)
-          await db.removeIndexAsync('a')
-          assert.deepEqual(findCopies(testDb), [])
+        for (const [what, contents, type] of [['is damaged', damaged, 'damaged'], ['ends with an unfinished save', unfinished, 'incomplete-save']]) {
+          it(`A datafile which ${what} is loaded but stays as it is, and saves fail until both work`, async function () {
+            fail()
+            let nbCompactions = 0
+            const { db, error, warnings } = await load(contents, { onCompaction: () => { nbCompactions += 1 } })
+            assert.isNull(error)
+            assert.deepEqual(warnings.map(({ type, copy }) => ({ type, copy })), [{ type, copy: null }])
+            assert.include(warnings[0].message, 'could not be copied and rewritten (ENOSPC)')
+            assert.equal(nbCompactions, 0)
 
-          storage.copyFileAsync = copyFileAsync
-          await db.insertAsync({ _id: 'new' })
-          assert.equal(nbCompactions, 1)
-          const copies = findCopies(testDb)
-          assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [contents])
-          const saved = fs.readFileSync(testDb, 'utf8')
-          assert.equal(saved, withCheckLine('$$block', [...docs, { _id: 'new' }].map(doc => model.serialize(doc))))
+            const docs = await db.findAsync({})
+            assert.lengthOf(docs, 2)
+            for (const change of [
+              () => db.insertAsync({ _id: 'new' }),
+              () => db.updateAsync({ _id: 'k1' }, { $set: { a: 1 } }),
+              () => db.removeAsync({ _id: 'k1' }),
+              () => db.ensureIndexAsync({ fieldName: 'a' }),
+              () => db.compactDatafileAsync()
+            ]) {
+              assert.strictEqual(await change().catch(err => err), diskFull)
+              assert.deepEqual(db.getAllData(), docs)
+              assert.deepEqual(Object.keys(db.indexes), ['_id'])
+              assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+            }
+            // Nothing to save
+            assert.equal(await db.removeAsync({ _id: 'missing' }), 0)
+            await db.removeIndexAsync('a')
+            assert.deepEqual(findCopies(testDb), [])
 
-          // From now on, everything is as always
-          await db.insertAsync({ _id: 'new2' })
-          assert.equal(fs.readFileSync(testDb, 'utf8'), saved + withCheckLine('$$batch', ['{"_id":"new2"}']))
-          assert.deepEqual(findCopies(testDb), copies)
-          await wait(5)
-          assert.lengthOf(warnings, 1)
-        })
-      }
+            stopFailing()
+            await db.insertAsync({ _id: 'new' })
+            assert.equal(nbCompactions, 1)
+            const copies = findCopies(testDb)
+            assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [contents])
+            const saved = fs.readFileSync(testDb, 'utf8')
+            assert.equal(saved, withCheckLine('$$block', [...docs, { _id: 'new' }].map(doc => model.serialize(doc))))
 
-      it('Each load tries again, and a compaction is enough to save everything', async function () {
-        failCopies()
-        const { db, warnings } = await load(damaged)
-        await db.loadDatabaseAsync()
-        await wait(5)
-        assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', null], ['damaged', null]])
-
-        storage.copyFileAsync = copyFileAsync
-        await db.compactDatafileAsync()
-        assert.deepEqual(findCopies(testDb).map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
-        assert.deepEqual((await load()).warnings, [])
-      })
-
-      it('Asking for an index which the datafile has already succeeds, as most apps do after loading', async function () {
-        failCopies()
-        const options = [{ fieldName: 'mail', unique: true, sparse: true }, { fieldName: 'a', unique: false, sparse: false }, { fieldName: 'at', expireAfterSeconds: 3600 }]
-        const contents = damaged + options.map(options => JSON.stringify({ $$indexCreated: options }) + '\n').join('')
-        const { db, error } = await load(contents)
-        assert.isNull(error)
-        for (const option of options) await db.ensureIndexAsync(option)
-        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
-        await assertRejects(db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 60 }), /ENOSPC/)
-        await assertRejects(db.removeIndexAsync('a'), /ENOSPC/)
-        for (const option of options) await db.ensureIndexAsync(option)
-      })
-
-      it('Removing an index again which the datafile still has fails until that is saved', async function () {
-        failCopies()
-        fs.writeFileSync(testDb, damaged + '{"$$indexCreated":{"fieldName":"a"}}\n')
-        const db = new Datastore({ filename: testDb })
-        db.on('warning', () => {})
-        await db.removeIndexAsync('a')
-        await db.loadDatabaseAsync()
-        await assertRejects(db.removeIndexAsync('a'), /ENOSPC/)
-        storage.copyFileAsync = copyFileAsync
-        await db.removeIndexAsync('a')
-        assert.deepEqual(Object.keys((await load()).db.indexes), ['_id'])
-      })
-
-      it('An index which was asked for before loading is saved with the next save', async function () {
-        failCopies()
-        fs.writeFileSync(testDb, damaged)
-        const db = new Datastore({ filename: testDb })
-        db.on('warning', () => {})
-        await db.ensureIndexAsync({ fieldName: 'a' })
-        await db.loadDatabaseAsync()
-        await assertRejects(db.ensureIndexAsync({ fieldName: 'a' }), /ENOSPC/) // It isn't in the datafile yet
-        storage.copyFileAsync = copyFileAsync
-        await db.ensureIndexAsync({ fieldName: 'a' })
-        assert.deepEqual(Object.keys((await load()).db.indexes), ['_id', 'a'])
-      })
-
-      it('What was asked for before loading also counts for the loads after that one', async function () {
-        failCopies()
-        const index = '{"$$indexCreated":{"fieldName":"a","sparse":true}}\n{"$$indexCreated":{"fieldName":"b"}}\n'
-        fs.writeFileSync(testDb, damaged + index)
-        const db = new Datastore({ filename: testDb })
-        db.on('warning', () => {})
-        await db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 3600 })
-        await db.removeIndexAsync('b')
-        const check = db => {
-          assert.deepEqual(Object.keys(db.indexes), ['_id', 'a'])
-          assert.deepEqual(db._getIndexOptions('a'), { fieldName: 'a', unique: false, sparse: false, expireAfterSeconds: 3600 })
+            // From now on, everything is as always
+            await db.insertAsync({ _id: 'new2' })
+            assert.equal(fs.readFileSync(testDb, 'utf8'), saved + withCheckLine('$$batch', ['{"_id":"new2"}']))
+            assert.deepEqual(findCopies(testDb), copies)
+            await wait(5)
+            assert.lengthOf(warnings, 1)
+          })
         }
-        for (let i = 0; i < 2; i += 1) {
+
+        it('Each load tries again, and a compaction is enough to save everything', async function () {
+          fail()
+          const { db, warnings } = await load(damaged)
           await db.loadDatabaseAsync()
-          check(db)
-        }
-        storage.copyFileAsync = copyFileAsync
-        await db.loadDatabaseAsync()
-        for (const loaded of [db, (await load()).db]) check(loaded)
-      })
+          await wait(5)
+          assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', null], ['damaged', null]])
 
-      it('If the datafile is moved away, the next save writes everything to a new one', async function () {
-        failCopies()
-        const { db } = await load(damaged)
-        fs.unlinkSync(testDb)
-        await db.insertAsync({ _id: 'new' })
-        assert.deepEqual((await load()).db.getAllData().map(({ _id }) => _id), ['k1', 'k3', 'new'])
-      })
+          stopFailing()
+          await db.compactDatafileAsync()
+          assert.deepEqual(findCopies(testDb).map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
+          assert.deepEqual((await load()).warnings, [])
+        })
 
-      it('dropDatabase still deletes the datafile, and the next one is not copied', async function () {
-        failCopies()
-        const { db } = await load(damaged)
-        await db.dropDatabaseAsync()
-        assert.isFalse(fs.existsSync(testDb))
-        await db.loadDatabaseAsync()
-        await db.insertAsync({ _id: 'new' })
-        assert.equal(fs.readFileSync(testDb, 'utf8'), withCheckLine('$$batch', ['{"_id":"new"}']))
+        it('Asking for an index which the datafile has already succeeds, as most apps do after loading', async function () {
+          fail()
+          const options = [{ fieldName: 'mail', unique: true, sparse: true }, { fieldName: 'a', unique: false, sparse: false }, { fieldName: 'at', expireAfterSeconds: 3600 }]
+          const contents = damaged + options.map(options => JSON.stringify({ $$indexCreated: options }) + '\n').join('')
+          const { db, error } = await load(contents)
+          assert.isNull(error)
+          for (const option of options) await db.ensureIndexAsync(option)
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          await assertRejects(db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 60 }), /ENOSPC/)
+          await assertRejects(db.removeIndexAsync('a'), /ENOSPC/)
+          for (const option of options) await db.ensureIndexAsync(option)
+        })
+
+        it('Removing an index again which the datafile still has fails until that is saved', async function () {
+          fail()
+          fs.writeFileSync(testDb, damaged + '{"$$indexCreated":{"fieldName":"a"}}\n')
+          const db = new Datastore({ filename: testDb })
+          db.on('warning', () => {})
+          await db.removeIndexAsync('a')
+          await db.loadDatabaseAsync()
+          await assertRejects(db.removeIndexAsync('a'), /ENOSPC/)
+          stopFailing()
+          await db.removeIndexAsync('a')
+          assert.deepEqual(Object.keys((await load()).db.indexes), ['_id'])
+        })
+
+        it('An index which was asked for before loading is saved with the next save', async function () {
+          fail()
+          fs.writeFileSync(testDb, damaged)
+          const db = new Datastore({ filename: testDb })
+          db.on('warning', () => {})
+          await db.ensureIndexAsync({ fieldName: 'a' })
+          await db.loadDatabaseAsync()
+          await assertRejects(db.ensureIndexAsync({ fieldName: 'a' }), /ENOSPC/) // It isn't in the datafile yet
+          stopFailing()
+          await db.ensureIndexAsync({ fieldName: 'a' })
+          assert.deepEqual(Object.keys((await load()).db.indexes), ['_id', 'a'])
+        })
+
+        it('What was asked for before loading also counts for the loads after that one', async function () {
+          fail()
+          const index = '{"$$indexCreated":{"fieldName":"a","sparse":true}}\n{"$$indexCreated":{"fieldName":"b"}}\n'
+          fs.writeFileSync(testDb, damaged + index)
+          const db = new Datastore({ filename: testDb })
+          db.on('warning', () => {})
+          await db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 3600 })
+          await db.removeIndexAsync('b')
+          const check = db => {
+            assert.deepEqual(Object.keys(db.indexes), ['_id', 'a'])
+            assert.deepEqual(db._getIndexOptions('a'), { fieldName: 'a', unique: false, sparse: false, expireAfterSeconds: 3600 })
+          }
+          for (let i = 0; i < 2; i += 1) {
+            await db.loadDatabaseAsync()
+            check(db)
+          }
+          stopFailing()
+          await db.loadDatabaseAsync()
+          for (const loaded of [db, (await load()).db]) check(loaded)
+        })
+
+        it('If the datafile is moved away, the next save writes everything to a new one', async function () {
+          fail()
+          const { db } = await load(damaged)
+          fs.unlinkSync(testDb)
+          if (method !== 'copyFileAsync') stopFailing() // Otherwise, there is enough space now
+          await db.insertAsync({ _id: 'new' })
+          assert.deepEqual(findCopies(testDb), [])
+          assert.deepEqual((await load()).db.getAllData().map(({ _id }) => _id), ['k1', 'k3', 'new'])
+        })
+
+        it('dropDatabase still deletes the datafile, and the next one is not copied', async function () {
+          fail()
+          const { db } = await load(damaged)
+          await db.dropDatabaseAsync()
+          assert.isFalse(fs.existsSync(testDb))
+          await db.loadDatabaseAsync()
+          await db.insertAsync({ _id: 'new' })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), withCheckLine('$$batch', ['{"_id":"new"}']))
+        })
       })
+    }
+
+    it('If the datafile was replaced, the copy stays, also if the save comes later', async function () {
+      storage.crashSafeWriteFileLinesAsync = async () => { throw diskFull }
+      const { db } = await load(damaged)
+      storage.crashSafeWriteFileLinesAsync = async (...args) => {
+        await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+      }
+      await db.insertAsync({ _id: 'k4' })
+      assert.deepEqual(findCopies(testDb).map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
+      await assertRejects(db.compactDatafileAsync(), 'last flush')
+      assert.lengthOf(findCopies(testDb), 1) // Nothing is damaged anymore
     })
 
-    it('If a load again could copy the datafile, but not rewrite it, the warning comes with the save which does', async function () {
-      const { db, warnings } = await load(healthy)
-      fs.writeFileSync(testDb, damaged)
-      storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
-      await assertRejects(db.loadDatabaseAsync(), 'EIO')
-      await wait(5)
-      assert.deepEqual(warnings, [])
-      assert.equal(fs.readFileSync(testDb, 'utf8'), damaged)
+    it('If the copy can not be removed after that, the reason is still why the rewrite has failed', async function () {
+      storage.crashSafeWriteFileLinesAsync = async () => { throw diskFull }
+      storage.unlinkAsync = async () => { throw new Error('EACCES') }
+      const { db, error, warnings } = await load(damaged)
+      assert.isNull(error)
+      assert.include(warnings[0].message, '(ENOSPC)')
+      assert.strictEqual(await db.insertAsync({ _id: 'k4' }).catch(err => err), diskFull)
+    })
 
-      storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-      for (const _id of ['k4', 'k5']) await db.insertAsync({ _id })
-      await wait(5)
-      const copies = findCopies(testDb)
-      assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [damaged]) // Not once more
-      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', copies[0]]])
-      assert.deepEqual((await load()).db.getAllData().map(({ _id }) => _id), ['k1', 'k3', 'k4', 'k5'])
+    it('The warning says why it could not be copied and rewritten', async function () {
+      const eio = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+      for (const [error, reason] of [
+        [eio, 'EIO'],
+        [Object.assign(new Error('Failed to flush to storage'), { errorOnFsync: eio }), 'EIO'],
+        [Object.assign(new Error('Failed to flush to storage'), { errorOnFsync: undefined, errorOnClose: eio }), 'EIO'],
+        [new TypeError('contents of a document'), 'TypeError'],
+        [undefined, 'unknown reason'] // A hook can fail without giving one
+      ]) {
+        storage.crashSafeWriteFileLinesAsync = () => Promise.reject(error)
+        const { error: failure, warnings } = await load(damaged)
+        assert.isNull(failure)
+        assert.include(warnings[0].message, ` could not be copied and rewritten (${reason}), so nothing in it was changed.`)
+      }
     })
 
     it('If a load fails after it has replaced the datafile, it still warns, since the next one finds no damage', async function () {
@@ -3404,12 +3434,13 @@ describe('Persistence', function () {
       assert.deepEqual(stateOf(await load()), stateOf(d))
     })
 
-    it('An unfinished save which such a load has left out never comes back', async function () {
+    it('If a load could not rewrite the datafile, an unfinished save which it has left out never comes back', async function () {
+      d.on('warning', () => {})
       await d.ensureIndexAsync({ fieldName: 'a', unique: true })
       await d.insertAsync({ _id: '1', a: 1 })
       fs.appendFileSync(testDb, withCheckLine('$$batch', ['{"_id":"cut","a":2}', '{"_id":"cut2","a":3}']).slice(0, -5))
       failRewrite()
-      await assertRejects(d.loadDatabaseAsync(), /EIO/)
+      await d.loadDatabaseAsync()
       await d.insertAsync({ _id: '2', a: 2 }) // The value which the unfinished save has, too
       const reloaded = new Datastore({ filename: testDb })
       reloaded.on('warning', ({ type }) => assert.fail(type))

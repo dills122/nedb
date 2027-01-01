@@ -244,7 +244,7 @@ Today, loading drops unreadable lines and immediately rewrites the file without 
 
 1. Copy the original to `<datafile>.damaged-<date and time>`, with the same permissions, and flush it.
 2. Only then rewrite the datafile.
-3. If the copy fails, the datastore opens and can be searched, but the datafile stays untouched. Each save first tries steps 1 and 2 again, and returns an error if they fail.
+3. If one of both fails, the datastore opens and can be searched, but the datafile stays untouched, and a copy made in step 1 is removed again. Each save first tries steps 1 and 2 again, and returns an error if they fail.
 
 An unfinished save gets a copy as well, because someone deleting the last lines by hand looks exactly the same. In the browser, the copy is another entry in the same storage.
 

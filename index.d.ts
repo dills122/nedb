@@ -200,7 +200,7 @@ declare namespace Nedb {
     count?: number;
     /** The first ten line numbers, as they were before loading */
     lines?: number[];
-    /** The copy of the datafile as it was before loading, `null` if it couldn't be copied */
+    /** The copy of the datafile as it was before loading, `null` if it couldn't be copied and repaired */
     copy?: string | null;
   }
 

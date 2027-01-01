@@ -244,14 +244,16 @@ Before that, it copies the file to a name such as
 can still look at what was left out. The [warning](#warnings) has this name as
 `copy`.
 
-- **NeDB never deletes these copies**, also not when you drop the database. Delete
+- **NeDB doesn't delete these copies**, also not when you drop the database. Delete
   them when you don't need them anymore. They contain your documents, and are only
   encrypted if the datafile was.
-- **If the file can't be copied**, for example because the disk is full, loading
-  still succeeds, and you can search. But the datafile stays as it is, and every
-  save fails until it can be copied. The `copy` of the warning is `null` then. If
-  you move the datafile away yourself, the next save writes a new one, with all
-  documents which were loaded.
+- **If the file can't be copied and repaired**, for example because the disk is
+  full, loading still succeeds, and you can search. But the datafile stays as it
+  is, no copy is left, and the `copy` of the warning is `null`. Every save tries
+  again, and fails until both work. If you move the datafile away yourself, the
+  next save writes a new one, with all documents which were loaded.
+- A copy which such a save has made also lies next to the datafile, but no warning
+  tells you its name.
 - In browsers and React Native, the copy is saved in the same place as the
   documents, under this name.
 
@@ -337,7 +339,7 @@ db.on('warning', ({ type, message, filename, ...details }) => {
 |---|---|---|
 | `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
-| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | `copy`: [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied |
+| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | `copy`: [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied and repaired |
 | `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
 
 If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers

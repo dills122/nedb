@@ -35,9 +35,9 @@
 - With `corruptAlertThreshold: 0`, loading also fails if lines were changed or are missing. Otherwise, only lines which can't be read
   count, as before.
 - Before loading repairs a datafile which is damaged or ends with an unfinished save, it copies the file to a name such as
-  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. The warnings have this name as `copy`. NeDB never deletes these copies, also not with
-  `dropDatabase`. If the file can't be copied, for example because the disk is full, loading succeeds, but the file stays as it is, and
-  every save fails until it can be copied. Before, loading removed damaged lines without keeping them.
+  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. The warnings have this name as `copy`. NeDB doesn't delete these copies, also not with
+  `dropDatabase`. If the file can't be copied and repaired, for example because the disk is full, loading succeeds, but the file stays
+  as it is, and every save fails until both work. Before, loading removed damaged lines without keeping them.
 - Loading doesn't rewrite the datafile if it is compact already. `compaction.done` is still emitted then. With serialization hooks or a
   `fileMode`, loading always rewrites it, as before.
 

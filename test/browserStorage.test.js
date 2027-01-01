@@ -337,6 +337,28 @@ describe('Browser storage', function () {
       assert.deepEqual(driver.stored, { [copy]: damaged })
     })
 
+    it('If damaged data can be copied, but not repaired after that, the copy is removed', async function () {
+      const damaged = '{"$$block":["00000000"]}\n{"_id":"1"}\n'
+      await storage.writeFileAsync('d', damaged) // The first operation of the store sets its functions again
+      const { setItem } = store
+      store.setItem = async (key, value) => {
+        if (key === 'd') throw failure
+        return setItem.call(store, key, value)
+      }
+      const db = new Datastore({ filename: 'd' })
+      const warned = new Promise(resolve => db.on('warning', resolve))
+      await db.loadDatabaseAsync()
+      assert.isNull((await warned).copy)
+      await assertRejects(db.insertAsync({ _id: '2' }), isFailure)
+      assert.deepEqual(driver.stored, { d: damaged })
+
+      store.setItem = setItem
+      await db.insertAsync({ _id: '2' })
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }, { _id: '2' }])
+      const { d, ...copies } = driver.stored
+      assert.deepEqual(Object.values(copies), [damaged])
+    })
+
     it('Data which are compact already are not written again by loading', async function () {
       const db = await openAsync()
       await db.insertAsync({ _id: '1' })
@@ -442,23 +464,29 @@ describe('Browser storage', function () {
       assert.deepEqual(ids(await openAsync()), ['1', '2', '3'])
     })
 
-    it('A save which has to rewrite the datastore keeps what another tab appends in the meantime', async function () {
+    it('A save which has to rewrite the datastore keeps what another tab appends while it runs', async function () {
       const damaged = '{"$$block":["00000000"]}\n{"_id":"1"}\n'
-      driver.stored.d = damaged
-      const db = new Datastore({ filename: 'd' })
-      const warned = new Promise(resolve => db.on('warning', resolve))
-      driver.fail.setItem = failure
-      await db.loadDatabaseAsync() // The copy has failed
-      assert.isNull((await warned).copy)
-      assert.deepEqual(driver.stored, { d: damaged })
+      // It reads four times: whether the datafile is there, twice whether the copy is, and what it copies
+      for (const nbReads of [1, 2, 3, 4]) {
+        driver.stored = { d: damaged }
+        const db = new Datastore({ filename: 'd' })
+        db.on('warning', () => {})
+        driver.fail.setItem = failure
+        await db.loadDatabaseAsync() // The copy has failed
+        assert.deepEqual(driver.stored, { d: damaged })
 
-      let otherTab
-      driver.duringRead = () => { otherTab = storage.appendFileAsync('d', '{"_id":"other"}\n') }
-      await db.insertAsync({ _id: '2' })
-      await otherTab
-      assert.equal(withoutCheckLines(driver.stored.d), '{"_id":"1"}\n{"_id":"2"}\n{"_id":"other"}\n')
-      const { d, ...copies } = driver.stored
-      assert.deepEqual(Object.values(copies), [damaged])
+        let otherTab
+        const appendDuringRead = n => () => {
+          if (n > 1) driver.duringRead = appendDuringRead(n - 1)
+          else otherTab = storage.appendFileAsync('d', '{"_id":"other"}\n')
+        }
+        driver.duringRead = appendDuringRead(nbReads)
+        await db.insertAsync({ _id: '2' })
+        await otherTab
+        assert.equal(withoutCheckLines(driver.stored.d), '{"_id":"1"}\n{"_id":"2"}\n{"_id":"other"}\n')
+        const { d, ...copies } = driver.stored
+        assert.deepEqual(Object.values(copies), [damaged])
+      }
     })
 
     it('Compacting does not need the lock, an append which overlaps writes back all that was there', async function () {
