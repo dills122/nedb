@@ -5,6 +5,8 @@ const fs = require('fs')
 const { waterfall } = require('./utils.test.js')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
+const model = require('../lib/model')
+const storage = require('../lib/storage')
 const { callbackify } = require('util')
 
 const { assert } = chai
@@ -191,6 +193,107 @@ describe('Executor', function () {
       testExecutorWorksWithoutCallback(d, done)
     })
   }) // ==== End of 'With persistent database' ====
+
+  describe('Around a load', function () {
+    const { appendFileAsync, crashSafeWriteFileLinesAsync } = storage
+    let d
+
+    beforeEach(function () {
+      fs.mkdirSync('workspace', { recursive: true })
+      fs.rmSync(testDb, { force: true })
+      d = new Datastore({ filename: testDb })
+    })
+
+    afterEach(function () { Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync }) })
+
+    const reload = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    it('Operations called before and after the load never run at the same time', async function () {
+      let running = 0
+      let overlaps = 0
+      const watch = write => async (...args) => {
+        running += 1
+        if (running > 1) overlaps += 1
+        await write(...args)
+        running -= 1
+      }
+      storage.appendFileAsync = watch(appendFileAsync)
+      storage.crashSafeWriteFileLinesAsync = watch(crashSafeWriteFileLinesAsync)
+
+      const calls = Array.from({ length: 200 }, (_, i) => d.insertAsync({ _id: i }))
+      await new Promise((resolve, reject) => {
+        d.loadDatabase(err => {
+          if (err) return reject(err)
+          calls.push(d.compactDatafileAsync(), d.ensureIndexAsync({ fieldName: 'a' }), d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'b' }))
+          resolve()
+        })
+      })
+      await Promise.all(calls)
+
+      assert.equal(overlaps, 0)
+      const reloaded = await reload()
+      assert.equal(reloaded.getAllData().length, 200)
+      assert.deepEqual(Object.keys(reloaded.indexes), ['_id', 'b'])
+    })
+
+    it('Operations called around a load run in the order they were called', async function () {
+      fs.writeFileSync(testDb, [{ _id: '1', b: 1 }, { $$indexCreated: { fieldName: 'b', unique: true } }].map(line => model.serialize(line) + '\n').join(''))
+      await Promise.all([d.loadDatabaseAsync(), d.removeIndexAsync('b'), d.insertAsync({ _id: '2', b: 1 })])
+
+      const reloaded = await reload()
+      assert.equal(reloaded.getAllData().length, 2)
+      assert.deepEqual(Object.keys(reloaded.indexes), ['_id'])
+    })
+
+    it('An index change called before loading doesn\'t wait for the load', async function () {
+      let inserted = false
+      const insertion = d.insertAsync({ _id: '1' }).then(() => { inserted = true })
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.removeIndexAsync('a')
+      assert.equal(inserted, false)
+
+      await d.loadDatabaseAsync()
+      await insertion
+      assert.equal(d.getAllData().length, 1)
+    })
+
+    it('A load called right after dropDatabase doesn\'t bring the documents back, and what follows is saved', async function () {
+      await d.loadDatabaseAsync()
+      const calls = [d.insertAsync({ _id: 'old' }), d.dropDatabaseAsync(), d.loadDatabaseAsync(), d.insertAsync({ _id: 'new' })]
+      await Promise.all(calls)
+      for (const db of [d, await reload()]) assert.deepEqual(db.getAllData(), [{ _id: 'new' }])
+    })
+
+    it('A load called right before dropDatabase doesn\'t run what was called after it', async function () {
+      await Promise.all([d.loadDatabaseAsync(), d.dropDatabaseAsync(), d.ensureIndexAsync({ fieldName: 'a' })])
+      let inserted = false
+      const insertion = d.insertAsync({ _id: 'new' }).then(() => { inserted = true })
+      await d.ensureIndexAsync({ fieldName: 'b' })
+      assert.equal(inserted, false)
+
+      await d.loadDatabaseAsync()
+      await insertion
+      assert.deepEqual((await reload()).getAllData(), [{ _id: 'new' }])
+    })
+
+    it('drainAsync waits for everything that can run, and for nothing else', async function () {
+      const done = []
+      d.executor.pushAsync(async () => { done.push('waits for the load') })
+      await d.executor.drainAsync()
+      const first = d.executor.pushAsync(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5))
+        d.executor.pushAsync(async () => { done.push('second') }, true)
+        done.push('first')
+      }, true)
+      await d.executor.drainAsync()
+      assert.deepEqual(done, ['first', 'second'])
+      await first
+    })
+  }) // ==== End of 'Around a load' ====
 
   describe('With non persistent database', function () {
     let d
