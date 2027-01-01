@@ -26,6 +26,10 @@ db.loadDatabase((err: Error | null) => {
 db = new Datastore({ filename: 'path/to/datafile_2', autoload: true, modes: {fileMode: 0o644, dirMode: 0o755} })
 // You can issue commands right away
 
+// Each mode can be given without the other one
+db = new Datastore({ filename: 'path/to/datafile_3', modes: { fileMode: 0o600 } })
+db = new Datastore({ filename: 'path/to/datafile_4', modes: { dirMode: 0o700 } })
+
 // Of course you can create multiple datastores if you need several
 // collections. In this case it's usually a good idea to use autoload for all collections.
 const dbContainer: any = {}

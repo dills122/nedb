@@ -1168,6 +1168,51 @@ describe('permissions', function () {
       assert.equal(await getMode(testDb), 0o644)
     })
 
+    it('If the group can not be kept, the new group only gets what others have', async () => {
+      const { chown, stat } = fs
+      try {
+        fs.chown = async () => { throw new Error('EPERM') }
+        fs.stat = async file => {
+          const stats = await stat(file)
+          if (file === testDb) stats.gid += 1 // As if the datafile belonged to another group
+          return stats
+        }
+        for (const [mode, expected] of [[0o640, 0o600], [0o664, 0o644], [0o604, 0o644]]) {
+          await writeDatafile(testDb, mode)
+          await storage.crashSafeWriteFileLinesAsync(testDb, ['a'])
+          assert.equal(await getMode(testDb), expected)
+        }
+      } finally {
+        Object.assign(fs, { chown, stat })
+      }
+    })
+
+    it('Loading and compacting work on file systems without Unix permissions', async () => {
+      const { chmod, chown, stat } = fs
+      try {
+        await writeDatafile(testDb, 0o644)
+        fs.chmod = fs.chown = async () => { throw new Error('EPERM') }
+        // Every file shows the same permissions and owner there
+        fs.stat = async file => Object.assign(await stat(file), { mode: 0o100777, uid: 0, gid: 0 })
+        await loadAndCompact()
+        await fs.unlink(testDb)
+        const db = new Datastore({ filename: testDb })
+        await db.loadDatabaseAsync()
+        await db.compactDatafileAsync()
+      } finally {
+        Object.assign(fs, { chmod, chown, stat })
+      }
+    })
+
+    it('A mode which is null counts as not given', async () => {
+      process.umask(0)
+      await fs.rm(path.dirname(testDb), { recursive: true })
+      const db = new Datastore({ filename: testDb, modes: { fileMode: null, dirMode: null } })
+      await db.loadDatabaseAsync()
+      assert.equal(await getMode(testDb), 0o644)
+      assert.equal(await getMode(path.dirname(testDb)), 0o755)
+    })
+
     it('The modes object of the caller is not changed', () => {
       const modes = { dirMode: 0o700 }
       const db = new Datastore({ filename: testDb, modes })
@@ -1217,7 +1262,7 @@ describe('permissions', function () {
         assert.deepEqual([uid, gid], [0, 5678])
 
         fs.chown = async () => { throw new Error('EPERM') }
-        assert.deepEqual(await loadAndCompact(), [0o660, 0o660])
+        assert.deepEqual(await loadAndCompact(), [0o600, 0o600])
       } finally {
         fs.chown = chown
       }

@@ -194,7 +194,7 @@ declare namespace Nedb {
     testSerializationHooks?: boolean;
     corruptAlertThreshold?: number;
     compareStrings?(a: string, b: string): number;
-    modes?: { fileMode: number; dirMode: number };
+    modes?: { fileMode?: number; dirMode?: number };
   }
 
   interface UpdateOptions {

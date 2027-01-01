@@ -7,7 +7,9 @@ Based on @seald-io/nedb 4.1.2 (84b6fc9). Their history is in CHANGELOG-seald.md.
 ### Fixed
 
 - Loading and compacting keep the permissions of an existing datafile, and its owner and group if possible, unless
-  `modes.fileMode` is given. Before, every datafile became readable by everyone (`0o644`).
+  `modes.fileMode` is given. Before, every datafile became readable by everyone (`0o644`). If the group can't be kept,
+  the new one only gets the permissions which everyone has.
+- `modes.fileMode` and `modes.dirMode` can be given one without the other in TypeScript.
 - An error while flushing or closing a file is reported with its cause, and a folder which can't be flushed is ignored,
   instead of failing with a `TypeError`.
 - Documents don't come back after `dropDatabase` because of a `<datafile>~` left by a failed or stopped rewrite: it is
