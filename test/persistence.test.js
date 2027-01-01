@@ -660,7 +660,8 @@ describe('Persistence', function () {
           assert.deepEqual((await loadText(text, options)).getAllData(), [{ _id: 1 }])
           assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":1}\n')
         }
-        for (const text of ['{"_id":1,"$$deleted":true}\n' + lines, lines + '{"$$indexRemoved":"a"}\n', '{}', '[]', '{}\n{}\n[]\n', '{}\n{"_id":1,"b']) {
+        // 2.1.0 also wrote the second one, for insert({ _id: 1, $$date: 5 }). It becomes a date when it is read
+        for (const text of ['{"_id":1,"$$deleted":true}\n' + lines, '{"_id":1,"$$date":5}\n' + lines, lines + '{"$$indexRemoved":"a"}\n', '{}', '[]', '{}\n{}\n[]\n', '{}\n{"_id":1,"b']) {
           assert.deepEqual((await loadText(text, options)).getAllData(), [])
         }
         assert.property((await loadText(lines + '{"$$indexCreated":{"fieldName":"a"}}\n', options)).indexes, 'a')
