@@ -5,7 +5,7 @@ const path = require('path')
 const webpack = require('webpack')
 
 // Their code is included, so their licenses have to be, too. That of localforage is in its code
-const licenses = ['sorted-btree', 'events']
+const licenses = ['tree-of-bee', 'events']
   .map(name => `Includes ${name}:\n\n${fs.readFileSync(path.join(__dirname, 'node_modules', name, 'LICENSE'), 'utf8').trim()}`)
 
 module.exports = (env, argv) => {
