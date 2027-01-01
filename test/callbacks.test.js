@@ -131,7 +131,7 @@ describe('Callbacks', function () {
         for (const type of ['uncaughtException', 'unhandledRejection']) process.on(type, err => events.push(type + ': ' + err.message))
         const db = new (require(${datastorePath}))({ filename: ${JSON.stringify(workspaceDb)}, autoload: true, ${options} })
         db.autoloadPromise.then(() => events.push('autoloadPromise resolved'), err => events.push('autoloadPromise rejected: ' + err?.message))
-        setTimeout(() => console.log(JSON.stringify(events)), 50)`)
+        process.on('exit', () => console.log(JSON.stringify(events)))`)
       assert.deepEqual([stderr, status], ['', 0])
       return JSON.parse(stdout)
     }

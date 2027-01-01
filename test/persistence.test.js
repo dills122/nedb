@@ -778,10 +778,16 @@ describe('Persistence', function () {
       })
 
       it('Hooks still run in parallel', async function () {
-        const text = toLines(makeDocs(50))
-        const start = Date.now()
-        const db = await load(text, { afterSerialization: s => s, beforeDeserialization: s => wait(20).then(() => s) })
-        assert.isBelow(Date.now() - start, 500)
+        let [running, most] = [0, 0]
+        const beforeDeserialization = async s => {
+          running += 1
+          most = Math.max(most, running)
+          await wait(1)
+          running -= 1
+          return s
+        }
+        const db = await load(toLines(makeDocs(50)), { afterSerialization: s => s, beforeDeserialization })
+        assert.equal(most, 50)
         assert.equal(db.getAllData().length, 50)
       })
 

@@ -212,26 +212,28 @@ describe('Warnings', function () {
       db.loadDatabase(fail('loadDatabase'))
       db.insert({ a: 1 }, fail('insert'))
       db.update({}, { a: 2 }, {}, fail('update'))
-      db.insert({ a: 3 }, () => { setTimeout(() => console.log(JSON.stringify(seen)), 20) })
+      db.insert({ a: 3 }, () => { seen.push('inserted') })
+      process.on('exit', () => console.log(JSON.stringify(seen)))
     `)
     assert.equal(child.status, 0, child.stderr)
-    assert.deepEqual(JSON.parse(child.stdout), ['loadDatabase', 'insert', 'update'].map(name => `uncaughtException ${name}`))
+    assert.deepEqual(JSON.parse(child.stdout), [...['loadDatabase', 'insert', 'update'].map(name => `uncaughtException ${name}`), 'inserted'])
   })
 
   it('A warning listener that throws does not stop the next operations', () => {
     const child = runInChild(`
       const Datastore = require(${JSON.stringify(require.resolve('../lib/datastore'))})
       const seen = []
-      process.on('uncaughtException', (err, origin) => { seen.push(origin + ' ' + err.message) })
+      process.on('exit', () => console.log(JSON.stringify(seen)))
+      process.on('uncaughtException', (err, origin) => {
+        seen.push(origin + ' ' + err.message)
+        db.insert({ _id: 'b' }, err => { seen.push(err) })
+      })
       const db = new Datastore()
       db.on('warning', () => { throw new Error('listener') })
       db.insert({ _id: 'a' })
       db.insert({ _id: 'a' })
-      setTimeout(() => {
-        db.insert({ _id: 'b' }, err => { console.log(JSON.stringify([err, ...seen])) })
-      }, 20)
     `)
     assert.equal(child.status, 0, child.stderr)
-    assert.deepEqual(JSON.parse(child.stdout), [null, 'uncaughtException listener'])
+    assert.deepEqual(JSON.parse(child.stdout), ['uncaughtException listener', null])
   })
 })
