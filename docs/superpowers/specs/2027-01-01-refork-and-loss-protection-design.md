@@ -113,6 +113,7 @@ Not carried over:
 | On systems where a folder can't be opened for flushing, which is meant to be ignored, every rewrite fails with a `TypeError`. An error while closing the file is replaced by the same `TypeError` | Fix the error handling in `flushToStorageAsync` |
 | A failed `ensureIndex` leaves its expiry active, so documents get deleted although the call reported an error | Set the expiry only once the index is built, as in ours |
 | An index from 2.x on a field whose name contains a comma is read as an index over several fields. If unique, the file can't be opened | If a document has a field with that exact name, open without the index and warn with `index-dropped` |
+| The callbacks of `loadDatabase`, `ensureIndex` and `removeIndex` get an extra `undefined`, which breaks helpers that count arguments, such as `async.waterfall` | Pass only `null`, as in 2.x |
 | An error while reading the datafile crashes the process, even if `loadDatabase` has a callback | Report it like any other loading error |
 | An index over several fields that is removed by giving its fields as a list comes back after a reload, and isn't removed at all if they are in another order | Accept the same forms as `ensureIndex` |
 
@@ -132,7 +133,7 @@ To list in the README and changelog:
 - Indexed field names can't contain a comma. Existing indexes on such fields are dropped with a warning; the documents are not affected.
 - `ensureIndex` and `removeIndex` called before loading call back before anything is written. Loading writes them.
 - Mismatched encryption hooks are reported when loading, no longer by the constructor.
-- `update` passes `null` instead of `undefined` for missing results, and `false` instead of `undefined` for `upsert`.
+- A successful `update` always passes four arguments to its callback: `null` for missing results and `false` for `upsert`, where 2.x left them out. This matters for helpers that count arguments, such as `async.waterfall`. All other callbacks get the same arguments as in 2.x.
 - Passing a filename string to the constructor, and `persistence.compactDatafile` and its relatives, still work but print a deprecation warning.
 - Some error messages are worded differently; `errorType` is unchanged.
 - **Going back:** 2.x can't open a file with a unique index on several fields (tested).
