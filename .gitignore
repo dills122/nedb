@@ -11,6 +11,8 @@ pids
 logs
 results
 
+.DS_Store
+
 npm-debug.log
 workspace
 node_modules
@@ -22,5 +24,6 @@ browser-version/node_modules
 *~
 *.swo
 
-.nyc_output/
-coverage/
+browser-version/out
+test-results
+typings-tests.js
