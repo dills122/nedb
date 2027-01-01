@@ -3,19 +3,22 @@ const { assert } = require('chai')
 const fs = require('fs')
 const Datastore = require('../lib/datastore')
 const storage = require('../lib/storage')
-const { createRandom, withoutCheckLines } = require('./utils.test.js')
+const { createRandom, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
 
 const testDb = 'workspace/random.db'
 const copyDb = 'workspace/random-copy.db'
-// A new one each time, since storage marks the error if the datafile was replaced before it
+// A new one each time, since storage marks the error if the datafile was replaced before it, or can't be cut back after it
 const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
 
 describe('Random programs', function () {
-  const { appendFile, open, rename, writeFile } = fs.promises
-  const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
+  const { appendFile, open, rename, truncate, writeFile } = fs.promises
+  const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
 
   const removeFiles = () => {
-    for (const filename of [testDb, copyDb]) fs.rmSync(filename, { force: true })
+    for (const filename of [testDb, copyDb]) {
+      fs.rmSync(filename, { force: true })
+      removeCopies(filename)
+    }
   }
 
   beforeEach(function () {
@@ -24,19 +27,25 @@ describe('Random programs', function () {
   })
 
   afterEach(function () {
-    Object.assign(fs.promises, { appendFile, open, rename, writeFile })
-    Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
+    Object.assign(fs.promises, { appendFile, open, rename, truncate, writeFile })
+    Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
     removeFiles()
   })
 
   // Each access to the datafile can fail. And other calls can come meanwhile: making them from here, and not after some time,
   // makes a program run the same way each time
-  const useDisk = (fails, callOthers) => {
+  const useDisk = (fails, callOthers, problems) => {
+    const disk = { hadUnknownEnd: false }
     let failsToFlush = false
     Object.assign(fs.promises, {
       appendFile: async (filename, data, options) => {
         if (!fails()) return appendFile(filename, data, options)
         await appendFile(filename, data.slice(0, data.length / 2), options)
+        throw diskError()
+      },
+      truncate: async (...args) => {
+        if (!fails()) return truncate(...args)
+        disk.hadUnknownEnd = true
         throw diskError()
       },
       writeFile: async (filename, pieces, options) => {
@@ -50,14 +59,37 @@ describe('Random programs', function () {
         await rename(...args)
         failsToFlush = fails() // The datafile is already replaced then
       },
-      open: async (...args) => {
-        if (!failsToFlush) return open(...args)
-        failsToFlush = false
-        throw diskError()
+      open: async (filename, ...args) => {
+        if (failsToFlush) {
+          failsToFlush = false
+          throw diskError()
+        }
+        const file = await open(filename, ...args)
+        if (!filename.includes('.damaged-')) return file
+        if (fails()) {
+          file.writeFile = async () => {
+            await file.write('{"_id')
+            throw diskError()
+          }
+        } else failsToFlush = fails() // The next one is the folder of the copy
+        return file
       }
     })
     Object.assign(storage, {
       appendFileAsync: (...args) => { callOthers(); return appendFileAsync(...args) },
+      copyFileAsync: async (from, to) => {
+        callOthers()
+        const contents = fs.readFileSync(from)
+        const others = findCopies(from)
+        const err = await copyFileAsync(from, to).then(() => null, err => err)
+        try {
+          assert.deepEqual(findCopies(from), err ? others : [...others, to].sort())
+          if (!err) assert.isTrue(fs.readFileSync(to).equals(contents), 'The copy differs')
+        } catch (problem) {
+          problems.push(problem) // Otherwise, it would only look like a copy which has failed
+        }
+        if (err) throw err
+      },
       crashSafeWriteFileLinesAsync: (...args) => { callOthers(); return crashSafeWriteFileLinesAsync(...args) },
       readFileStream: (...args) => {
         callOthers()
@@ -70,6 +102,7 @@ describe('Random programs', function () {
         return unlinkAsync(...args)
       }
     })
+    return disk
   }
 
   const byId = (a, b) => a._id < b._id ? -1 : 1
@@ -78,9 +111,10 @@ describe('Random programs', function () {
     indexes: Object.keys(db.indexes).sort().map(name => [db._getIndexOptions(name), db.indexes[name].getAll().map(doc => doc._id).sort()])
   })
 
-  const loadCopyAsync = async () => {
+  const loadCopyAsync = async (onWarning = ({ message }) => { throw new Error(message) }) => {
     fs.copyFileSync(testDb, copyDb)
     const db = new Datastore({ filename: copyDb, corruptAlertThreshold: 0 })
+    db.on('warning', onWarning)
     await db.loadDatabaseAsync()
     return db
   }
@@ -90,7 +124,11 @@ describe('Random programs', function () {
     const oneOf = values => values[random(values.length)]
     const d = new Datastore({ filename: testDb })
     const problems = []
-    d.on('warning', w => problems.push(new Error(w.message)))
+    // A save which could only be written in part, and not be cut off again, is there until the next one
+    const onWarning = ({ type, message }) => {
+      if (type !== 'incomplete-save' || !disk.hadUnknownEnd) problems.push(new Error(message))
+    }
+    d.on('warning', onWarning)
 
     // What was confirmed. Changes of documents end in the order in which they run
     const docs = new Map()
@@ -169,10 +207,10 @@ describe('Random programs', function () {
 
     let canFail = random(3) > 0
     let isReplacing = false
-    useDisk(() => canFail && !isReplacing && random(6) === 0, () => {
+    const disk = useDisk(() => canFail && !isReplacing && random(6) === 0, () => {
       if (waits || isReplacing) return
       while (program.length > 0 && random(3) === 0) call(program.shift())
-    })
+    }, problems)
 
     // Something else puts an older copy of the datafile back. Loading it again keeps the expiries, and the indexes which it doesn't
     // have
@@ -185,7 +223,7 @@ describe('Random programs', function () {
       }
       const before = stateOf(d)
       fs.writeFileSync(testDb, older.contents)
-      const expected = new Map([...before.indexes, ...stateOf(await loadCopyAsync()).indexes].map(([options]) => [options.fieldName, options]))
+      const expected = new Map([...before.indexes, ...stateOf(await loadCopyAsync(onWarning)).indexes].map(([options]) => [options.fieldName, options]))
       for (const [fieldName, expireAfterSeconds] of Object.entries(d.ttlIndexes)) Object.assign(expected.get(fieldName), { expireAfterSeconds })
       const err = await d.loadDatabaseAsync().then(() => null, err => err)
       if (err) {
@@ -225,8 +263,13 @@ describe('Random programs', function () {
     }
 
     await new Promise(resolve => setImmediate(resolve)) // The last callers still have to hear of their result
-    if (problems.length > 0) throw problems[0]
     assert.deepEqual([...unanswered.keys()], [], 'calls without an answer')
+    if (d.persistence._mustRewrite) {
+      // Nothing which was confirmed is missing in the datafile, but it can have other indexes. The next save makes up for that
+      assert.deepEqual(stateOf(await loadCopyAsync(onWarning)).docs, [...docs.values()].sort(byId))
+      docs.set('last', await d.insertAsync({ _id: 'last', a: 100, b: 100 })) // No unique index has these values
+    }
+    if (problems.length > 0) throw problems[0]
     withoutCheckLines(fs.readFileSync(testDb, 'utf8'), undefined, { allListed: true })
     const second = await loadCopyAsync()
     assert.deepEqual(stateOf(second), stateOf(d))

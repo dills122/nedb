@@ -2864,14 +2864,17 @@ describe('Persistence', function () {
   })
 
   describe('Partial writes', function () {
-    const { appendFile, stat, truncate } = fs.promises
-    const diskFull = new Error('ENOSPC: no space left on device')
+    const { appendFile, rename, stat, truncate } = fs.promises
     const newDb = 'workspace/partial.db'
+    let diskFull
 
-    beforeEach(() => fs.rmSync(newDb, { force: true }))
+    beforeEach(function () {
+      diskFull = new Error('ENOSPC: no space left on device') // Storage marks it if the file can't be cut back
+      fs.rmSync(newDb, { force: true })
+    })
 
     afterEach(function () {
-      Object.assign(fs.promises, { appendFile, stat, truncate })
+      Object.assign(fs.promises, { appendFile, rename, stat, truncate })
       fs.rmSync(newDb, { force: true })
     })
 
@@ -2932,6 +2935,77 @@ describe('Persistence', function () {
         failNextAppendAfter(3)
         await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
       }
+    })
+
+    it('Only if the file can not be cut back, the error says that its end is unknown', async function () {
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.notProperty(diskFull, 'isEndUnknown')
+
+      fs.promises.truncate = async () => { throw new Error('truncate') }
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.isTrue(diskFull.isEndUnknown)
+    })
+
+    describe('If a failed save can not be cut off again', function () {
+      const failTruncate = () => {
+        fs.promises.truncate = async () => {
+          fs.promises.truncate = truncate
+          throw new Error('truncate')
+        }
+      }
+      const first = withCheckLine('$$batch', ['{"_id":"1","a":1}'])
+      const failed = withCheckLine('$$batch', ['{"_id":"failed1","a":2}', '{"_id":"failed2","a":3}'])
+
+      beforeEach(async function () {
+        await d.ensureIndexAsync({ fieldName: 'a', unique: true })
+        await d.compactDatafileAsync()
+        await d.insertAsync({ _id: '1', a: 1 })
+      })
+
+      const failInsertAsync = async length => {
+        failTruncate()
+        failNextAppendAfter(length)
+        await failsWith(d.insertAsync([{ _id: 'failed1', a: 2 }, { _id: 'failed2', a: 3 }]), diskFull)
+        assert.isTrue(fs.readFileSync(testDb, 'utf8').endsWith(first + failed.slice(0, length)))
+        assert.deepEqual(d.getAllData(), [{ _id: '1', a: 1 }])
+      }
+
+      for (const length of [0, 5, failed.indexOf('\n') + 1, failed.length - 5, failed.length]) {
+        it(`The next save rewrites the datafile, which has only what was confirmed then, after ${length} of ${failed.length} characters`, async function () {
+          await failInsertAsync(length)
+
+          // If that can't be done, the save fails, too, and the next one tries again
+          const before = fs.readFileSync(testDb, 'utf8')
+          const renameError = new Error('EIO')
+          fs.promises.rename = async () => {
+            fs.promises.rename = rename
+            throw renameError
+          }
+          await failsWith(d.insertAsync({ _id: 'failed3' }), renameError)
+          assert.equal(fs.readFileSync(testDb, 'utf8'), before)
+
+          await d.insertAsync({ _id: '2', a: 2 }) // The value which the failed save has, too
+          await d.insertAsync({ _id: '3', a: 3 })
+          assert.equal(fs.readFileSync(testDb, 'utf8'),
+            withCheckLine('$$block', ['{"_id":"1","a":1}', '{"_id":"2","a":2}', '{"$$indexCreated":{"fieldName":"a","unique":true,"sparse":false}}']) +
+            withCheckLine('$$batch', ['{"_id":"3","a":3}']))
+          await checkReloadedIds(['1', '2', '3'])
+          assert.deepEqual(findCopies(testDb), []) // Nobody was told that this save is there
+        })
+      }
+
+      it('So does a compaction, and a change of an index', async function () {
+        for (const change of [() => d.compactDatafileAsync(), () => d.ensureIndexAsync({ fieldName: 'b' })]) {
+          await failInsertAsync(failed.length - 5)
+          await change()
+          assert.notInclude(fs.readFileSync(testDb, 'utf8'), 'failed')
+          await d.removeAsync({ _id: '1' })
+          await checkReloadedIds([])
+          await d.insertAsync({ _id: '1', a: 1 })
+        }
+      })
     })
 
     it('Nothing is written or cut if the size of the file can not be read', async function () {
