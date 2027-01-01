@@ -247,7 +247,7 @@ can still look at what was left out. The [warning](#warnings) has this name as
 - **NeDB doesn't delete these copies**, also not when you drop the database. Delete
   them when you don't need them anymore. They contain your documents, and are only
   encrypted if the datafile was. If the name of one ends with `~`, your program was
-  stopped while NeDB was writing it, so it is incomplete.
+  stopped while NeDB was writing it. It is incomplete, so you can delete it.
 - **If the file can't be copied and repaired**, for example because the disk is
   full, loading still succeeds, and you can search. But the datafile stays as it
   is, no copy is left, and the `copy` of the warning is `null`. Every save tries

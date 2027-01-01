@@ -2025,7 +2025,7 @@ describe('Persistence', function () {
       const swap = text => text.replace(/[a\0]/g, char => char === 'a' ? '\0' : 'a') // So each check line has some, too
       const swapAsync = async text => swap(text)
       const strict = text => {
-        if (!text.includes('\0')) throw new Error('not written by this hook')
+        if (!text.endsWith('\0')) throw new Error('not written by this hook')
         return text.slice(0, -1)
       }
       for (const hooks of [
@@ -2036,8 +2036,12 @@ describe('Persistence', function () {
         const options = { ...hooks, corruptAlertThreshold: 0 }
         const lines = []
         for (const doc of batchDocs) lines.push(await hooks.afterSerialization(model.serialize(doc)))
-        const { db, docs } = await load(lines.join('\n') + '\n', options) // As an older version writes it
-        assert.deepEqual(docs, batchDocs)
+        for (const end of ['\r\n', '\n']) { // As an older version writes it, and something else can have changed the line ends
+          const { docs, warnings, error } = await load(lines.join(end) + end, options)
+          assert.deepEqual(docs, batchDocs)
+          assert.deepEqual([...warnings, error], [null])
+        }
+        const { db } = await load(fs.readFileSync(testDb), options)
         await db.insertAsync(single)
 
         const contents = fs.readFileSync(testDb, 'utf8')
@@ -2602,6 +2606,21 @@ describe('Persistence', function () {
           await assertRejects(db.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 60 }), /ENOSPC/)
           await assertRejects(db.removeIndexAsync('a'), /ENOSPC/)
           for (const option of options) await db.ensureIndexAsync(option)
+        })
+
+        it('Asking again for an index which the datafile has with other options fails until that is saved', async function () {
+          for (const options of [{ unique: true, sparse: false }, { unique: false, sparse: true }]) {
+            fail()
+            fs.writeFileSync(testDb, '{"_id":"k1"}\n{"_id":"unreadable\n{"$$indexCreated":{"fieldName":"a"}}\n')
+            const db = new Datastore({ filename: testDb, corruptAlertThreshold: 1 })
+            db.on('warning', () => {})
+            await db.ensureIndexAsync({ fieldName: 'a', ...options })
+            await db.loadDatabaseAsync()
+            await assertRejects(db.ensureIndexAsync({ fieldName: 'a', ...options }), /ENOSPC/)
+            stopFailing()
+            await db.ensureIndexAsync({ fieldName: 'a', ...options })
+            assert.deepEqual((await load()).db._getIndexOptions('a'), { fieldName: 'a', ...options })
+          }
         })
 
         it('Removing an index again which the datafile still has fails until that is saved', async function () {
