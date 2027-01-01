@@ -1484,6 +1484,62 @@ describe('Persistence', function () {
     })
   }) // ==== End of 'Prevent dataloss when persisting data' ====
 
+  describe('Flushing to storage', function () {
+    const { open } = fs.promises
+    afterEach(() => { fs.promises.open = open })
+
+    const failWith = code => async () => { throw Object.assign(new Error(code), { code }) }
+
+    // Returns the handle which the next flush gets
+    const fakeHandle = ({ sync = async () => {}, close = async () => {} } = {}) => {
+      const handle = { isClosed: false, sync, close: () => { handle.isClosed = true; return close() } }
+      fs.promises.open = async () => handle
+      return handle
+    }
+
+    const folder = { filename: 'x', isDir: true }
+
+    it('A folder that can\'t be opened for flushing is ignored', async function () {
+      fs.promises.open = failWith('EISDIR')
+      await storage.flushToStorageAsync(folder)
+    })
+
+    it('A folder that can\'t be flushed is ignored, and closed', async function () {
+      for (const code of ['EPERM', 'EISDIR']) {
+        const handle = fakeHandle({ sync: failWith(code) })
+        await storage.flushToStorageAsync(folder)
+        assert.isTrue(handle.isClosed)
+      }
+    })
+
+    it('Other errors of a folder are reported', async function () {
+      fs.promises.open = failWith('EACCES')
+      await assertRejects(storage.flushToStorageAsync(folder), 'EACCES')
+      const handle = fakeHandle({ sync: failWith('EIO') })
+      await assertRejects(storage.flushToStorageAsync(folder), 'Failed to flush to storage')
+      assert.isTrue(handle.isClosed)
+    })
+
+    it('An error when flushing a file is always reported', async function () {
+      fs.promises.open = failWith('EISDIR')
+      await assertRejects(storage.flushToStorageAsync('x'), 'EISDIR')
+      for (const code of ['EPERM', 'EISDIR']) {
+        const handle = fakeHandle({ sync: failWith(code) })
+        await assertRejects(storage.flushToStorageAsync({ filename: 'x' }), 'Failed to flush to storage')
+        assert.isTrue(handle.isClosed)
+      }
+    })
+
+    it('An error while closing is reported', async function () {
+      for (const options of ['x', folder]) {
+        fakeHandle({ close: failWith('EIO') })
+        const error = await storage.flushToStorageAsync(options).then(() => assert.fail('should reject'), err => err)
+        assert.equal(error.message, 'Failed to flush to storage')
+        assert.equal(error.errorOnClose.code, 'EIO')
+      }
+    })
+  })
+
   describe('Partial writes', function () {
     const { appendFile, stat, truncate } = fs.promises
     const diskFull = new Error('ENOSPC: no space left on device')

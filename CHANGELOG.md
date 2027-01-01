@@ -3,3 +3,10 @@
 ## [3.0.0] - unreleased
 
 Based on @seald-io/nedb 4.1.2 (84b6fc9). Their history is in CHANGELOG-seald.md.
+
+### Fixed
+
+- Loading and compacting keep the permissions of an existing datafile, and its owner and group if possible, unless
+  `modes.fileMode` is given. Before, every datafile became readable by everyone (`0o644`).
+- An error while flushing or closing a file is reported with its cause, and a folder which can't be flushed is ignored,
+  instead of failing with a `TypeError`.

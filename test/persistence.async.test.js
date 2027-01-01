@@ -1034,8 +1034,8 @@ const getMode = async path => {
   return mode & 0o777
 }
 
-const testPermissions = async (db, fileMode, dirMode) => {
-  assert.equal(db.persistence.modes.fileMode, fileMode)
+const testPermissions = async (db, fileMode, dirMode, { isFileModeGiven = true } = {}) => {
+  assert.equal(db.persistence.modes.fileMode, isFileModeGiven ? fileMode : undefined)
   assert.equal(db.persistence.modes.dirMode, dirMode)
   await db.loadDatabaseAsync()
   assert.equal(await getMode(db.filename), fileMode)
@@ -1085,7 +1085,7 @@ describe('permissions', function () {
     const FILE_MODE = 0o644
     const DIR_MODE = 0o755
     const db = new Datastore({ filename: testDb })
-    await testPermissions(db, FILE_MODE, DIR_MODE)
+    await testPermissions(db, FILE_MODE, DIR_MODE, { isFileModeGiven: false })
   })
 
   it('Setting only fileMode', async () => {
@@ -1099,7 +1099,7 @@ describe('permissions', function () {
     const FILE_MODE = 0o644
     const DIR_MODE = 0o700
     const db = new Datastore({ filename: testDb, modes: { dirMode: DIR_MODE } })
-    await testPermissions(db, FILE_MODE, DIR_MODE)
+    await testPermissions(db, FILE_MODE, DIR_MODE, { isFileModeGiven: false })
   })
 
   it('Setting fileMode & dirMode', async () => {
@@ -1107,5 +1107,120 @@ describe('permissions', function () {
     const DIR_MODE = 0o700
     const db = new Datastore({ filename: testDb, modes: { dirMode: DIR_MODE, fileMode: FILE_MODE } })
     await testPermissions(db, FILE_MODE, DIR_MODE)
+  })
+
+  describe('Rewriting the datafile', function () {
+    let umask
+    beforeEach(async () => {
+      umask = process.umask(0o022)
+      await fs.mkdir(path.dirname(testDb), { recursive: true })
+      await fs.rm(testDb, { force: true })
+      await fs.rm(testDb + '~', { force: true })
+    })
+    afterEach(async () => {
+      process.umask(umask)
+      await fs.rm(path.dirname(testDb), { recursive: true, force: true })
+    })
+
+    const writeDatafile = async (filename, mode) => {
+      await fs.writeFile(filename, '{"_id":"1"}\n')
+      await fs.chmod(filename, mode) // Not subject to the umask
+    }
+
+    const loadAndCompact = async options => {
+      const db = new Datastore({ filename: testDb, ...options })
+      await db.loadDatabaseAsync()
+      assert.equal(db.getAllData().length, 1)
+      const afterLoading = await getMode(testDb)
+      await db.compactDatafileAsync()
+      return [afterLoading, await getMode(testDb)]
+    }
+
+    it('Loading and compacting keep the permissions of an existing datafile', async () => {
+      for (const mode of [0o600, 0o664]) {
+        await writeDatafile(testDb, mode)
+        assert.deepEqual(await loadAndCompact(), [mode, mode])
+      }
+    })
+
+    it('An explicit fileMode still applies to an existing datafile, as does the umask', async () => {
+      await writeDatafile(testDb, 0o664)
+      assert.deepEqual(await loadAndCompact({ modes: { fileMode: 0o600 } }), [0o600, 0o600])
+      assert.deepEqual(await loadAndCompact({ modes: { fileMode: 0o666 } }), [0o644, 0o644])
+    })
+
+    it('Without a fileMode, every way of creating the datafile gives it 0o644', async () => {
+      process.umask(0)
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      assert.equal(await getMode(testDb), 0o644)
+
+      await fs.unlink(testDb)
+      await db.insertAsync({ a: 1 }) // Appending
+      assert.equal(await getMode(testDb), 0o644)
+
+      await fs.unlink(testDb)
+      await db.compactDatafileAsync() // Rewriting
+      assert.equal(await getMode(testDb), 0o644)
+
+      await fs.unlink(testDb)
+      await storage.appendFileAsync(testDb, 'a', 'utf8')
+      assert.equal(await getMode(testDb), 0o644)
+    })
+
+    it('The modes object of the caller is not changed', () => {
+      const modes = { dirMode: 0o700 }
+      const db = new Datastore({ filename: testDb, modes })
+      assert.deepEqual(modes, { dirMode: 0o700 })
+      assert.equal(db.persistence.modes.dirMode, 0o700)
+    })
+
+    it('The temporary file never has wider permissions than the final one, even if one was left over', async () => {
+      for (const fileMode of [undefined, 0o600]) {
+        await writeDatafile(testDb, 0o600)
+        await writeDatafile(testDb + '~', 0o666)
+        let modeWhileWriting
+        const lines = (async function * () {
+          yield 'a'
+          while (!await exists(testDb + '~')) await wait(1)
+          modeWhileWriting = await getMode(testDb + '~')
+          yield 'b'
+        })()
+        await storage.crashSafeWriteFileLinesAsync(testDb, lines, { fileMode, dirMode: 0o755 })
+        assert.equal(modeWhileWriting, 0o600)
+        assert.equal(await getMode(testDb), 0o600)
+        assert.equal(await fs.readFile(testDb, 'utf8'), 'a\nb\n')
+      }
+    })
+
+    it('Kept permissions keep the owner and the group', async function () {
+      if (process.getuid() !== 0) this.skip() // Only root can give a file away
+      await writeDatafile(testDb, 0o640)
+      await fs.chown(testDb, 1234, 5678)
+      assert.deepEqual(await loadAndCompact(), [0o640, 0o640])
+      const { uid, gid } = await fs.stat(testDb)
+      assert.deepEqual([uid, gid], [1234, 5678])
+    })
+
+    it('The group is kept if the owner can not be, and a failure to keep either is ignored', async function () {
+      if (process.getuid() !== 0) this.skip() // Only root can give a file away
+      const { chown } = fs
+      try {
+        await writeDatafile(testDb, 0o660)
+        await fs.chown(testDb, 1234, 5678)
+        fs.chown = async (file, uid, gid) => {
+          if (uid !== -1) throw new Error('EPERM')
+          return chown(file, uid, gid)
+        }
+        assert.deepEqual(await loadAndCompact(), [0o660, 0o660])
+        const { uid, gid } = await fs.stat(testDb)
+        assert.deepEqual([uid, gid], [0, 5678])
+
+        fs.chown = async () => { throw new Error('EPERM') }
+        assert.deepEqual(await loadAndCompact(), [0o660, 0o660])
+      } finally {
+        fs.chown = chown
+      }
+    })
   })
 })
