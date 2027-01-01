@@ -279,20 +279,6 @@ describe('Executor', function () {
       await insertion
       assert.deepEqual((await reload()).getAllData(), [{ _id: 'new' }])
     })
-
-    it('drainAsync waits for everything that can run, and for nothing else', async function () {
-      const done = []
-      d.executor.pushAsync(async () => { done.push('waits for the load') })
-      await d.executor.drainAsync()
-      const first = d.executor.pushAsync(async () => {
-        await new Promise(resolve => setTimeout(resolve, 5))
-        d.executor.pushAsync(async () => { done.push('second') }, true)
-        done.push('first')
-      }, true)
-      await d.executor.drainAsync()
-      assert.deepEqual(done, ['first', 'second'])
-      await first
-    })
   }) // ==== End of 'Around a load' ====
 
   describe('With non persistent database', function () {

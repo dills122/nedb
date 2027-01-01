@@ -420,6 +420,11 @@ db.off('compaction.done', () => {})
 db.listeners('compaction.done') // $ExpectType (() => void)[]
 db.rawListeners('compaction.done') // $ExpectType (() => void)[]
 db.listenerCount('compaction.done') // $ExpectType number
+db.listeners('warning').forEach(listener => { const check: (warning: Datastore.Warning) => void = listener; return check })
+db.rawListeners('warning').forEach(listener => { const check: (warning: Datastore.Warning) => void = listener; return check })
+db.listenerCount('warning') // $ExpectType number
+// @ts-expect-error
+db.listeners('not-existing-event') // should fail
 
 // Test Generics and types
 const db2 = new Datastore<Schema>({ filename: 'path/to/datafile' })

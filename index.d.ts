@@ -151,8 +151,10 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
   off(event: "compaction.done", listener: () => void): this;
   off(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   listeners(event: "compaction.done"): Array<() => void>;
+  listeners(event: "warning"): Array<(warning: Nedb.Warning) => void>;
   rawListeners(event: "compaction.done"): Array<() => void>;
-  listenerCount(type: "compaction.done"): number;
+  rawListeners(event: "warning"): Array<(warning: Nedb.Warning) => void>;
+  listenerCount(type: "compaction.done" | "warning"): number;
 }
 
 declare namespace Nedb {
