@@ -2439,6 +2439,66 @@ describe('Persistence', function () {
       }
     })
 
+    const calls = {
+      'the same index that was created right before': {
+        before: () => { d.ensureIndex({ fieldName: 'b', unique: true }) },
+        options: { fieldName: 'b', unique: true, sparse: false }
+      },
+      'an index with other options': {
+        before: () => d.ensureIndexAsync({ fieldName: 'b' }),
+        options: { fieldName: 'b', unique: true, sparse: false }
+      },
+      'another expiry': {
+        before: () => d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 1 }),
+        options: { fieldName: 'b', unique: false, sparse: false, expireAfterSeconds: 3600 }
+      }
+    }
+    for (const [what, { before, options }] of Object.entries(calls)) {
+      it(`Check that ensureIndex called after it without waiting creates ${what}`, async () => {
+        await before()
+        await Promise.all([d.dropDatabaseAsync(), d.ensureIndexAsync(options)])
+        await d.loadDatabaseAsync()
+        const reloaded = new Datastore({ filename: testDb })
+        await reloaded.loadDatabaseAsync()
+        for (const db of [d, reloaded]) assert.deepEqual(db._getIndexOptions('b'), options)
+      })
+    }
+
+    it('Check that ensureIndex called after it does not concern the documents from before', async () => {
+      fs.writeFileSync(testDb, '{"_id":"1","b":1}\n{"_id":"2","b":1}\n')
+      const db = new Datastore({ filename: testDb, autoload: true, onload: () => {} })
+      await Promise.all([db.autoloadPromise, db.dropDatabaseAsync(), db.ensureIndexAsync({ fieldName: 'b', unique: true })])
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [])
+      assert.equal(db.indexes.b.unique, true)
+    })
+
+    it('Check that index changes called after it are made in the order of the calls', async () => {
+      const { readFileStream } = storage
+      await d.insertAsync({ _id: '1' })
+      const removals = []
+      storage.readFileStream = (...args) => {
+        storage.readFileStream = readFileStream
+        removals.push(d.removeIndexAsync('b')) // dropDatabase has ended, but the creation still waits
+        return readFileStream(...args)
+      }
+      const options = { fieldName: 'c' }
+      const changes = [d.dropDatabaseAsync(), d.loadDatabaseAsync(), d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync(options)]
+      options.unique = true // It's too late for this
+      await Promise.all(changes)
+      assert.equal(removals.length, 1)
+      await removals[0]
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      for (const db of [d, reloaded]) {
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'c'])
+        assert.equal(db.indexes.c.unique, false)
+      }
+      const creation = d.ensureIndexAsync({ fieldName: 'e' })
+      assert.property(d.indexes, 'e') // Made right away again
+      await creation
+    })
+
     it('Check that index changes made around a load after it are saved', async () => {
       const { unlinkAsync } = storage
       for (const fails of [false, true]) {
