@@ -40,13 +40,13 @@ Medians of 5 rounds, Node 22.24, one cloud machine. In memory, except opening th
 
 ## Is it correct?
 
-NeDB's tests, on the 3.0.0 branch at b83cc93: 754 pass with `sorted-btree` and 752 with Tree of Bee. The other two are one test, with and without a unique index. It wants the very same `Date` object back as a key, and Tree of Bee gives an equal one. NeDB doesn't use those keys. With equal keys allowed, both pass.
+**NeDB's tests**, on the 3.0.0 branch at d9e49c2: all pass but one, which runs with and without a unique index. It wants the very same `Date` object back as a key, and Tree of Bee gives an equal one. NeDB doesn't use those keys.
 
-## Before NeDB could use it
+**Random work on two databases**, `fuzz.js`: one with `sorted-btree`, one with Tree of Bee. Every answer, every error and the saved files were the same in about 360,000 operations, with values like `NaN`, invalid dates and nested lists. That includes runs in which Tree of Bee changes to its version for big trees after 20 keys. Without `compareObjects` it does find differences, so it notices them.
 
-- Tree of Bee 0.1.2 treats `[NaN]` and `[5]` as the same key. Fixed in 0.1.3.
-- NeDB counts NaN inside lists and objects as null. Tree of Bee doesn't, so a unique index would see `[NaN]` and `[null]` as two keys.
-- It is new, and nobody else has used it for long. A database should be careful with that.
+It needs Tree of Bee 0.2.0. NeDB counts NaN inside lists and objects as null, and `compareObjects` is there to let it.
+
+**It also found a bug in NeDB itself**, with either tree: a unique index accepts both `Infinity` and `null`, and then the file can't be opened again, because both are saved as null. The same goes for `[undefined]` with `[null]`, and `{ p: undefined }` with `{}`. That is why some rounds end early.
 
 ## Run it
 
@@ -56,4 +56,5 @@ In a copy of NeDB 3.0.0, with `tree-of-bee` and `@seald-io/binary-search-tree` i
 NEDB_TREE=tree-of-bee npm test
 NEDB_TREE=tree-of-bee node --expose-gc bench.js <that folder> 100000 >> results.jsonl
 node table.js results.jsonl
+node fuzz.js <NeDB folder> <NeDB folder with another tree> 1 60 1500
 ```

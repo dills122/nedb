@@ -10,7 +10,8 @@ class SortedTree {
   constructor ({ unique = false, compareKeys }) {
     this.unique = unique
     this._compare = compareKeys
-    this._tree = new TreeOfBee()
+    // Lists and objects follow NeDB's own order, in which NaN inside them is null too
+    this._tree = new TreeOfBee(null, { compareObjects: compareKeys })
   }
 
   insert (key, doc) {
