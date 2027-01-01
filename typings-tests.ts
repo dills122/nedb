@@ -387,6 +387,14 @@ db.insert({ somefield: 'nedb' }, (err: Error | null) => {
 db.removeIndex('somefield', (err: Error | null) => {
 })
 
+db.on('warning', warning => {
+  warning.type // $ExpectType "unhandled-error"
+  warning.message // $ExpectType string
+  warning.filename // $ExpectType string | null
+  warning.operation // $ExpectType string | undefined
+  // @ts-expect-error
+  warning.notExistingKey // should fail
+})
 db.addListener('compaction.done', () => {})
 db.on('compaction.done', () => {})
 db.once('compaction.done', () => {})

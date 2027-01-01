@@ -138,6 +138,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 
   addListener(event: "compaction.done", listener: () => void): this;
   on(event: "compaction.done", listener: () => void): this;
+  on(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   once(event: "compaction.done", listener: () => void): this;
   prependListener(event: "compaction.done", listener: () => void): this;
   prependOnceListener(event: "compaction.done", listener: () => void): this;
@@ -149,6 +150,16 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 }
 
 declare namespace Nedb {
+  /** A problem that has no callback or promise to go to */
+  interface Warning {
+    type: "unhandled-error";
+    message: string;
+    filename: string | null;
+    /** The method which failed */
+    operation?: string;
+    error?: Error & { errorType?: string; code?: string };
+  }
+
   interface Cursor<T> extends Promise<Document<T>> {
     sort(query: any): Cursor<T>;
     skip(n: number): Cursor<T>;
