@@ -198,7 +198,7 @@ declare namespace Nedb {
     indexName?: string;
     /** How many lines of the datafile were changed, unreadable or missing */
     count?: number;
-    /** The line numbers of the first ten, as they were before loading */
+    /** The first ten line numbers, as they were before loading */
     lines?: number[];
   }
 

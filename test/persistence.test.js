@@ -1760,7 +1760,12 @@ describe('Persistence', function () {
     const batchDocs = [{ _id: 'k5', name: 'Edsger' }, { _id: 'k6', name: 'Barbara' }, { _id: 'k7', name: 'Tony' }]
     const allDocs = [...blockDocs, single, ...batchDocs]
     const linesOf = docs => docs.map(doc => model.serialize(doc))
-    const small = [['$$block', blockDocs], ['$$batch', [single]], ['$$batch', batchDocs]].map(([kind, docs]) => withCheckLine(kind, linesOf(docs))).join('')
+    const saves = [['$$block', blockDocs], ['$$batch', [single]], ['$$batch', batchDocs]]
+    const toFile = (saves, write = line => line) => saves.map(([kind, docs]) => {
+      const lines = linesOf(docs).map(write)
+      return [write(JSON.stringify({ [kind]: lines.map(checksumOf) })), ...lines, ''].join('\n')
+    }).join('')
+    const small = toFile(saves)
 
     // Loads a file, and gives the documents or the error, and the warnings. They come from timers, which run in their order
     const load = async (contents, options) => {
@@ -1782,26 +1787,57 @@ describe('Persistence', function () {
       }
     })
 
-    it('Cut at any byte, a file opens without a part of a save', async function () {
-      this.timeout(60000)
-      const contents = Buffer.from(small)
+    // What has to be there if `contents`, which holds `saves`, is cut after some bytes, and then has zero bytes
+    const expectedAfterCut = (contents, length, nbZeros, { hasHooks = false } = {}) => {
       // Where each line ends, without its line feed
       const ends = []
       for (let end = contents.indexOf('\n'); end !== -1; end = contents.indexOf('\n', end + 1)) ends.push(end)
+      // Base64 can be read without the `=` at its end
+      const isReadable = end => length >= end - /=*$/.exec(contents.toString('latin1', 0, end))[0].length
       const [blockCheckLine, k1, k2, k3, , k4, , , , k7] = ends
 
-      for (let length = 0; length <= contents.length; length += 1) {
-        const { docs, error, types } = await load(contents.subarray(0, length), { corruptAlertThreshold: 1 })
-        assert.isNull(error)
-        const nbDocs = length >= k7 ? 7 : length >= k4 ? 4 : [k1, k2, k3].filter(end => length >= end).length
-        assert.deepEqual(docs, allDocs.slice(0, nbDocs), `${length} bytes`)
+      const nbDocs = length >= k7 ? 7 : length >= k4 ? 4 : [k1, k2, k3].filter(isReadable).length
+      // A complete file can end here, with or without its last line feed
+      const isComplete = nbZeros === 0 && (length === 0 || [k3, k4, k7].some(end => [end, end + 1].includes(length)))
+      // Base64 also ignores zero bytes
+      const isBlockStarted = length > blockCheckLine || (isReadable(blockCheckLine) && (nbZeros === 0 || hasHooks))
+      const isBlockCut = isBlockStarted && length < k3
+      return { docs: allDocs.slice(0, nbDocs), types: isComplete ? [] : [isBlockCut ? 'damaged' : 'incomplete-save'] }
+    }
 
-        // A complete file can end here, with or without its last line feed
-        const isComplete = length === 0 || [k3, k4, k7].some(end => [end, end + 1].includes(length))
-        const isBlockCut = length >= blockCheckLine && length < k3
-        assert.deepEqual(types, isComplete ? [] : [isBlockCut ? 'damaged' : 'incomplete-save'], `${length} bytes`)
+    it('Cut at any byte, a file opens without a part of a save', async function () {
+      this.timeout(60000)
+      const contents = Buffer.from(small)
+      for (let length = 0; length <= contents.length; length += 1) {
+        const { docs, error, types } = await load(contents.subarray(0, length))
+        assert.isNull(error)
+        assert.deepEqual({ docs, types }, expectedAfterCut(contents, length, 0), `${length} bytes`)
       }
     })
+
+    for (const [name, hooks] of [['without hooks', {}], ['with hooks for Base64', base64]]) {
+      it(`The same with zero bytes at the end, and with corruptAlertThreshold 0, ${name}`, async function () {
+        this.timeout(60000)
+        const contents = Buffer.from(toFile(saves, hooks.afterSerialization))
+        const strict = new Datastore({ filename: testDb, corruptAlertThreshold: 0, ...hooks }).persistence
+        const lenient = new Datastore({ filename: testDb, ...hooks }).persistence
+        for (let length = 0; length <= contents.length; length += 1) {
+          for (const nbZeros of [0, 1, 50]) {
+            const text = contents.subarray(0, length).toString() + '\0'.repeat(nbZeros)
+            const what = `${length} bytes and ${nbZeros} zero bytes`
+            const { docs, types } = expectedAfterCut(contents, length, nbZeros, { hasHooks: hooks === base64 })
+
+            const { data, report } = await lenient.treatRawData(text)
+            assert.deepEqual(data, docs, what)
+            assert.equal(report.isSaveUnfinished, types.includes('incomplete-save'), what)
+            assert.equal(report.damaged > 0, types.includes('damaged'), what)
+
+            if (types.includes('damaged')) await assertRejects(strict.treatRawData(text), /corruptAlertThreshold is 0/)
+            else assert.deepEqual((await strict.treatRawData(text)).data, docs, what)
+          }
+        }
+      })
+    }
 
     it('A changed byte is reported, or changes nothing', async function () {
       this.timeout(60000)
@@ -1843,7 +1879,8 @@ describe('Persistence', function () {
           const { message, ...rest } = warnings[0]
           assert.deepEqual(rest, { type: 'damaged', filename: testDb, count: 1, lines: [line] })
           assert.include(message, testDb)
-          assert.include(message, `line ${line}`)
+          assert.include(message, `see line ${line}; a missing line has the number of the line with its checksum`)
+          assert.include(message, 'Every document which could be read was kept')
           assert.notInclude(message, from)
         }
       }
@@ -1884,6 +1921,7 @@ describe('Persistence', function () {
           const { message, ...rest } = warnings[0]
           assert.deepEqual(rest, { type: 'incomplete-save', filename: testDb })
           assert.include(message, testDb)
+          assert.include(message, 'In a file from an older version of NeDB, only its last line was')
           for (const { name } of batchDocs) assert.notInclude(message, name)
           assert.equal(fs.readFileSync(testDb, 'utf8'), withCheckLine('$$block', linesOf(blockDocs)))
         }
@@ -1918,14 +1956,13 @@ describe('Persistence', function () {
       const { count, lines, message } = warnings.find(({ type }) => type === 'damaged')
       assert.equal(count, 15)
       assert.deepEqual(lines, [3, 5, 7, 9, 11, 13, 15, 17, 19, 21])
-      assert.include(message, '15 lines')
+      assert.include(message, '15 lines were')
+      assert.include(message, '19, 21, the first 10;')
     })
 
     it('With hooks, the checksums are the ones of the lines as they are in the file', async function () {
-      const asWritten = text => text.split('\n').map(line => line && base64.afterSerialization(line))
-      const [blockLines, batchLines] = [blockDocs, batchDocs].map(docs => linesOf(docs).map(base64.afterSerialization))
-      const text = [['$$block', blockLines], ['$$batch', batchLines]]
-        .map(([kind, lines]) => [base64.afterSerialization(JSON.stringify({ [kind]: lines.map(checksumOf) })), ...lines, ''].join('\n')).join('')
+      const { afterSerialization } = base64
+      const text = toFile([['$$block', blockDocs], ['$$batch', batchDocs]], afterSerialization)
       for (const hooks of [base64, { ...base64, beforeDeserialization: async line => base64.beforeDeserialization(line) }]) {
         assert.deepEqual((await load(text, { ...hooks, corruptAlertThreshold: 0 })).warnings, [])
 
@@ -1933,7 +1970,7 @@ describe('Persistence', function () {
         assert.deepEqual(unfinished.docs, blockDocs)
         assert.deepEqual(unfinished.types, ['incomplete-save'])
 
-        const edited = await load(text.replace(blockLines[1], asWritten('{"_id":"k2","edited":true}')[0]), hooks)
+        const edited = await load(text.replace(afterSerialization(model.serialize(blockDocs[1])), afterSerialization('{"_id":"k2","edited":true}')), hooks)
         assert.deepEqual(edited.docs, [blockDocs[0], { _id: 'k2', edited: true }, blockDocs[2], ...batchDocs])
         assert.deepEqual(edited.warnings.map(({ type, lines }) => ({ type, lines })), [{ type: 'damaged', lines: [3] }])
       }
@@ -1944,8 +1981,45 @@ describe('Persistence', function () {
       assert.deepEqual(warnings, [])
     })
 
+    it('If damage brings back a value which is unique, the error says so', async function () {
+      const db = (await load('')).db
+      await db.ensureIndexAsync({ fieldName: 'mail', unique: true })
+      await db.insertAsync(Array.from({ length: 20 }, (_, _id) => ({ _id, mail: `mail${_id}` })))
+      await db.updateAsync({ _id: 3 }, { $set: { mail: 'new' } })
+      await db.insertAsync({ _id: 'later', mail: 'mail3' })
+
+      const contents = fs.readFileSync(testDb, 'utf8')
+      const damaged = contents.replace('"mail":"new"', '"mail":"new')
+      const { error, warnings } = await load(damaged)
+      assert.equal(error.errorType, 'uniqueViolated')
+      assert.equal(error.key, 'mail3')
+      const expected = /^Can't insert key "mail3", it violates the unique constraint\. The datafile is damaged, .* 1 line was .*see line 25\b/
+      assert.match(error.message, expected)
+      assert.include(error.stack, error.message) // That is printed if nobody handles it
+      assert.deepEqual(warnings, [])
+      assert.equal(fs.readFileSync(testDb, 'utf8'), damaged)
+
+      // Without damage, it stays as it is
+      const lines = ['{"_id":1,"mail":"a"}', '{"_id":2,"mail":"a"}', '{"$$indexCreated":{"fieldName":"mail","unique":true}}']
+      const { error: other } = await load(withCheckLine('$$batch', lines))
+      assert.equal(other.message, 'Can\'t insert key "a", it violates the unique constraint')
+    })
+
     describe('corruptAlertThreshold', function () {
       const docs = Array.from({ length: 10 }, (_, _id) => ({ _id }))
+
+      it('Does not count a last line which was cut off, unless it is 0', async function () {
+        for (const [text, expected] of [
+          [withCheckLine('$$block', linesOf(blockDocs)).slice(0, -5), blockDocs.slice(0, 2)],
+          [small.replace('Edsger', 'Edsger W.').slice(0, -5), allDocs.slice(0, 6).map(doc => doc.name === 'Edsger' ? { ...doc, name: 'Edsger W.' } : doc)]
+        ]) {
+          const { docs, error, types } = await load(text, { corruptAlertThreshold: 0.01 })
+          assert.isNull(error)
+          assert.deepEqual(docs, expected)
+          assert.deepEqual(types, ['damaged'])
+          assert.match((await load(text, { corruptAlertThreshold: 0 })).error.message, /corruptAlertThreshold is 0/)
+        }
+      })
 
       it('Counts unreadable lines against all lines except check lines and those of an unfinished save', async function () {
         const saves = docs.map(doc => withCheckLine('$$batch', linesOf([doc]))).join('')

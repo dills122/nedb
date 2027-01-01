@@ -41,9 +41,9 @@ describe('Reading check lines', function () {
   }
 
   // What a reader makes of these lines: the `_id`s which were applied, `null` for a line that can't be read, and the report
-  const read = (lines, { isLastUnfinished = false } = {}) => {
+  const read = (lines, { isLastUnfinished = false, hasHooks = false } = {}) => {
     const applied = []
-    const reader = new CheckReader(value => applied.push(value && value._id))
+    const reader = new CheckReader(value => applied.push(value && value._id), hasHooks)
     lines.forEach((line, i) => {
       const candidates = line.endsWith('\r') ? [line, line.slice(0, -1)] : [line]
       reader.add(candidates, parse(line), i + 1, isLastUnfinished && i === lines.length - 1)
@@ -115,7 +115,7 @@ describe('Reading check lines', function () {
     ['A changed line in a block', [block(a, b), a2, b], ['a', 'b'], [2]],
     ['An unreadable line', [batch(a, b), 'x', b], [null, 'b'], [2]],
     ['An unreadable last line with a line feed', [batch(a, b), a, 'x'], ['a', null], [3]],
-    ['An unreadable line in a block', [block(a, b), a, 'x', d], ['a', null, 'd'], [3]],
+    ['An unreadable line in a block', [block(a, b), a, 'x'], ['a', null], [3]],
     ['An unreadable line which no check line lists', [batch(a), a, 'x', b], ['a', null, 'b'], [3]],
     ['An unreadable line without any check line', [a, 'x', b], ['a', null, 'b'], [2]],
     ['A missing first line', [batch(a, b), b], ['b'], [1]],
@@ -129,15 +129,36 @@ describe('Reading check lines', function () {
     })
   }
 
-  it('A last line which was cut off is damage next to other damage in its save, and in a block', function () {
-    assert.deepEqual(read([batch(a, b, c), a2, b, cut(c)], { isLastUnfinished: true }), expected(['a', 'b', null], { damaged: 2, damagedLines: [2, 4] }))
-    assert.deepEqual(read([batch(a, b, c), b, a, cut(c)], { isLastUnfinished: true }), expected(['b', 'a', null], { damaged: 1, damagedLines: [4] }))
-    assert.deepEqual(read([block(a, b), a, cut(b)], { isLastUnfinished: true }), expected(['a', null], { damaged: 1, damagedLines: [3] }))
+  it('A last line which was cut off is damage next to other damage in its save, and in a block, but is not applied as unreadable', function () {
+    assert.deepEqual(read([batch(a, b, c), a2, b, cut(c)], { isLastUnfinished: true }), expected(['a', 'b'], { damaged: 2, damagedLines: [2, 4] }))
+    assert.deepEqual(read([batch(a, b, c), b, a, cut(c)], { isLastUnfinished: true }), expected(['b', 'a'], { damaged: 1, damagedLines: [4] }))
+    assert.deepEqual(read([block(a, b), a, cut(b)], { isLastUnfinished: true }), expected(['a'], { damaged: 1, damagedLines: [3] }))
+  })
+
+  it('A last line which was cut off is a save of its own if other lines explain what is missing', function () {
+    const report = { isSaveUnfinished: true, damaged: 1, damagedLines: [2] }
+    for (const makeCheckLine of [batch, block]) {
+      assert.deepEqual(read([makeCheckLine(a, b), a2, b, cut(batch(c))], { isLastUnfinished: true }), expected(['a', 'b'], report))
+      assert.deepEqual(read([makeCheckLine(a, b), 'x', b, cut(batch(c))], { isLastUnfinished: true }), expected([null, 'b'], report))
+    }
+  })
+
+  it('With hooks, a last line which can be read, but is not listed, can be cut off as well', function () {
+    const options = { isLastUnfinished: true, hasHooks: true }
+    for (const lines of [[batch(a, b), a, d], [batch(a), d]]) assert.deepEqual(read([c, ...lines], options), expected(['c'], { isSaveUnfinished: true }))
+    assert.deepEqual(read([batch(a, b), a, b], options), expected(['a', 'b']))
+
+    // Nothing is left out if that doesn't explain all of it, or if it wasn't a save
+    assert.deepEqual(read([batch(a, b), a2, d], options), expected(['a', 'd'], { damaged: 2, damagedLines: [2, 3] }))
+    assert.deepEqual(read([block(a, b), a, d], options), expected(['a', 'd'], { damaged: 1, damagedLines: [3] }))
+    assert.deepEqual(read([batch(a), a, d], options), expected(['a', 'd']))
+    assert.deepEqual(read([d], options), expected(['d']))
+    assert.deepEqual(read([batch(a, b), a, d], { hasHooks: true }), expected(['a', 'd'], { damaged: 1, damagedLines: [3] }))
   })
 
   it('A save whose last line is there, but can\'t be read, is not unfinished', function () {
     const hooked = 'not JSON, as if the hook had failed'
-    assert.deepEqual(read([batch(a, hooked), a, hooked], { isLastUnfinished: true }), expected(['a', null], { damaged: 1, damagedLines: [3] }))
+    assert.deepEqual(read([batch(a, hooked), a, hooked], { isLastUnfinished: true }), expected(['a'], { damaged: 1, damagedLines: [3] }))
   })
 
   it('Each line counts as damaged once, and the first ten line numbers are given', function () {
@@ -147,6 +168,12 @@ describe('Reading check lines', function () {
     assert.deepEqual(read([block(a, b, c), a2, 'x', c]), expected(['a', null, 'c'], { damaged: 2, damagedLines: [2, 3] }))
     // One line became two
     assert.deepEqual(read([block(a, b), 'x', 'y', b]), expected([null, null, 'b'], { damaged: 2, damagedLines: [2, 3] }))
+
+    // 1 was changed, and something else was added which can't be read
+    assert.deepEqual(read([block(a, b), a2, b, 'x']), expected(['a', 'b', null], { damaged: 2, damagedLines: [2, 4] }))
+    assert.deepEqual(read([block(a, b), a, 'x', d]), expected(['a', null, 'd'], { damaged: 2, damagedLines: [3, 4] }))
+    // 1 was changed, and 1 was added. It could be either of them
+    assert.deepEqual(read([block(a, b), d, a2, b]), expected(['d', 'a', 'b'], { damaged: 1, damagedLines: [2, 3] }))
 
     const { damaged, damagedLines } = read([block(a, b), a, ...Array(8).fill('x'), batch(c, d), 'x', 'y', 'z'])
     assert.equal(damaged, 11)

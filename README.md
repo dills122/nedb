@@ -158,9 +158,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the lines can't be read. With `0`, a single one
-  is enough, and so is a line which was changed or is missing. A last save which
-  was only partly written doesn't count. See
+  fails if more than this part of the lines can't be read. A last line which was
+  cut off doesn't count. With `0`, any damage is enough, also a line which was
+  changed or is missing, but not a last save which was only partly written. See
   [What can still be lost](#what-can-still-be-lost).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
@@ -239,9 +239,10 @@ documents at once, you never find only some of them. What was saved before stays
 - **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
   out the lines it can't read, and removes them from the datafile. Lines which were
   changed but can still be read are kept as they are. The [warning](#warnings)
-  `damaged` tells you about both, and about missing lines. But lines which an older
-  version has written have no checksums until they are loaded once, so there, only
-  unreadable ones are noticed.
+  `damaged` tells you about both, and about missing lines. If a unique index then
+  refuses the documents, loading fails, and the error also says that the file is
+  damaged. But lines which an older version has written have no checksums until they
+  are loaded once, so there, only unreadable ones are noticed.
 - **Lines of JSON which mean nothing to NeDB.** Loading removes them, however many
   there are.
 - **Files which aren't datafiles.** Loading rewrites the file, so make sure that
@@ -306,8 +307,8 @@ db.on('warning', ({ type, message, filename, ...details }) => {
 |---|---|---|
 | `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
-| `incomplete-save` | Loading left out the last save, since it was cut short, for example by a crash or a power cut. Check whether you have to make these changes again. | |
-| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept everything it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the line numbers of the first ten, as they were before loading. A missing line has the one of the line with its checksum |
+| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | |
+| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them |
 
 If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
 print it with `console.warn`. A warning never stops your program.
