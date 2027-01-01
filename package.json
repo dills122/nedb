@@ -41,8 +41,8 @@
   "types": "index.d.ts",
   "main": "index.js",
   "dependencies": {
-    "@seald-io/binary-search-tree": "^1.0.3",
     "localforage": "^1.10.0",
+    "sorted-btree": "^2.1.0",
     "util": "^0.12.5"
   },
   "devDependencies": {

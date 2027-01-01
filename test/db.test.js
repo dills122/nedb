@@ -5,6 +5,7 @@ const fs = require('fs')
 const { apply, each, wait, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
+const Index = require('../lib/indexes')
 const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const { callbackify } = require('util')
@@ -926,15 +927,12 @@ describe('Database', function () {
     })
 
     it('Undoing never drops an index that existed before, even if it refuses the documents now', async function () {
-      // With a comparison which isn't consistent, here one where NaN equals any number, whether these fit in a unique index
-      // depends on the order of insertion
-      const keys = [{ x: 2, y: 1 }, { x: 1, y: NaN }, { x: NaN, y: 3 }]
       await d.removeAsync({}, { multi: true })
-      await d.ensureIndexAsync({ fieldName: 'k', unique: true })
-      d.indexes.k.treeOptions.compareKeys = (a, b) => Math.sign(a.x - b.x) || Math.sign(a.y - b.y) || 0
-      d.indexes.k.reset()
-      await d.insertAsync(keys.map((key, i) => ({ _id: key, a: i, k: key })))
+      await d.insertAsync([0, 1, 2].map(i => ({ _id: `k${i}`, a: i, k: Math.max(i, 1) })))
       const docs = d.getAllData()
+      // Two documents under one key of a unique index, which only an inconsistent comparison of keys can lead to
+      d.indexes.k = new Index({ fieldName: 'k', unique: true })
+      d.indexes.k.restore(docs)
 
       const removal = () => d.removeAsync({ a: { $lt: 2 } }, { multi: true })
       breakDisk()
