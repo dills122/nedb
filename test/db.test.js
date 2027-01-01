@@ -2,6 +2,7 @@
 const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
+const sinon = require('sinon')
 const { apply, assertRejects, each, wait, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
@@ -520,6 +521,22 @@ describe('Database', function () {
   }) // ==== End of 'Insert' ==== //
 
   describe('#getCandidates', function () {
+    let clock
+
+    // With real waiting, exactly the 0.2 seconds of the expiry can have passed when a test looks, or much more on a busy machine
+    beforeEach(function () {
+      clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] })
+    })
+
+    afterEach(function () {
+      clock.restore()
+    })
+
+    const later = (fn, ms) => {
+      clock.tick(ms)
+      setImmediate(fn)
+    }
+
     it('Can use an index to get docs with a basic match', function (done) {
       // eslint-disable-next-line n/handle-callback-err
       d.ensureIndex({ fieldName: 'tf' }, function (err) {
@@ -665,12 +682,12 @@ describe('Database', function () {
     it('Can set a TTL index that expires documents', function (done) {
       d.ensureIndex({ fieldName: 'exp', expireAfterSeconds: 0.2 }, function () {
         d.insert({ hello: 'world', exp: new Date() }, function () {
-          setTimeout(function () {
+          later(function () {
             d.findOne({}, function (err, doc) {
               assert.isNull(err)
               doc.hello.should.equal('world')
 
-              setTimeout(function () {
+              later(function () {
                 d.findOne({}, function (err, doc) {
                   assert.isNull(err)
                   assert.isNull(doc)
@@ -705,18 +722,18 @@ describe('Database', function () {
         d.insert({ hello: 'world1', exp: new Date() }, function () {
           d.insert({ hello: 'world2', exp: new Date() }, function () {
             d.insert({ hello: 'world3', exp: new Date((new Date()).getTime() + 100) }, function () {
-              setTimeout(function () {
+              later(function () {
                 d.find({}, function (err, docs) {
                   assert.isNull(err)
                   docs.length.should.equal(3)
 
-                  setTimeout(function () {
+                  later(function () {
                     d.find({}, function (err, docs) {
                       assert.isNull(err)
                       docs.length.should.equal(1)
                       docs[0].hello.should.equal('world3')
 
-                      setTimeout(function () {
+                      later(function () {
                         d.find({}, function (err, docs) {
                           assert.isNull(err)
                           docs.length.should.equal(0)
@@ -739,12 +756,12 @@ describe('Database', function () {
         d.insert({ hello: 'world1', exp: new Date() }, function () {
           d.insert({ hello: 'world2', exp: 'not a date' }, function () {
             d.insert({ hello: 'world3' }, function () {
-              setTimeout(function () {
+              later(function () {
                 d.find({}, function (err, docs) {
                   assert.isNull(err)
                   docs.length.should.equal(3)
 
-                  setTimeout(function () {
+                  later(function () {
                     d.find({}, function (err, docs) {
                       assert.isNull(err)
                       docs.length.should.equal(2)

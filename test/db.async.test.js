@@ -2,6 +2,7 @@
 const testDb = 'workspace/test.db'
 const { promises: fs } = require('fs')
 const assert = require('assert').strict
+const sinon = require('sinon')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
@@ -302,6 +303,17 @@ describe('Database async', function () {
   }) // ==== End of 'Insert' ==== //
 
   describe('#getCandidates', function () {
+    let clock
+
+    // With real waiting, exactly the 0.2 seconds of the expiry can have passed when a test looks, or much more on a busy machine
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
     it('Can use an index to get docs with a basic match', async () => {
       await d.ensureIndexAsync({ fieldName: 'tf' })
       const _doc1 = await d.insertAsync({ tf: 4 })
@@ -381,11 +393,11 @@ describe('Database async', function () {
     it('Can set a TTL index that expires documents', async () => {
       await d.ensureIndexAsync({ fieldName: 'exp', expireAfterSeconds: 0.2 })
       await d.insertAsync({ hello: 'world', exp: new Date() })
-      await wait(100)
+      clock.tick(100)
       const doc1 = await d.findOneAsync({})
       assert.equal(doc1.hello, 'world')
 
-      await wait(101)
+      clock.tick(101)
       const doc2 = await d.findOneAsync({})
       assert.equal(doc2, null)
       await d.compactDatafileAsync()
@@ -405,16 +417,16 @@ describe('Database async', function () {
       await d.insertAsync({ hello: 'world1', exp: new Date() })
       await d.insertAsync({ hello: 'world2', exp: new Date() })
       await d.insertAsync({ hello: 'world3', exp: new Date((new Date()).getTime() + 100) })
-      await wait(100)
+      clock.tick(100)
       const docs1 = await d.findAsync({})
       assert.equal(docs1.length, 3)
 
-      await wait(101)
+      clock.tick(101)
       const docs2 = await d.findAsync({})
       assert.equal(docs2.length, 1)
       assert.equal(docs2[0].hello, 'world3')
 
-      await wait(101)
+      clock.tick(101)
       const docs3 = await d.findAsync({})
       assert.equal(docs3.length, 0)
     })
@@ -424,11 +436,11 @@ describe('Database async', function () {
       await d.insertAsync({ hello: 'world1', exp: new Date() })
       await d.insertAsync({ hello: 'world2', exp: 'not a date' })
       await d.insertAsync({ hello: 'world3' })
-      await wait(101)
+      clock.tick(101)
       const docs1 = await d.findAsync({})
       assert.equal(docs1.length, 3)
 
-      await wait(101)
+      clock.tick(101)
       const docs2 = await d.findAsync({})
       assert.equal(docs2.length, 2)
 
