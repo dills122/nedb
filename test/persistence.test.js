@@ -1969,12 +1969,15 @@ describe('Persistence', function () {
       assert.equal(d._unsavedIndexes.size, 0)
     })
 
-    it('ensureIndex while loading does not remove the TTL which the datafile has', async function () {
-      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
-      const db = new Datastore({ filename: testDb })
-      await Promise.all([db.loadDatabaseAsync(), db.ensureIndexAsync({ fieldName: 'at' })])
-      await checkIds(db, ['recent'])
-      assert.equal((await load()).ttlIndexes.at, 3600)
+    it('ensureIndex without a TTL before the load has ended turns off the one which the datafile has', async function () {
+      for (const waits of [true, false]) {
+        writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
+        const db = new Datastore({ filename: testDb })
+        const creation = waits ? await db.ensureIndexAsync({ fieldName: 'at' }) : null
+        await Promise.all([creation, db.loadDatabaseAsync(), waits ? null : db.ensureIndexAsync({ fieldName: 'at' })])
+        await checkIds(db, ['old', 'recent'])
+        assert.deepEqual((await load()).ttlIndexes, {})
+      }
     })
 
     it('The _id index can not be given a TTL', async function () {
@@ -2253,19 +2256,24 @@ describe('Persistence', function () {
       })
     }
 
-    it('An expiry which a load has found in the datafile is not overwritten by calls that waited', async function () {
-      fs.writeFileSync(testDb, '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}\n')
-      const changes = []
-      storage.crashSafeWriteFileLinesAsync = async () => {
-        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-        changes.push(d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }))
-        throw diskError
+    it('Calls of ensureIndex around the reading of the datafile count as calls before it, whatever expiry it has', async function () {
+      for (const isLoaded of [true, false]) {
+        fs.writeFileSync(testDb, '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}\n')
+        const db = isLoaded ? d : new Datastore({ filename: testDb })
+        const changes = []
+        storage.crashSafeWriteFileLinesAsync = async () => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          assert.deepEqual(db.ttlIndexes, {})
+          changes.push(db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }))
+          throw diskError
+        }
+        const loading = db.loadDatabaseAsync()
+        changes.push(db.ensureIndexAsync({ fieldName: 'at' }))
+        await assertRejects(loading, /EIO/)
+        await Promise.all(changes)
+        if (!isLoaded) await db.loadDatabaseAsync()
+        for (const loaded of [db, await load()]) assert.deepEqual(loaded.ttlIndexes, { at: 3600 })
       }
-      const loading = d.loadDatabaseAsync()
-      changes.push(d.ensureIndexAsync({ fieldName: 'at' }))
-      await assertRejects(loading, /EIO/)
-      await Promise.all(changes)
-      for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 7200 })
     })
 
     it('An index which something else has removed from the datafile is saved again, also if the load could not do it', async function () {
@@ -2282,7 +2290,7 @@ describe('Persistence', function () {
       await d.ensureIndexAsync({ fieldName: 'b', unique: true })
       // The removal still has to be saved, although this can't be loaded with the index
       fs.writeFileSync(testDb, [
-        '{"$$indexCreated":{"fieldName":"b","unique":true}}', '{"_id":"1","b":1}', '{"_id":"2","b":1}',
+        '{"$$indexCreated":{"fieldName":"b","unique":true}}', '{"_id":"1","b":1,"at":1}', '{"_id":"2","b":1,"at":2}',
         '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}'
       ].join('\n') + '\n')
       failRewrite()
@@ -2292,7 +2300,7 @@ describe('Persistence', function () {
       await Promise.all(changes)
       for (const db of [d, await load()]) {
         assert.equal(db.getAllData().length, 2)
-        assert.equal(db.indexes.at.unique, false)
+        assert.equal(db.indexes.at.unique, true)
         assert.deepEqual(Object.keys(db.indexes), ['_id', 'at'])
         assert.deepEqual(db.ttlIndexes, { at: 3600 })
       }
@@ -2428,24 +2436,27 @@ describe('Persistence', function () {
       }
     })
 
-    it('An index which a failed write has taken out of memory is not saved by a load before its turn', async function () {
-      await d.insertAsync([{ _id: '1', b: 1 }, { _id: '2', b: 1 }])
-      let creation
-      storage.appendFileAsync = async () => {
-        storage.appendFileAsync = appendFileAsync
-        creation = d.ensureIndexAsync({ fieldName: 'b', unique: true }).catch(e => e.errorType)
-        throw diskError
-      }
-      const removal = d.removeAsync({ _id: '1' })
-      const loading = d.loadDatabaseAsync()
-      await assertRejects(removal, /EIO/)
-      await loading
-      assert.equal(await creation, 'uniqueViolated')
-      for (const db of [d, await load()]) {
-        assert.equal(db.getAllData().length, 2)
-        assert.deepEqual(Object.keys(db.indexes), ['_id'])
-      }
-    })
+    for (const inFile of [false, true]) {
+      it(`An index which a failed write has taken out of memory is not saved by a load before its turn${inFile ? ', which takes the one of the datafile' : ''}`, async function () {
+        await d.insertAsync([{ _id: '1', b: 1 }, { _id: '2', b: 1 }])
+        if (inFile) fs.appendFileSync(testDb, '{"$$indexCreated":{"fieldName":"b"}}\n')
+        let creation
+        storage.appendFileAsync = async () => {
+          storage.appendFileAsync = appendFileAsync
+          creation = d.ensureIndexAsync({ fieldName: 'b', unique: true }).catch(e => e.errorType)
+          throw diskError
+        }
+        const removal = d.removeAsync({ _id: '1' })
+        const loading = d.loadDatabaseAsync()
+        await assertRejects(removal, /EIO/)
+        await loading
+        assert.equal(await creation, 'uniqueViolated')
+        for (const db of [d, await load()]) {
+          assert.equal(db.getAllData().length, 2)
+          assert.deepEqual(Object.keys(db.indexes), inFile ? ['_id', 'b'] : ['_id'])
+        }
+      })
+    }
 
     it('Loading a datastore which is only in memory still empties it and keeps its indexes', async function () {
       const db = new Datastore()
@@ -2655,12 +2666,179 @@ describe('Persistence', function () {
       }
     })
 
-    it('If the datafile already has the index, ensureIndex does not change its options, also right after loadDatabase', async function () {
-      writeLines(...duplicates, { $$indexCreated: { fieldName: 'b' } })
+    // When ensureIndex is called. Returns what it and the load have returned
+    const moments = {
+      'before loading': async (db, options) => {
+        await db.ensureIndexAsync(options)
+        return [db.loadDatabaseAsync()]
+      },
+      'right after loadDatabase': async (db, options) => [db.loadDatabaseAsync(), db.ensureIndexAsync(options)],
+      'while the datafile is read': async (db, options) => {
+        let creation
+        storage.readFileStream = (...args) => {
+          creation = db.ensureIndexAsync(options)
+          return readFileStream(...args)
+        }
+        await db.loadDatabaseAsync()
+        return [creation]
+      },
+      'while the datafile is rewritten': async (db, options) => {
+        let creation
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          creation = db.ensureIndexAsync(options)
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        await db.loadDatabaseAsync()
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        return [creation]
+      }
+    }
+
+    for (const [moment, call] of Object.entries(moments)) {
+      it(`Options given to ensureIndex ${moment} win over the ones in the datafile, and are saved`, async function () {
+        const variants = [{}, { unique: true }, { sparse: true }, { unique: true, sparse: true, expireAfterSeconds: 3600 }, { expireAfterSeconds: 7200 }]
+        for (const inFile of variants) {
+          for (const given of variants) {
+            writeLines({ _id: '1', b: 1 }, { _id: '2', b: 2 }, { $$indexCreated: { fieldName: 'b', ...inFile } })
+            const db = open()
+            await Promise.all(await call(db, { fieldName: 'b', ...given }))
+            Object.assign(storage, { readFileStream })
+            assert.equal(db._unsavedIndexes.size, 0)
+            for (const loaded of [db, await load()]) {
+              // What the call leaves out is off
+              assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false, ...given })
+              assert.equal(loaded.indexes.b.getAll().length, 2)
+              assert.equal(loaded._getAllIndexes().length, 2)
+            }
+          }
+        }
+      })
+    }
+
+    it('With autoload, options given to ensureIndex win over the ones in the datafile', async function () {
+      writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b' } })
+      const db = open({ autoload: true })
+      await db.ensureIndexAsync(uniqueB)
+      await assertRejects(db.insertAsync(duplicates[1]), /unique/)
+      await assertRejects((await load()).insertAsync(duplicates[1]), /unique/)
+    })
+
+    it('If the documents violate an option given before loading, each load fails and leaves the datafile as it is, until they don\'t', async function () {
+      for (const waits of [true, false]) {
+        writeLines(...duplicates, { $$indexCreated: { fieldName: 'b' } })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const db = open()
+        let inserted = false
+        const insertion = db.insertAsync({ _id: '3', b: 3 }).then(() => { inserted = true })
+        const creation = waits ? await db.ensureIndexAsync(uniqueB) : null
+        const results = await Promise.allSettled([db.loadDatabaseAsync(), waits ? creation : db.ensureIndexAsync(uniqueB)])
+        assert.deepEqual(results.map(({ reason }) => reason?.errorType), ['uniqueViolated', undefined])
+        assert.equal((await db.loadDatabaseAsync().catch(e => e)).errorType, 'uniqueViolated')
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(db.getAllData(), [])
+        assert.equal(inserted, false)
+
+        writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b' } })
+        await db.loadDatabaseAsync()
+        await insertion
+        for (const loaded of [db, await load()]) {
+          assert.equal(loaded.indexes.b.unique, true)
+          assert.equal(loaded.getAllData().length, 2)
+        }
+      }
+    })
+
+    it('ensureIndex before loading does not replace the index on _id', async function () {
+      writeLines(duplicates[0])
       const db = open()
+      await db.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 0 })
+      await db.loadDatabaseAsync()
+      await assertRejects(db.insertAsync(duplicates[0]), /unique/)
+      assert.equal(fs.readFileSync(testDb, 'utf8'), model.serialize(duplicates[0]) + '\n')
+    })
+
+    it('Once loaded, ensureIndex does not change the options of an index', async function () {
+      writeLines(...duplicates, { $$indexCreated: { fieldName: 'b' } })
+      const db = await load()
+      const contents = fs.readFileSync(testDb, 'utf8')
+      await db.ensureIndexAsync(uniqueB)
       await Promise.all([db.loadDatabaseAsync(), db.ensureIndexAsync(uniqueB)])
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
       for (const loaded of [db, await load()]) {
         assert.equal(loaded.indexes.b.unique, false)
+        assert.equal(loaded.indexes.b.getAll().length, 2)
+      }
+    })
+
+    it('Of two calls of ensureIndex before loading, the first one decides, and the second one can add an expiry', async function () {
+      writeLines({ _id: '1' }, { $$indexCreated: { fieldName: 'b', expireAfterSeconds: 7200 } })
+      const db = open()
+      await db.ensureIndexAsync({ fieldName: 'b', sparse: true })
+      await db.ensureIndexAsync({ fieldName: 'b', unique: true })
+      const loading = db.loadDatabaseAsync()
+      await db.ensureIndexAsync({ fieldName: 'b', unique: true, expireAfterSeconds: 3600 })
+      await db.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 1800 })
+      await loading
+      for (const loaded of [db, await load()]) {
+        assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: true, expireAfterSeconds: 3600 })
+      }
+    })
+
+    it('If the first load could only read the datafile, options given to ensureIndex after it still win', async function () {
+      for (const lines of [duplicates, duplicates.slice(1)]) {
+        writeLines(...lines, { $$indexCreated: { fieldName: 'b', sparse: true, expireAfterSeconds: 3600 } })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const db = open()
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        const creation = await db.ensureIndexAsync(uniqueB).catch(e => e.errorType)
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await db.loadDatabaseAsync()
+
+        // If the documents violate it, ensureIndex fails, since they are already in memory
+        const isViolated = lines === duplicates
+        assert.equal(creation, isViolated ? 'uniqueViolated' : undefined)
+        const expected = isViolated ? { fieldName: 'b', unique: false, sparse: true, expireAfterSeconds: 3600 } : { fieldName: 'b', unique: true, sparse: false }
+        for (const loaded of [db, await load()]) assert.deepEqual(loaded._getIndexOptions('b'), expected)
+      }
+    })
+
+    it('Loading again, an index which waits to be saved wins over the datafile, and other ones do not', async function () {
+      for (const canRewrite of [true, false]) {
+        await d.ensureIndexAsync({ fieldName: 'a' })
+        writeLines({ _id: '1', a: 1, b: 1 }, { $$indexCreated: { fieldName: 'a', unique: true } }, { $$indexCreated: { fieldName: 'b', sparse: true, expireAfterSeconds: 3600 } })
+        if (!canRewrite) storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        const loading = d.loadDatabaseAsync().catch(e => e.message)
+        const creation = d.ensureIndexAsync(uniqueB)
+        assert.equal(await loading, canRewrite ? undefined : 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await creation
+        for (const loaded of [d, await load()]) {
+          assert.deepEqual(loaded._getIndexOptions('a'), { fieldName: 'a', unique: true, sparse: false })
+          assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: true, sparse: false })
+        }
+        await d.dropDatabaseAsync()
+        await d.loadDatabaseAsync()
+      }
+    })
+
+    it('If the new options can not be saved after the load, the index is what the datafile holds', async function () {
+      writeLines(duplicates[0], { $$indexCreated: { fieldName: 'b', expireAfterSeconds: 3600 } })
+      const db = open()
+      let creation
+      storage.crashSafeWriteFileLinesAsync = (...args) => {
+        creation = db.ensureIndexAsync(uniqueB).catch(e => e.message)
+        return crashSafeWriteFileLinesAsync(...args)
+      }
+      storage.appendFileAsync = async () => { throw new Error('EIO') }
+      await db.loadDatabaseAsync()
+      assert.equal(await creation, 'EIO')
+      Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync })
+      await db.insertAsync(duplicates[1])
+      for (const loaded of [db, await load()]) {
+        assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false, expireAfterSeconds: 3600 })
         assert.equal(loaded.indexes.b.getAll().length, 2)
       }
     })

@@ -748,11 +748,13 @@ Good to know:
   for fields which can hold `Infinity` either: it is saved as `null`, and next to
   another `null`, the datafile can't be loaded anymore.
 - **Indexes are saved** in the datafile, and are there again after loading. You
-  can still call `ensureIndexAsync` every time your program starts. If the index
-  exists, nothing changes. To change its options, remove it and create it again.
+  can still call `ensureIndexAsync` every time your program starts. If the
+  datastore is loaded and has the index, nothing changes. To change its options,
+  remove it and create it again.
 - **You can create and remove indexes before loading.** Then nothing is written
   until you load, and loading saves the changes. If the datafile already has the
-  index, its options stay. If its documents violate a new unique index, loading
+  index, the options of your call replace its options, and the ones which you leave
+  out are off. If its documents violate a new unique index, loading
   fails. Only if the index is also sparse, and they share a date or an empty object, the
   index is left out instead, with the [warning](#warnings) `index-dropped`.
 
