@@ -477,6 +477,13 @@ describe('Model', function () {
         assert.lengthOf(model.modify({ a: [1, 2] }, { $set: { 'a.1500002': 1 } }).a, 1500003)
       })
 
+      it('Do not make a list longer than can be saved', function () {
+        // Each step is within the gap. Filled with null, such a list would take all the memory before it is refused
+        const steps = {}
+        for (let i = 1; i <= 67; i += 1) steps[`a.${i * 1500000}`] = 1
+        assert.throws(() => model.modify({ a: [] }, { $set: steps }, true), /^Can't change the field "a.100500000", since a list can't be saved with 100000000 positions or more/)
+      })
+
       it('Never change a prototype', function () {
         for (const path of ['__proto__', '__proto__.x', 'a.__proto__', 'a.__proto__.x', 'list.__proto__.x', 'b.__proto__.x']) {
           refuses({ a: {}, list: [{}] }, path, 'no field can be called "__proto__"')
