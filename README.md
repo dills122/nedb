@@ -95,6 +95,7 @@ order you made them.
 * [React Native](#react-native)
 * [Performance](#performance)
 * [Upgrading from 2.x](#upgrading-from-2x)
+  * [Going back](#going-back)
 
 ### Creating/loading a database
 
@@ -1088,22 +1089,24 @@ to matter to you. If you use an older version, also see
 
 ### Going back
 
-Versions 2.1.0 and 3.0.0 open the datafiles of version 3.1.0. They ignore the lines
-with [checksums](#persistence), and leave them out when they rewrite the file.
+First load each datafile once more with version 3.1.0. If its last save was cut short,
+that leaves it out. Older versions would keep a part of it.
 
-But before you go back to 2.1.0, remove your indexes over several fields with
+Versions 2.1.0 and 3.0.0 open the datafiles of version 3.1.0. They ignore the lines
+with [checksums](#persistence), and leave them out when they rewrite the file. But
+before you go back to 2.1.0, remove your indexes over several fields with
 `removeIndex`. It would take each of them for an index on one field, and if that is
 unique, loading can fail.
 
-@seald-io/nedb 4.1.2 opens them as well, but deletes some documents when it loads,
-without an error:
+@seald-io/nedb 4.1.2 opens them as well, but refuses a file with fewer than 10 lines
+if its last save was cut short. And it deletes some documents when it loads, without
+an error:
 
 - **Certain `_id`s, however many there are:** it deletes the documents whose `_id`
   is `0`, `''`, `false` or `null`. If several `_id`s are the same as text, such as
   `1` and `'1'`, it only keeps one of them.
-- **Certain characters, without serialization hooks:** it splits lines at U+2028,
-  U+2029 and U+0085, so documents which contain them become damaged lines. It only
-  refuses the datafile if more than 10% of the lines are damaged.
+- **Certain characters, without serialization hooks:** it deletes documents which
+  contain U+2028, U+2029 or U+0085, or refuses the file if it is small.
 
 It also forgets `expireAfterSeconds`.
 
