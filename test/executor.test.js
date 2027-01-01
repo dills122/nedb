@@ -281,6 +281,45 @@ describe('Executor', function () {
       await insertion
       assert.deepEqual((await reload()).getAllData(), [{ _id: 'new' }])
     })
+
+    // The storage takes longer than what makes the executor give way to other events
+    const slow = (write, error) => async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 15))
+      if (error) throw error
+      return write(...args)
+    }
+
+    it('When a load has ended, the next call has already changed the documents, also with a slow disk', async function () {
+      storage.crashSafeWriteFileLinesAsync = slow(crashSafeWriteFileLinesAsync)
+      const loads = {
+        promise: () => d.loadDatabaseAsync(),
+        callback: () => new Promise(resolve => d.loadDatabase(resolve)),
+        onload: () => new Promise(resolve => { d = new Datastore({ filename: testDb, autoload: true, onload: resolve }) })
+      }
+      for (const [name, load] of Object.entries(loads)) {
+        fs.writeFileSync(testDb, '{"_id":"old"}\n')
+        d = new Datastore({ filename: testDb })
+        const before = name === 'onload' ? [] : [d.insertAsync({ _id: 'new' })]
+        const loading = load()
+        if (name === 'onload') before.push(d.insertAsync({ _id: 'new' }))
+        assert.notInstanceOf(await loading, Error)
+        assert.sameDeepMembers(d.getAllData(), [{ _id: 'old' }, { _id: 'new' }], name)
+        await Promise.all(before)
+      }
+    })
+
+    it('When a save has ended or failed, the next call has already changed the documents, also with a slow disk', async function () {
+      await d.loadDatabaseAsync()
+      for (const error of [null, new Error('EIO')]) {
+        const _id = error ? 'after the failure' : 'after the save'
+        storage.appendFileAsync = slow(appendFileAsync, error)
+        const first = d.insertAsync({})
+        const second = d.insertAsync({ _id })
+        assert.equal(await first.then(() => null, err => err), error)
+        assert.deepInclude(d.getAllData(), { _id })
+        await second.catch(() => {})
+      }
+    })
   }) // ==== End of 'Around a load' ====
 
   describe('With non persistent database', function () {
@@ -361,8 +400,8 @@ describe('Executor', function () {
         for (const [way, { timer }] of Object.entries(run(prepare))) {
           assert.isNotNull(timer, way)
           assert.isBelow(timer.ran, 10, way)
-          // With callbacks, the one of the last search can come after the timer
-          if (way !== 'chain of callbacks') assert.equal(timer.ended, timer.ran, way)
+          // Between two searches: the last one has run, but its caller doesn't know yet
+          assert.equal(timer.ended, timer.ran - 1, way)
         }
       })
     }
@@ -391,6 +430,26 @@ describe('Executor', function () {
         Date.now = now
       }
       assert.deepEqual(turnsAfter, [2, 5, 7, 10])
+    })
+
+    it('Have their turn before a task is settled, and the next one starts right after that', async function () {
+      const executor = new Executor()
+      executor.ready = true
+      for (const work of [() => busy(15), () => new Promise(resolve => setTimeout(resolve, 15))]) {
+        for (const settle of [() => {}, () => { throw new Error('Failed') }]) {
+          const events = []
+          const first = executor.pushAsync(async () => {
+            await work()
+            setImmediate(() => events.push('turn'))
+            settle()
+          })
+          const second = executor.pushAsync(async () => { events.push('next') })
+          await first.catch(() => {})
+          events.push('settled')
+          await second
+          assert.deepEqual(events, ['turn', 'next', 'settled'])
+        }
+      }
     })
 
     it('A fake setImmediate, as tests use it to control callbacks, doesn\'t stop the operations', async function () {
