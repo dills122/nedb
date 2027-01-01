@@ -777,8 +777,9 @@ class Datastore extends EventEmitter {
    * addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
    * deserialization hook corresponding to the serialization hook used before.
    * @param {number} [options.corruptAlertThreshold = 0.1] Between 0 and 1, defaults to 10%. NeDB will refuse to start
-   * if more than this percentage of the datafile is corrupt. 0 means you don't tolerate any corruption, 1 means you
-   * don't care. A last line that was only partly written, because of a crash, is ignored and doesn't count.
+   * if more than this percentage of the datafile is corrupt, or isn't from NeDB. 0 means you don't tolerate any corruption,
+   * 1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written, because of a
+   * crash, is ignored and doesn't count.
    * @param {compareStrings} [options.compareStrings] If specified, it overrides default string comparison which is not
    * well adapted to non-US characters in particular accented letters. Native `localeCompare` will most of the time be
    * the right choice.
@@ -2066,7 +2067,7 @@ class Datastore extends EventEmitter {
    *    - If `upsert` is `true`, the inserted document;
    *    - If `options.returnUpdatedDocs` is `false`, `null`;
    *    - If `options.returnUpdatedDocs` is `true`:
-   *      - If `options.multi` is `false`, the updated document;
+   *      - If `options.multi` is `false`, the updated document, or `undefined` if nothing matched;
    *      - If `options.multi` is `true`, the array of updated documents.
    * @async
    */

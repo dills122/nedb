@@ -242,8 +242,8 @@ declare namespace Nedb {
   type NotAny<T> = 0 extends 1 & T ? never : T;
 
   /**
-   * With `returnUpdatedDocs`, the document which was updated, or `undefined` if there is none. With `multi` too, a list.
-   * With `upsert`, it is always the document, and not a list, if one was inserted
+   * With `returnUpdatedDocs`, the document which was updated. If nothing matched, it is `undefined`, although the type says
+   * `null`. With `multi` too, a list. With `upsert`, it is always the document, and not a list, if one was inserted
    */
   type AffectedDocuments<T, O extends UpdateOptions> =
     O["returnUpdatedDocs"] extends true ? O["multi"] extends true ? Document<T>[] | null : Document<T> | null

@@ -3,8 +3,8 @@
 ## [3.0.0] - unreleased
 
 This version is built on [@seald-io/nedb](https://github.com/seald/nedb) 4.1.2 (84b6fc9). Their history is in
-[CHANGELOG-seald.md](CHANGELOG-seald.md). The callbacks work as in 2.1.0, and the datafiles of all older versions open as
-they are.
+[CHANGELOG-seald.md](CHANGELOG-seald.md). The callbacks work as in 2.1.0, and it opens the datafiles of all older versions,
+except for some with damaged lines (see "Files").
 
 ### Changed
 
@@ -19,7 +19,8 @@ Calls:
 - `new Datastore('path/to/datafile')`, and `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
   `db.persistence` are deprecated. They still work, but print a warning, once. Use `{ filename: 'path/to/datafile' }`, and the
   functions of the datastore itself.
-- `setAutocompactionInterval` throws an error if the interval isn't a number. Before, it took 5 seconds.
+- `setAutocompactionInterval` throws an error if the interval is missing or isn't a number. Before, a missing one meant 5
+  seconds.
 - The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
 - Some error messages have other words. `errorType` is the same.
 
@@ -32,16 +33,20 @@ Indexes:
   index which 2.x created with a list is loaded as an index on that path. Once 2.x has compacted the datafile, it is loaded
   as an index over several fields.
 - An insert called right before `removeIndex`, without waiting for it, can still be refused by that index.
-- In a datastore which is in memory only, `ensureIndex` and `removeIndex` never call back before they return.
+- `ensureIndex` and `removeIndex` never call back before they return. Before, they did in a datastore which is in memory only,
+  and with a datafile, `ensureIndex` did if the index existed or the call failed.
 
 Documents:
 
 - `NaN` and invalid dates count as equal to `null` in sorting, unique indexes and `$addToSet`, because they are saved as
   `null`.
 - `remove` counts a document once if its `_id` is an array. Before, it counted it once for each element.
+- `{ $size: '2' }` finds nothing. The length has to be a number.
 
 Files:
 
+- The limit of `corruptAlertThreshold` is counted in another way. 1 damaged line of 9, or 2 of 19, were accepted before, and
+  are refused now. Lines of JSON which aren't from NeDB count as damaged.
 - Serialization hooks are checked by the first load, which fails if they don't fit together. Before, the constructor threw
   the error. They aren't checked anymore if the datastore is in memory only.
 - A new datafile gets the permissions `0o644`, and a new folder `0o755`, less the umask. Before, it was `0o666` and `0o777`.
@@ -78,7 +83,8 @@ Documents which were lost or hidden:
   documents.
 - If looking for the datafile failed, for example because of an I/O error, loading replaced it with an empty one. Now loading
   fails.
-- If a file with a single line wasn't a datafile, loading emptied it. Now loading fails, and the file stays as it is.
+- Loading emptied a file which isn't a datafile, if it has a single line, or lines of JSON. Now loading fails in most cases, and
+  the file stays as it is. The README lists the others in "What can still be lost".
 - The first document was lost if the datafile starts with a byte order mark, as some editors on Windows add it.
 - A document was lost if `afterSerialization` returned a line break. Now the save fails.
 - After a document was removed or updated, a search using an index could miss another one, if the first one had two equal
@@ -89,7 +95,6 @@ Datafiles which couldn't be opened:
 
 - After `ensureIndex` or `removeIndex` before loading, if the last line was only partly written.
 - After `NaN` and `null` were saved in a field with a unique index.
-- If the process stopped between a refused insert and a `removeIndex` called right after it.
 
 Others:
 
@@ -122,8 +127,17 @@ Against their version 4.1.2, these have changed:
   is refused for an index over several fields, where it never had an effect.
 - A sparse index contains dates and empty objects. If documents violate a unique one because of that, loading leaves it out
   and reports it with the warning `index-dropped`.
-- All operations run in the order they were called, also the ones from before loading.
+- All operations run in the order they were called, also the ones from before loading. Many waiting calls let other events
+  through in between.
+- `remove` works in datastores with more than about 125,000 documents.
+- The options of an `ensureIndex` called before loading has ended replace the ones in the datafile. Before, `unique` had no
+  effect if the datafile had the index without it, but was saved, so the next start could fail.
+- A duplicate and a `removeIndex` called right after it can't leave a datafile which can't be opened, if the process stops in
+  between.
+- If a query has values for several indexed fields, the index of the first one is used, and not of the last one.
 - A failed call without a callback, or an error while reading the datafile, no longer stops the process.
+- A failed `autoload` without `onload` is an uncaught exception, and no longer an unhandled rejection. If loading worked,
+  `onload` gets `null`, and no longer nothing.
 - A half-written last line doesn't count as damage, so small datafiles can be opened after a crash.
 - Serialization hooks are checked again, now when loading, and can still return promises.
 - `dropDatabase` also removes `<datafile>~`, which could bring the documents back.

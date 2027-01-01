@@ -125,6 +125,10 @@ Loading creates the datafile, and its folder, if they don't exist. **Don't forge
 to load:** until that has succeeded, all calls which search or change documents
 wait.
 
+- **Only open a datafile once at a time.** Every datastore has its own copy of the
+  documents, so two datastores for one file, also in two programs, can delete what
+  the other one saved. Only in browsers,
+  [several tabs](#using-the-same-datastore-in-several-tabs) can share one.
 - If loading fails, these calls keep waiting, and run after the next load which
   succeeds.
 - With `autoload` and no `onload`, a failed load throws an uncaught exception.
@@ -155,10 +159,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the datafile can't be read. If it is less, the
-  lines which can't be read are left out, and they are gone from the datafile
-  after loading. With `0`, a single such line is enough. A last line which was
-  only partly written doesn't count.
+  fails if more than this part of the lines is damaged, or isn't from NeDB. With
+  `0`, a single such line is enough. A last line which was only partly written
+  doesn't count. See [What can still be lost](#what-can-still-be-lost).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
 * **afterSerialization**, **beforeDeserialization** and
@@ -229,16 +232,18 @@ lines were complete are in the datastore, and the others aren't.
   program crashes. But if the power fails, or the whole system crashes, the last
   saves can be gone. The system decides when it writes them. With the default
   settings of Linux, that is after about 30 seconds.
-- **What something else changes in the datafile while your datastore is open.**
-  NeDB doesn't notice it, and the next compaction replaces the file with what your
-  datastore knows. So only open a datafile once at a time. If something else has
-  changed it, call `loadDatabaseAsync` before you save anything. NeDB never cuts
-  off a half-written line which something else left at the end. If loading can't
-  rewrite the file either, this line can count as damage later, and a small
-  datafile may be refused until you remove it.
-
-In browsers, also see
-[Using the same datastore in several tabs](#using-the-same-datastore-in-several-tabs).
+- **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
+  them out without a warning, and removes them from the datafile.
+- **Files which aren't datafiles.** NeDB refuses to load most of them, but some are
+  emptied: any file with `corruptAlertThreshold: 1`, and a file with a single line
+  and no line break at its end, if you use serialization hooks or if the line
+  starts with `{` and isn't JSON.
+- **What another program changes while your datastore is open.** NeDB doesn't
+  notice it, and the next compaction replaces the file with what your datastore
+  knows. If the other program has only written a part of a line, your next save is
+  added to that line. NeDB reports success, but your save is lost with that line,
+  or a small datafile can't be loaded anymore. So call `loadDatabaseAsync` after
+  such a change, before you save anything.
 
 #### Permissions of the datafile
 
@@ -612,7 +617,8 @@ The result is an object with these fields:
 * **numAffected**: how many documents were updated or inserted.
 * **upsert**: whether a document was inserted.
 * **affectedDocuments**: the inserted document. Or, with `returnUpdatedDocs`, the
-  updated document, or an array of them with `multi`. Otherwise `null`.
+  updated document (`undefined` if nothing matched), or an array of them with
+  `multi`. Otherwise `null`.
 
 With `update`, the callback gets them as separate arguments: `(err, numAffected,
 affectedDocuments, upsert)`.
@@ -739,8 +745,11 @@ Good to know:
 
 - **Which searches are faster:** the ones for a string, number, boolean, date or
   `null` in the indexed field, and the ones with `$in`, `$lt`, `$lte`, `$gt` and
-  `$gte`. An index over several fields is used if the query has a value for each
-  of them. Inside of `$or`, `$and` and `$not`, indexes aren't used.
+  `$gte`. Inside of `$or`, `$and` and `$not`, indexes aren't used.
+- **Which index is used:** only one for each search. If the query has a value for
+  several indexed fields, it is the one of the first field. Without such a field,
+  it is an index over several fields, if the query has a value for each of them.
+  `$in` comes after that, and then `$lt` and the others.
 - **What to index:** fields which hold simple values, or arrays of them. An array
   is found by each of its elements, and with `unique`, no other document can have
   any of them. Don't use `unique` for fields which hold objects: the names of
@@ -754,9 +763,9 @@ Good to know:
 - **You can create and remove indexes before loading.** Then nothing is written
   until you load, and loading saves the changes. If the datafile already has the
   index, the options of your call replace its options, and the ones which you leave
-  out are off. If its documents violate a new unique index, loading
-  fails. Only if the index is also sparse, and they share a date or an empty object, the
-  index is left out instead, with the [warning](#warnings) `index-dropped`.
+  out are off. If its documents violate a new unique index, loading fails. Only if
+  the index is also sparse, and they share a date or an empty object, the index is
+  left out instead, with the [warning](#warnings) `index-dropped`.
 
 #### Documents which expire
 
@@ -856,10 +865,10 @@ We only test this with a small replacement for AsyncStorage, not in a real app.
 NeDB is made for small datasets, and not for speed. But it is fast enough for
 most of them. On a cloud machine with Node.js 22 and small documents, we measured:
 
-* loading 100,000 documents: 0.8 seconds
+* loading 100,000 documents: 0.7 seconds
 * inserting one document: 0.15 milliseconds
-* finding one of 10,000 documents by its `_id`: 0.005 milliseconds
-* updating one of 10,000 documents by its `_id`: 0.17 milliseconds
+* finding one of 10,000 documents by its `_id`: 0.003 milliseconds
+* updating one of 10,000 documents by its `_id`: 0.15 milliseconds
 
 All documents are kept in memory. 10,000 documents of 2 KB need about 20 MB, and
 so do 100,000 documents of 90 bytes.
@@ -867,21 +876,22 @@ so do 100,000 documents of 90 bytes.
 ## Upgrading from 2.x
 
 Version 3 has a new basis, which is @seald-io/nedb 4.1.2. The callbacks work as
-before, and your datafiles open as they are. We tested this with the datafiles of
-all versions we published.
+before, and it opens the datafiles of all versions we published, except for some
+with [damaged lines](#files).
 
-These things have changed. The first ones are the most likely to matter to you:
+These things have changed since version 2.1.0. The first ones are the most likely
+to matter to you. If you use an older version, also see
+[From 2.0.0 or older](#from-200-or-older).
 
-**Calls**
+#### Calls
 
 - **A call which fails without a callback is reported.** Before, nobody heard of
   the error. Now there is a [warning](#warnings), which is printed if you don't
   listen to it.
 - **The callback of `update` always gets four arguments** if it succeeds: `(null,
-  numAffected, affectedDocuments, upsert)`. What doesn't apply is `null`, and
-  `false` for `upsert`. Before, these arguments were left out. This matters for
-  code which counts arguments, such as `async.waterfall`. All other callbacks get
-  the same arguments as before.
+  numAffected, affectedDocuments, upsert)`. Where the last two were left out before,
+  they are now `null` and `false`. This matters for code which counts arguments,
+  such as `async.waterfall`. All other callbacks get the same arguments as before.
 - **Deprecated:** `new Datastore('path/to/datafile')`, and the functions
   `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
   `db.persistence`. They still work, but print a warning. Use `new Datastore({
@@ -895,7 +905,7 @@ These things have changed. The first ones are the most likely to matter to you:
   `%LOCALAPPDATA%\<app>` on Windows.
 - Some error messages have other words. `errorType` is the same.
 
-**Indexes**
+#### Indexes
 
 - **The names of indexed fields can't contain a comma,** because a comma now
   separates the fields of an index over several fields. If your datafile has such
@@ -911,19 +921,25 @@ These things have changed. The first ones are the most likely to matter to you:
   looks like an index over the two fields `a` and `b`, and is loaded as one.
 - **A removed index can still refuse an insert** which you called right before
   `removeIndex`, without waiting for it.
-- In a datastore which is in memory only, `ensureIndex` and `removeIndex` used to
-  call back before they returned. Now they always do so later.
+- **`ensureIndex` and `removeIndex` never call back before they return.** Before,
+  they did so in a datastore which is in memory only. With a datafile,
+  `ensureIndex` did if the index existed or the call failed.
 
-**Documents**
+#### Documents
 
 - **`NaN` and invalid dates count as equal to `null`** in sorting, in unique
   indexes and for `$addToSet`. They are saved as `null`, so this is what they were
   after loading anyway.
 - **`remove` counts a document once** if its `_id` is an array. Before, it counted
   it once for each element.
+- **`$size` needs a number.** `{ $size: '2' }` now finds nothing, without an error.
 
-**Files**
+#### Files
 
+- **Fewer damaged lines are accepted.** 1 of 9 lines, or 2 of 19, were within the
+  limit of 10% before. Now they are above it, and loading fails. Lines of JSON
+  which aren't from NeDB now count as damaged, too. To load such a datafile without
+  these lines, set `corruptAlertThreshold` a little higher once, such as to `0.12`.
 - **Serialization hooks are checked when you load.** Before, the constructor did
   that, and threw the error. Now `loadDatabase` gives you the error. Hooks can
   return promises, and a datastore in memory only doesn't check them. If a hook
@@ -936,7 +952,7 @@ These things have changed. The first ones are the most likely to matter to you:
   empty after that. If only rewriting the datafile at the end fails, it holds what
   was read, and you get the error.
 
-**Code which goes deeper**
+#### Code which goes deeper
 
 - The files for browsers need [newer browsers](#runtime-compatibility), from 2020
   or later.
@@ -947,6 +963,17 @@ These things have changed. The first ones are the most likely to matter to you:
   gets the documents.
 - Internal functions, such as `db.getCandidates`, have other names.
 
+### From 2.0.0 or older
+
+- **Documents can be deleted by the first search.** These versions lost
+  `expireAfterSeconds` when they compacted the datafile, so documents stopped
+  expiring. If your app gives this option to `ensureIndex` again, it works again,
+  and the first search which comes across such documents deletes them. If you want
+  to keep them, take the option out first.
+- If a change can't be saved, it is now also [undone in memory](#if-a-save-fails).
+- In browsers, you now get the errors of the storage, and
+  [several tabs](#using-the-same-datastore-in-several-tabs) can share a datastore.
+
 ### Going back
 
 Version 2.1.0 opens the datafiles of version 3. It only has problems with an index
@@ -954,12 +981,11 @@ over several fields, which it takes for an index on one field. If that index is
 unique, it can't open the datafile, or it lets in documents which version 3 refuses
 to load. So remove such indexes with `removeIndex` before you go back.
 
-@seald-io/nedb 4.1.2 opens them as well, but leaves out some documents, and
-deletes them from the datafile right after that: the ones whose `_id` is `0`,
-`''`, `false` or `null`. Without serialization hooks, also the ones which contain
-the characters U+2028, U+2029 or U+0085. If that damages more than 10% of the
-lines, it refuses to open the datafile instead. It also forgets
-`expireAfterSeconds` when it loads.
+@seald-io/nedb 4.1.2 opens them as well, but deletes some documents without an
+error: the ones whose `_id` is `0`, `''`, `false` or `null`. Without serialization
+hooks, it also deletes the ones which contain the characters U+2028, U+2029 or
+U+0085. If that is more than about 5% of all documents, it refuses to open the
+datafile instead. It also forgets `expireAfterSeconds` when it loads.
 
 ## Contributing
 

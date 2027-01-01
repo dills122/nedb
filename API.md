@@ -330,8 +330,9 @@ one is declared without the other, and that they are reverse of one another (see
 addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
 deserialization hook corresponding to the serialization hook used before.</p>
     - [.corruptAlertThreshold] <code>number</code> <code> = 0.1</code> - <p>Between 0 and 1, defaults to 10%. NeDB will refuse to start
-if more than this percentage of the datafile is corrupt. 0 means you don't tolerate any corruption, 1 means you
-don't care. A last line that was only partly written, because of a crash, is ignored and doesn't count.</p>
+if more than this percentage of the datafile is corrupt, or isn't from NeDB. 0 means you don't tolerate any corruption,
+1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written, because of a
+crash, is ignored and doesn't count.</p>
     - [.compareStrings] [<code>compareStrings</code>](#compareStrings) - <p>If specified, it overrides default string comparison which is not
 well adapted to non-US characters in particular accented letters. Native <code>localeCompare</code> will most of the time be
 the right choice.</p>
@@ -697,7 +698,7 @@ We return the [Cursor](#Cursor) that the user can either <code>await</code> dire
 <li>If <code>options.returnUpdatedDocs</code> is <code>false</code>, <code>null</code>;</li>
 <li>If <code>options.returnUpdatedDocs</code> is <code>true</code>:
 <ul>
-<li>If <code>options.multi</code> is <code>false</code>, the updated document;</li>
+<li>If <code>options.multi</code> is <code>false</code>, the updated document, or <code>undefined</code> if nothing matched;</li>
 <li>If <code>options.multi</code> is <code>true</code>, the array of updated documents.</li>
 </ul>
 </li>
