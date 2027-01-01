@@ -1733,6 +1733,22 @@ describe('Persistence', function () {
         }
       })
 
+      it('If the storage can not cut it off, like in browsers, what is written next starts a new line', async function () {
+        const { cutUnfinishedLineAsync } = storage
+        const contents = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('') + '{"_id":"hal'
+        fs.writeFileSync(testDb, contents)
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        storage.cutUnfinishedLineAsync = undefined
+        try {
+          await d.insertAsync({ _id: 'later' })
+        } finally {
+          storage.cutUnfinishedLineAsync = cutUnfinishedLineAsync
+        }
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents + '\n{"_id":"later"}\n')
+        assert.deepEqual(ids(await load()), ids(d))
+      })
+
       it('If the whole datafile is one line which was only partly written, it is cut off', async function () {
         fs.writeFileSync(testDb, '{"_id":"ex')
         failRewrite()
@@ -1757,6 +1773,60 @@ describe('Persistence', function () {
         await d.insertAsync({ _id: '1' })
         assert.equal(fs.readFileSync(testDb, 'utf8'), external + '\n{"_id":"1"}\n')
       })
+    })
+
+    it('ensureIndex saves the expiry if the datafile has another one or none, and the load could not rewrite it', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      for (const expireAfterSeconds of [undefined, 7200]) {
+        fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'at', expireAfterSeconds } }) + '\n')
+        failRewrite()
+        await assertRejects(d.loadDatabaseAsync(), /EIO/)
+        await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+        for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 3600 })
+      }
+      const contents = fs.readFileSync(testDb, 'utf8')
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+    })
+
+    for (const [before, now, docs] of [
+      ['unique', 'not unique', [{ _id: '1', b: 1 }, { _id: '2', b: 1 }]],
+      ['not sparse', 'sparse', [{ _id: '1' }, { _id: '2' }]]
+    ]) {
+      it(`An expiry is saved with the options which the index has in the datafile by then, if it was ${before} and is ${now}`, async function () {
+        await d.ensureIndexAsync({ fieldName: 'b', unique: true })
+        const options = now === 'sparse' ? { fieldName: 'b', unique: true, sparse: true } : { fieldName: 'b' }
+        fs.writeFileSync(testDb, [...docs, { $$indexCreated: options }].map(line => model.serialize(line) + '\n').join(''))
+        failRewrite()
+        const loading = d.loadDatabaseAsync()
+        const changes = [d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.removeIndexAsync('b')]
+        const errors = []
+        storage.appendFileAsync = async (filename, ...args) => {
+          await appendFileAsync(filename, ...args)
+          const contents = fs.readFileSync(filename, 'utf8')
+          errors.push(await load().then(() => null, e => e)) // This rewrites the datafile
+          fs.writeFileSync(filename, contents)
+        }
+        await assertRejects(loading, /EIO/)
+        await Promise.all(changes)
+        assert.deepEqual(errors, [null, null])
+        assert.deepEqual(Object.keys((await load()).indexes), ['_id'])
+      })
+    }
+
+    it('An expiry which a load has found in the datafile is not overwritten by calls that waited', async function () {
+      fs.writeFileSync(testDb, '{"$$indexCreated":{"fieldName":"at","expireAfterSeconds":7200}}\n')
+      const changes = []
+      storage.crashSafeWriteFileLinesAsync = async () => {
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        changes.push(d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }))
+        throw diskError
+      }
+      const loading = d.loadDatabaseAsync()
+      changes.push(d.ensureIndexAsync({ fieldName: 'at' }))
+      await assertRejects(loading, /EIO/)
+      await Promise.all(changes)
+      for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 7200 })
     })
 
     it('An index which something else has removed from the datafile is saved again, also if the load could not do it', async function () {
@@ -2343,6 +2413,34 @@ describe('Persistence', function () {
         await wait(5)
         assert.deepEqual(reloaded.warnings, [])
         assert.deepEqual(indexNames(reloaded), ['n'])
+      })
+
+      it('If the load could not rewrite the datafile, the warning comes when the index is gone from it', async function () {
+        for (const ending of ['compaction', 'load', 'dropDatabase']) {
+          const db = open()
+          await db.loadDatabaseAsync()
+          writeSealdFile('at')
+          storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+          await assertRejects(db.loadDatabaseAsync(), 'EIO')
+          await assertRejects(db.compactDatafileAsync(), 'EIO')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          await wait(5)
+          assert.deepEqual(db.warnings, [])
+
+          if (ending === 'compaction') {
+            await db.compactDatafileAsync()
+            await db.compactDatafileAsync() // Only once
+            await checkDropped(db, 'at', 3, ['n'])
+          } else {
+            if (ending === 'load') fs.writeFileSync(testDb, '{"_id":1}\n') // There is no such index anymore
+            else await db.dropDatabaseAsync()
+            await db.loadDatabaseAsync()
+            await db.compactDatafileAsync()
+            await wait(5)
+            assert.deepEqual(db.warnings, [])
+          }
+          await db.dropDatabaseAsync()
+        }
       })
 
       it('There is no warning if the load fails, and the index is still in the datafile', async function () {
