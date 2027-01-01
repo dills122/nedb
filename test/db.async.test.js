@@ -1455,6 +1455,7 @@ describe('Database async', function () {
       })
 
       it('ensureIndex can be called before a loadDatabase and still be initialized and filled correctly', async () => {
+        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', hello: 'world' }) + '\n' +
@@ -1483,6 +1484,7 @@ describe('Database async', function () {
       })
 
       it('Can initialize multiple indexes on a database load', async () => {
+        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', a: 'world' }) + '\n' +
@@ -1514,6 +1516,7 @@ describe('Database async', function () {
       })
 
       it('If a unique constraint is not respected, database loading will not work and no data will be inserted', async () => {
+        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', a: 'world' }) + '\n' +

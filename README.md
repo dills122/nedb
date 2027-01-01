@@ -134,8 +134,9 @@ wait.
 - With `autoload` and no `onload`, a failed load throws an uncaught exception.
   Catching `db.autoloadPromise` doesn't prevent that.
 - You can load again at any time, to read a datafile which was changed by
-  something else. If the file can't be read, is damaged, or violates a unique
-  index, your datastore stays as it was.
+  something else. Indexes which the file doesn't have anymore are gone then. If
+  the file can't be read, is damaged, or violates a unique index, your datastore
+  stays as it was.
 
 If you need several collections, create one datastore for each of them:
 
@@ -743,9 +744,9 @@ Good to know:
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
   remove it and create it again.
-- **Wait for your inserts before you create or remove a `unique` index.** Otherwise,
-  the new index can already refuse an insert which you called before it, and a
-  removed one still can.
+- **Indexes change in the order of your calls,** also if you don't wait for them. So
+  a new `unique` index never refuses an insert which you called before it. But if
+  the documents violate the index, creating it fails.
 - **You can create and remove indexes before loading.** Loading then saves the
   changes. If the datafile already has the index, your options replace all of its
   options. If the documents violate a new unique index, loading fails, and the
@@ -901,8 +902,11 @@ to matter to you. If you use an older version, also see
 - **`ensureIndex` and `removeIndex` don't write anything before you load.** Loading
   saves the changes.
 - **They never call back before they return.** Before, they sometimes did.
-- **A removed index can still refuse an insert** which you called right before
-  `removeIndex`, without waiting for it.
+- **They take effect in the order of your calls.** Before, they changed the index
+  right away. So a removed index can still refuse an insert which you called right
+  before `removeIndex`, without waiting for it.
+- **Loading again only keeps the indexes which are in the datafile.** Before, it
+  also kept the other ones, and saved them again.
 
 #### Documents
 

@@ -1,0 +1,199 @@
+/* eslint-env mocha */
+const { assert } = require('chai')
+const fs = require('fs')
+const Datastore = require('../lib/datastore')
+const storage = require('../lib/storage')
+
+const testDb = 'workspace/random.db'
+const copyDb = 'workspace/random-copy.db'
+// A new one each time, since storage marks the error if the datafile was replaced before it
+const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+
+// Gives the same whole numbers below `limit` for the same seed (mulberry32)
+const createRandom = seed => limit => {
+  seed = (seed + 0x6D2B79F5) | 0
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+  return ((t ^ (t >>> 14)) >>> 0) % limit
+}
+
+describe('Random programs', function () {
+  const { appendFile, open, rename } = fs.promises
+  const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
+
+  const removeFiles = () => {
+    for (const filename of [testDb, copyDb]) fs.rmSync(filename, { force: true })
+  }
+
+  beforeEach(function () {
+    fs.mkdirSync('workspace', { recursive: true })
+    removeFiles()
+  })
+
+  afterEach(function () {
+    Object.assign(fs.promises, { appendFile, open, rename })
+    Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
+    removeFiles()
+  })
+
+  // Each access to the datafile can fail. And other calls can come meanwhile: making them from here, and not after some time,
+  // makes a program run the same way each time
+  const useDisk = (fails, callOthers) => {
+    let failsToFlush = false
+    Object.assign(fs.promises, {
+      appendFile: async (filename, data, options) => {
+        if (!fails()) return appendFile(filename, data, options)
+        await appendFile(filename, data.slice(0, data.length / 2), options)
+        throw diskError()
+      },
+      rename: async (...args) => {
+        if (fails()) throw diskError()
+        await rename(...args)
+        failsToFlush = fails() // The datafile is already replaced then
+      },
+      open: async (...args) => {
+        if (!failsToFlush) return open(...args)
+        failsToFlush = false
+        throw diskError()
+      }
+    })
+    Object.assign(storage, {
+      appendFileAsync: (...args) => { callOthers(); return appendFileAsync(...args) },
+      crashSafeWriteFileLinesAsync: (...args) => { callOthers(); return crashSafeWriteFileLinesAsync(...args) },
+      readFileStream: (...args) => {
+        callOthers()
+        if (fails()) throw diskError()
+        return readFileStream(...args)
+      },
+      unlinkAsync: async (...args) => {
+        callOthers()
+        if (fails()) throw diskError()
+        return unlinkAsync(...args)
+      }
+    })
+  }
+
+  const byId = (a, b) => a._id < b._id ? -1 : 1
+  const stateOf = db => ({
+    docs: db.getAllData().sort(byId),
+    indexes: Object.keys(db.indexes).sort().map(name => [db._getIndexOptions(name), db.indexes[name].getAll().map(doc => doc._id).sort()])
+  })
+
+  const runProgramAsync = async (seed, waits) => {
+    const random = createRandom(seed)
+    const oneOf = values => values[random(values.length)]
+    const d = new Datastore({ filename: testDb })
+    const problems = []
+    d.on('warning', w => problems.push(new Error(w.message)))
+
+    // What was confirmed. Changes of documents end in the order in which they run
+    const docs = new Map()
+    const indexes = new Map() // For each name, its last change, and whether the index has to exist since then
+    let nbCalls = 0
+
+    const indexNames = ['a', 'b', 'a,b', 'at']
+    const changeIndex = async (name, exists, change) => {
+      const call = nbCalls
+      await change(name.split(','))
+      // Before loading, a later call can end before this one does, but it still counts as later
+      if (!(indexes.get(name)?.call > call)) indexes.set(name, { call, exists })
+    }
+    const operations = {
+      insert: async () => {
+        const newDocs = Array.from({ length: 1 + random(3) }, (_, i) => ({
+          _id: `${nbCalls}-${i}`, b: random(6), ...oneOf([{}, { a: random(5) }, { a: [5, 6] }, { a: [6, 7] }]), ...oneOf([{}, { at: new Date(4e12) }])
+        }))
+        for (const doc of await d.insertAsync(newDocs)) docs.set(doc._id, doc)
+      },
+      update: async () => {
+        const change = oneOf([{ $inc: { b: 1 } }, { $set: { a: random(5) } }])
+        const { affectedDocuments } = await d.updateAsync({ b: random(6) }, change, { multi: true, returnUpdatedDocs: true })
+        for (const doc of affectedDocuments) docs.set(doc._id, doc)
+      },
+      remove: async () => {
+        const b = random(6)
+        const nbRemoved = await d.removeAsync({ b }, { multi: true })
+        const removed = [...docs.values()].filter(doc => doc.b === b)
+        for (const { _id } of removed) docs.delete(_id)
+        assert.equal(nbRemoved, removed.length)
+      },
+      ensureIndex: () => changeIndex(oneOf(indexNames), true, fieldName => d.ensureIndexAsync({
+        fieldName, unique: random(2) === 0 && !fieldName.includes('at'), sparse: random(2) === 0, expireAfterSeconds: fieldName.includes('at') ? oneOf([undefined, 1, 2]) : undefined
+      })),
+      removeIndex: () => changeIndex(oneOf(indexNames), false, fields => d.removeIndexAsync(fields)),
+      load: () => d.loadDatabaseAsync(),
+      compact: () => d.compactDatafileAsync(),
+      drop: async () => {
+        const call = nbCalls
+        const err = await d.dropDatabaseAsync().then(() => null, err => err)
+        for (const [name, change] of indexes) {
+          if (change.call > call) continue // It was called while the files were being deleted
+          // If that failed, the datafile still has what was saved, but not what was only asked for
+          if (err) indexes.delete(name)
+          else change.exists = false
+        }
+        if (err) throw err
+        docs.clear()
+      }
+    }
+    const { insert, update, remove, ensureIndex, removeIndex, load, compact, drop } = operations
+    const frequent = [insert, insert, insert, insert, update, update, remove, ensureIndex, ensureIndex, ensureIndex, removeIndex, removeIndex, load, load, compact]
+    const program = Array.from({ length: 5 + random(25) }, () => random(40) === 0 ? drop : oneOf(frequent))
+    if (random(4) > 0) program.unshift(load)
+
+    const call = operation => {
+      nbCalls += 1
+      operation().catch(err => {
+        if (err.code !== 'EIO' && err.errorType !== 'uniqueViolated') problems.push(err)
+      })
+    }
+    // All that can run before this has ended then. What waits for a load can't
+    const waitAsync = () => d.executor.pushAsync(async () => {}, true)
+
+    let canFail = random(3) > 0
+    useDisk(() => canFail && random(6) === 0, () => {
+      if (waits) return
+      while (program.length > 0 && random(3) === 0) call(program.shift())
+    })
+    while (program.length > 0) {
+      for (let i = waits ? 1 : 1 + random(8); i > 0 && program.length > 0; i -= 1) call(program.shift())
+      await waitAsync()
+    }
+    await waitAsync()
+
+    canFail = false
+    if (!d.persistence.isLoaded) {
+      const err = await d.loadDatabaseAsync().then(() => null, err => err)
+      if (err) {
+        // Documents which couldn't be dropped don't fit to an index which was created after that
+        assert.equal(err.errorType, 'uniqueViolated')
+        for (const name of indexNames) call(() => changeIndex(name, false, fields => d.removeIndexAsync(fields)))
+        await d.loadDatabaseAsync()
+      }
+      await waitAsync()
+    }
+
+    if (problems.length > 0) throw problems[0]
+    fs.copyFileSync(testDb, copyDb)
+    const second = new Datastore({ filename: copyDb })
+    await second.loadDatabaseAsync()
+    assert.deepEqual(stateOf(second), stateOf(d))
+    assert.deepEqual(stateOf(second).docs, [...docs.values()].sort(byId))
+    for (const [name, { exists }] of indexes) assert.equal(name in second.indexes, exists, `index ${name}`)
+  }
+
+  for (const waits of [true, false]) {
+    it(`The datafile holds what was confirmed, ${waits ? 'waiting for each call' : 'without waiting'}`, async function () {
+      this.timeout(60000)
+      for (let seed = 1; seed <= 150; seed += 1) {
+        removeFiles()
+        try {
+          await runProgramAsync(seed, waits)
+        } catch (err) {
+          err.message = `Seed ${seed}: ${err.message}`
+          throw err
+        }
+      }
+    })
+  }
+})
