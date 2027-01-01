@@ -77,7 +77,7 @@ WebAssembly works in Node and browsers. React Native is only [starting to suppor
 npm install
 npm run build   # needs clang, wasm-ld and gcc
 npm test        # random work on every tree, all answers compared with a sorted array
-npm run bench   # slow: about 40 minutes. Smaller: -- --trees plain,heads --kinds id --sizes 100000
+npm run bench   # slow, run it with nothing else going on. Smaller: -- --trees plain,heads --kinds id --sizes 100000
 ```
 
-`lazy` takes hours with a million keys: leave it out there.
+With a million keys, leave `lazy` out: we stopped it after several minutes on one test.
