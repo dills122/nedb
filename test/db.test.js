@@ -708,6 +708,25 @@ describe('Database', function () {
         })
       })
     })
+
+    it('If the query has several indexed fields, uses the index of the first one', async function () {
+      // Created in the other order than in the first query of each pair
+      await d.ensureIndexAsync({ fieldName: 'b' })
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.insertAsync([{ _id: 1, a: 1, b: 1 }, { _id: 2, a: 1, b: 2 }, { _id: 3, a: 2, b: 1 }])
+      const ids = async query => (await d._getCandidatesAsync(query)).map(doc => doc._id).sort()
+
+      assert.deepEqual(await ids({ c: 1, a: 1, b: 1 }), [1, 2])
+      assert.deepEqual(await ids({ c: 1, b: 1, a: 1 }), [1, 3])
+      assert.deepEqual(await ids({ c: 1, a: { $in: [1] }, b: { $in: [1] } }), [1, 2])
+      assert.deepEqual(await ids({ c: 1, b: { $in: [1] }, a: { $in: [1] } }), [1, 3])
+      assert.deepEqual(await ids({ c: 1, a: { $lt: 2 }, b: { $lte: 1 } }), [1, 2])
+      assert.deepEqual(await ids({ c: 1, b: { $lte: 1 }, a: { $lt: 2 } }), [1, 3])
+
+      // One value is still better than several, and several are better than a range
+      assert.deepEqual(await ids({ a: { $in: [1] }, b: 1 }), [1, 3])
+      assert.deepEqual(await ids({ a: { $lt: 2 }, b: { $in: [1] } }), [1, 3])
+    })
   }) // ==== End of '#getCandidates' ==== //
 
   describe('Failed writes to the datafile', function () {
