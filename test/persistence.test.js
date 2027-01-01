@@ -5,6 +5,7 @@ const fs = require('fs')
 const { apply, assertRejects, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
+const Index = require('../lib/indexes')
 const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const { execFile, fork, spawnSync } = require('child_process')
@@ -2595,6 +2596,40 @@ describe('Persistence', function () {
         for (const loaded of [db, await load()]) {
           assert.deepEqual(loaded._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: true })
         }
+      }
+    })
+
+    it('If the datafile has the same index as ensureIndex before loading, it is only filled once', async function () {
+      const docs = [{ _id: 1, at: new Date() }, { _id: 2, at: new Date(Date.now() - 1) }]
+      const fills = async (inFile, options) => {
+        writeLines(...docs, { $$indexCreated: { fieldName: 'at', ...inFile } })
+        const db = open()
+        await db.ensureIndexAsync({ fieldName: 'at', ...options })
+        const { insert } = Index.prototype
+        let nbFills = 0
+        Index.prototype.insert = function (doc) {
+          if (this.fieldName === 'at' && Array.isArray(doc)) nbFills += 1
+          return insert.call(this, doc)
+        }
+        try {
+          await db.loadDatabaseAsync()
+        } finally {
+          Index.prototype.insert = insert
+        }
+        assert.equal(db._unsavedIndexes.size, 0)
+        for (const loaded of [db, await load()]) {
+          assert.deepEqual(loaded._getIndexOptions('at'), { fieldName: 'at', unique: false, sparse: false, ...options })
+          assert.sameDeepMembers(loaded.indexes.at.getAll(), docs)
+        }
+        return nbFills
+      }
+
+      const all = { unique: true, sparse: true, expireAfterSeconds: 3600 }
+      for (const options of [{}, all]) assert.equal(await fills(options, options), 1)
+      assert.equal(await fills({ unique: false, sparse: false }, {}), 1)
+      // The one of the datafile is still needed if the datafile can't be rewritten
+      for (const other of [{ unique: false }, { sparse: false }, { expireAfterSeconds: 3601 }, { expireAfterSeconds: undefined }]) {
+        assert.equal(await fills({ ...all, ...other }, all), 2)
       }
     })
 

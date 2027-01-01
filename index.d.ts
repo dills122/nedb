@@ -123,6 +123,16 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
     projection?: any
   ): Nedb.QueryCursor<Document<T>>;
 
+  update(
+    query: any,
+    updateQuery: any,
+    callback: (
+      err: Error | null,
+      numberOfUpdated: number,
+      affectedDocuments: null,
+      upsert: boolean
+    ) => void
+  ): void;
   update<T extends Schema, O extends Nedb.UpdateOptions>(
     query: any,
     updateQuery: any,
@@ -131,16 +141,6 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
       err: Error | null,
       numberOfUpdated: number,
       affectedDocuments: Nedb.AffectedDocuments<T, O>,
-      upsert: boolean
-    ) => void
-  ): void;
-  update(
-    query: any,
-    updateQuery: any,
-    callback: (
-      err: Error | null,
-      numberOfUpdated: number,
-      affectedDocuments: null,
       upsert: boolean
     ) => void
   ): void;

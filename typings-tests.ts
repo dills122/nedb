@@ -477,6 +477,7 @@ async function testResults () {
   db2.find({}, (err, docs) => { is<typeof docs, Doc[]>(true) })
   db2.find({}, { hello: 1 }, (err, docs) => { is<typeof docs, Doc[]>(true) })
   db2.update({}, { $set: { n: 1 } }, (err, n, docs, upsert) => { is<[typeof n, typeof docs, typeof upsert], [number, null, boolean]>(true) })
+  is<Parameters<Datastore['update']>['length'], 2 | 3 | 4>(true) // TypeScript takes the last overload
 
   // An upsert gives the new document, also without `returnUpdatedDocs`
   const upserted = await db2.updateAsync({}, doc, { upsert: true })
