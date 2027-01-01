@@ -388,13 +388,28 @@ db.removeIndex('somefield', (err: Error | null) => {
 })
 
 db.on('warning', warning => {
-  warning.type // $ExpectType "unhandled-error"
+  warning.type // $ExpectType "unhandled-error" | "index-dropped"
   warning.message // $ExpectType string
   warning.filename // $ExpectType string | null
   warning.operation // $ExpectType string | undefined
+  warning.indexName // $ExpectType string | undefined
   // @ts-expect-error
   warning.notExistingKey // should fail
 })
+const onWarning = (warning: Datastore.Warning) => {
+  if (warning.type === 'index-dropped') console.log(warning.indexName)
+  // @ts-expect-error
+  if (warning.type === 'not-existing-type') console.log('should fail')
+}
+db.addListener('warning', onWarning)
+db.once('warning', onWarning)
+db.once('warning', warning => { warning.message }) // $ExpectType string
+db.prependListener('warning', onWarning)
+db.prependOnceListener('warning', onWarning)
+db.removeListener('warning', onWarning)
+db.off('warning', onWarning)
+// @ts-expect-error
+db.once('warning', (warning: number) => {}) // should fail
 db.addListener('compaction.done', () => {})
 db.on('compaction.done', () => {})
 db.once('compaction.done', () => {})

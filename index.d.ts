@@ -137,13 +137,19 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
   removeAsync(query: any, options: Nedb.RemoveOptions): Promise<number>;
 
   addListener(event: "compaction.done", listener: () => void): this;
+  addListener(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   on(event: "compaction.done", listener: () => void): this;
   on(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   once(event: "compaction.done", listener: () => void): this;
+  once(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   prependListener(event: "compaction.done", listener: () => void): this;
+  prependListener(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   prependOnceListener(event: "compaction.done", listener: () => void): this;
+  prependOnceListener(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   removeListener(event: "compaction.done", listener: () => void): this;
+  removeListener(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   off(event: "compaction.done", listener: () => void): this;
+  off(event: "warning", listener: (warning: Nedb.Warning) => void): this;
   listeners(event: "compaction.done"): Array<() => void>;
   rawListeners(event: "compaction.done"): Array<() => void>;
   listenerCount(type: "compaction.done"): number;
@@ -152,12 +158,14 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 declare namespace Nedb {
   /** A problem that has no callback or promise to go to */
   interface Warning {
-    type: "unhandled-error";
+    type: "unhandled-error" | "index-dropped";
     message: string;
     filename: string | null;
     /** The method which failed */
     operation?: string;
     error?: Error & { errorType?: string; code?: string };
+    /** The index which was dropped */
+    indexName?: string;
   }
 
   interface Cursor<T> extends Promise<Document<T>> {

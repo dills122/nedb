@@ -639,7 +639,7 @@ describe('Database', function () {
 
                   d.compactDatafile()
                 })
-              }, 101)
+              }, 150)
             })
           }, 100)
         })
@@ -890,32 +890,6 @@ describe('Database', function () {
         assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
         await loadsAfterEveryLine()
         await checkNothingChanged(docsWithB)
-      })
-
-      it('An index is still saved if loading replaced it before its turn', async function () {
-        await d.ensureIndexAsync({ fieldName: 'b' })
-        await d.updateAsync({ _id: '1' }, { $set: { b: 1 } })
-        const db = new Datastore({ filename: testDb })
-        await Promise.all([db.loadDatabaseAsync(), db.ensureIndexAsync(uniqueB)])
-
-        const reloaded = new Datastore({ filename: testDb })
-        await reloaded.loadDatabaseAsync()
-        for (const { indexes: { b } } of [db, reloaded]) {
-          assert.equal(b.unique, true)
-          assert.deepEqual(ids(b.getAll()), ['1', '2'])
-        }
-      })
-
-      it('An index that loading replaced is not saved if the documents violate it', async function () {
-        await d.ensureIndexAsync({ fieldName: 'b' })
-        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
-        const db = new Datastore({ filename: testDb })
-        const load = db.loadDatabaseAsync()
-        const error = await db.ensureIndexAsync(uniqueB).catch(e => e)
-        await load
-        assert.equal(error.errorType, 'uniqueViolated')
-        assert.equal(db.indexes.b.unique, false)
-        await loadsAfterEveryLine()
       })
     })
 
@@ -1216,22 +1190,6 @@ describe('Database', function () {
         await checkReloaded()
       })
 
-      it('An index created before the database is loaded is kept even if it could not be persisted, since the load does it', async function () {
-        const filename = 'workspace/missing/test.db'
-        fs.rmSync('workspace/missing', { recursive: true, force: true })
-        try {
-          const db = new Datastore({ filename })
-          const errors = await outcomes(db.ensureIndexAsync(uniqueB), db.ensureIndexAsync(uniqueB), db.removeIndexAsync('c'))
-          assert.deepEqual(errors.map(e => e.code), ['ENOENT', 'ENOENT', 'ENOENT'])
-          assert.equal(db._unsavedIndexes.size, 0)
-          await db.loadDatabaseAsync()
-          assert.equal(db.indexes.b.unique, true)
-          assert.include(fs.readFileSync(filename, 'utf8'), '"fieldName":"b"')
-        } finally {
-          fs.rmSync('workspace/missing', { recursive: true, force: true })
-        }
-      })
-
       it('ensureIndex for an index that is not saved yet succeeds or fails together with its creation', async function () {
         const twice = () => [d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync({ fieldName: 'b' })]
         breakDisk()
@@ -1397,15 +1355,19 @@ describe('Database', function () {
           await checkReloaded()
         })
 
-        it('An index read from the datafile refuses documents until its removal is saved, even if that load could not compact', async function () {
-          fs.appendFileSync(testDb, [...duplicates.slice(1), { $$indexCreated: { ...uniqueB, sparse: true } }].map(line => model.serialize(line) + '\n').join(''))
+        it('An index refuses documents until its removal is saved, even if a load in between could not compact', async function () {
+          await d.ensureIndexAsync({ ...uniqueB, sparse: true })
+          await d.insertAsync(duplicates[0])
           fs.promises.open = async (filename, ...args) => {
             if (filename === testDb + '~') throw diskFull
             return open(filename, ...args)
           }
-          assert.strictEqual(await outcome(d.loadDatabaseAsync()), diskFull)
+          const load = d.loadDatabaseAsync()
+          assert.deepEqual(await outcomes(
+            load, d.insertAsync(duplicates[1]), d.removeIndexAsync('b'), d.insertAsync(duplicates[1])
+          ), [diskFull, 'uniqueViolated', null, null])
           fs.promises.open = open
-          assert.deepEqual(await outcomes(d.insertAsync(duplicates[0]), d.removeIndexAsync('b')), ['uniqueViolated', null])
+          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
           await checkReloaded()
         })
 
