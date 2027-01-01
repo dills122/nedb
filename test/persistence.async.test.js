@@ -1287,6 +1287,7 @@ describe('permissions', function () {
         assert.deepEqual([uid, gid], [0, 5678])
 
         fs.chown = async () => { throw new Error('EPERM') }
+        await writeDatafile(testDb, 0o660) // Not compact anymore, so that loading rewrites it, too
         assert.deepEqual(await loadAndCompact(), [0o600, 0o600])
       } finally {
         fs.chown = chown

@@ -2105,6 +2105,162 @@ describe('Persistence', function () {
     })
   })
 
+  describe('Loading a datafile which is already compact', function () {
+    const { crashSafeWriteFileLinesAsync } = storage
+    const docs = [{ _id: 'k1', a: 1, at: new Date(4e12) }, { _id: 'k2', a: 2 }]
+    const a = { fieldName: 'a', unique: true, sparse: true }
+    const at = { fieldName: 'at', unique: false, sparse: false, expireAfterSeconds: 3600 }
+    const compact = withCheckLine('$$block', [...docs, { $$indexCreated: a }, { $$indexCreated: at }].map(line => model.serialize(line)))
+
+    beforeEach(function () { fs.rmSync(testDb + '~', { force: true }) })
+    afterEach(function () { storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync })
+
+    // Loads the datafile, and tells whether that has replaced it
+    const isRewrittenBy = async (db, contents) => {
+      if (contents !== undefined) fs.writeFileSync(testDb, contents)
+      db.on('warning', () => {})
+      let nbCompactions = 0
+      db.on('compaction.done', () => { nbCompactions += 1 })
+      const { ino } = fs.statSync(testDb, { bigint: true })
+      await db.loadDatabaseAsync()
+      assert.equal(nbCompactions, 1)
+      return fs.statSync(testDb, { bigint: true }).ino !== ino
+    }
+    const open = options => new Datastore({ filename: testDb, ...options })
+
+    it('It stays as it is, and everything works', async function () {
+      assert.isFalse(await isRewrittenBy(open(), ''))
+
+      await d.ensureIndexAsync(a)
+      await d.ensureIndexAsync(at)
+      await d.insertAsync(docs)
+      await d.compactDatafileAsync()
+      assert.equal(fs.readFileSync(testDb, 'utf8'), compact)
+      assert.isFalse(await isRewrittenBy(d))
+
+      const db = open()
+      // What the datafile already has changes nothing
+      await db.ensureIndexAsync(at)
+      await db.ensureIndexAsync({ fieldName: 'a', unique: true, sparse: true })
+      await db.removeIndexAsync('c')
+      assert.isFalse(await isRewrittenBy(db))
+      assert.equal(fs.readFileSync(testDb, 'utf8'), compact)
+      assert.deepEqual(db.getAllData(), docs)
+      assert.deepEqual(['a', 'at'].map(name => db._getIndexOptions(name)), [a, at])
+
+      await db.insertAsync({ _id: 'k3', a: 3 })
+      assert.equal(fs.readFileSync(testDb, 'utf8'), compact + withCheckLine('$$batch', ['{"_id":"k3","a":3}']))
+      const reloaded = open()
+      assert.isTrue(await isRewrittenBy(reloaded))
+      assert.lengthOf(reloaded.getAllData(), 3)
+    })
+
+    it('With more than 1,000 documents, too', async function () {
+      await d.insertAsync(Array.from({ length: 2500 }, (_, _id) => ({ _id })))
+      await d.compactDatafileAsync()
+      const db = open()
+      assert.isFalse(await isRewrittenBy(db))
+      assert.lengthOf(db.getAllData(), 2500)
+    })
+
+    const [line1, line2] = docs.map(doc => model.serialize(doc))
+    for (const [what, contents] of [
+      ['something was saved after the compaction', compact + withCheckLine('$$batch', ['{"_id":"k3"}'])],
+      ['it was written by an older version', `${line1}\n${line2}\n`],
+      ['a line was added which no check line lists', compact + '{"_id":"k3"}\n'],
+      ['the last line feed is missing', compact.slice(0, -1)],
+      ['a document has two lines', withCheckLine('$$block', [line1, line2, line1])],
+      ['a document was removed', withCheckLine('$$block', [line1, '{"$$deleted":true,"_id":"k2"}'])],
+      ['an index has two lines', withCheckLine('$$block', [line1, '{"$$indexCreated":{"fieldName":"a"}}', '{"$$indexCreated":{"fieldName":"a","unique":false,"sparse":false}}'])],
+      ['an index was removed', withCheckLine('$$block', [line1, '{"$$indexRemoved":"a"}'])],
+      ['an index is written in another way', withCheckLine('$$block', [line1, '{"$$indexCreated":{"fieldName":"a"}}'])],
+      ['it has the index of _id', withCheckLine('$$block', [line1, '{"$$indexCreated":{"fieldName":"_id","unique":true,"sparse":false}}'])],
+      ['it has a line which means nothing to NeDB', withCheckLine('$$block', [line1, '{"a":1}'])],
+      ['it has other line ends', compact.replaceAll('\n', '\r\n')],
+      ['it has an empty line', compact + '\n'],
+      ['a line was changed', compact.replace('"a":2', '"a":5')],
+      ['a line is missing', compact.replace(`${line2}\n`, '')],
+      ['a line can\'t be read', withCheckLine('$$block', [line1, ...Array.from({ length: 10 }, (_, _id) => `{"_id":${_id}}`)]).replace(line1, line1.slice(1))],
+      ['it ends with an unfinished save', compact + withCheckLine('$$batch', ['{"_id":"k3"}']).slice(0, -5)],
+      ['loading drops one of its indexes', withCheckLine('$$block', ['{"_id":1,"at":{"$$date":1}}', '{"_id":2,"at":{"$$date":1}}', '{"$$indexCreated":{"fieldName":"at","unique":true,"sparse":true}}'])]
+    ]) {
+      it(`It is rewritten if ${what}`, async function () {
+        const db = open()
+        assert.isTrue(await isRewrittenBy(db, contents))
+        const written = fs.readFileSync(testDb, 'utf8')
+        assert.isFalse(await isRewrittenBy(open()))
+        assert.equal(fs.readFileSync(testDb, 'utf8'), written)
+        assert.match(written, /^{"\$\$block":/)
+      })
+    }
+
+    for (const [what, prepare] of [
+      ['has one more index', db => db.ensureIndexAsync({ fieldName: 'b' })],
+      ['has an index with other options', db => db.ensureIndexAsync({ fieldName: 'a', unique: true })],
+      ['has another expiry', db => db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 7200 })],
+      ['has no expiry', db => db.ensureIndexAsync({ fieldName: 'at' })],
+      ['has one index less', db => db.removeIndexAsync('a')]
+    ]) {
+      it(`It is rewritten if memory ${what}`, async function () {
+        const db = open()
+        await prepare(db)
+        assert.isTrue(await isRewrittenBy(db, compact))
+        const reloaded = open()
+        assert.isFalse(await isRewrittenBy(reloaded))
+        assert.sameDeepMembers(
+          Object.keys(reloaded.indexes).map(name => reloaded._getIndexOptions(name)),
+          Object.keys(db.indexes).map(name => db._getIndexOptions(name))
+        )
+      })
+    }
+
+    it('It is rewritten if memory has an index or an expiry from an earlier load', async function () {
+      const without = (...lines) => withCheckLine('$$block', [line1, line2, ...lines.map(line => JSON.stringify({ $$indexCreated: line }))])
+      for (const isLoaded of [true, false]) {
+        for (const contents of [without(at), without(a, { ...at, expireAfterSeconds: undefined })]) {
+          const db = open()
+          fs.writeFileSync(testDb, compact + '\n')
+          if (!isLoaded) storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+          assert.equal(await db.loadDatabaseAsync().catch(err => err.message), isLoaded ? undefined : 'EIO')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          assert.isTrue(await isRewrittenBy(db, contents))
+          const reloaded = open()
+          await reloaded.loadDatabaseAsync()
+          assert.sameDeepMembers(['a', 'at'].map(name => reloaded._getIndexOptions(name)), [a, at])
+        }
+      }
+    })
+
+    it('It is rewritten if there is a fileMode, which has to be applied', async function () {
+      assert.isTrue(await isRewrittenBy(open({ modes: { fileMode: 0o600 } }), compact))
+      assert.isFalse(await isRewrittenBy(open({ modes: { dirMode: 0o700 } }), compact))
+    })
+
+    it('It is rewritten if an interrupted rewrite has left its file, so that it is never taken for the datafile', async function () {
+      fs.writeFileSync(testDb + '~', '{"_id":"old"}\n')
+      assert.isTrue(await isRewrittenBy(open(), compact))
+      assert.isFalse(fs.existsSync(testDb + '~'))
+    })
+
+    it('With hooks, it is always rewritten, so nothing stays readable once an app encrypts it', async function () {
+      // These hooks can also read what isn't encrypted yet, as an app needs for the first time
+      const encrypt = key => line => `${key}:${Buffer.from(line).toString('base64')}`
+      const decrypt = line => line.startsWith('{') ? line : Buffer.from(line.split(':')[1], 'base64').toString()
+      const hooksWith = key => ({ afterSerialization: encrypt(key), beforeDeserialization: decrypt })
+
+      assert.isTrue(await isRewrittenBy(open(hooksWith('key1')), compact))
+      const contents = fs.readFileSync(testDb, 'utf8')
+      assert.match(contents, /^(key1:[\w+/]+=*\n){5}$/)
+      for (const text of ['k1', '_id', '$$', 'fieldName']) assert.notInclude(contents.replaceAll('key1', ''), text)
+
+      const db = open(hooksWith('key2'))
+      assert.isTrue(await isRewrittenBy(db))
+      assert.match(fs.readFileSync(testDb, 'utf8'), /^(key2:[\w+/]+=*\n){5}$/)
+      assert.deepEqual(db.getAllData(), docs)
+      assert.isTrue(await isRewrittenBy(open(hooksWith('key2'))))
+    })
+  })
+
   describe('Flushing to storage', function () {
     const { open } = fs.promises
     afterEach(() => { fs.promises.open = open })
@@ -3713,6 +3869,7 @@ describe('Persistence', function () {
           const db = open()
           await db.ensureIndexAsync(options)
           if (i === 2) { // A load that fails does not make it forget the index
+            fs.appendFileSync(testDb, '\n') // Otherwise nothing would have to be rewritten
             storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
             await assertRejects(db.loadDatabaseAsync(), 'EIO')
             storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
