@@ -3,6 +3,7 @@ const testDb = 'workspace/test.db'
 const { promises: fs } = require('fs')
 const path = require('path')
 const assert = require('assert').strict
+const sinon = require('sinon')
 const { exists } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
@@ -393,23 +394,46 @@ describe('Persistence async', function () {
     })
   })
 
-  it('setAutocompaction works if passed a number castable to a number below 5000ms', async () => {
-    let i = 0
-    const backup = d.compactDatafile
-    d.compactDatafile = () => {
-      backup.call(d)
-      i++
-    }
-    try {
+  describe('Autocompaction', () => {
+    let clock
+    let compactions
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+      compactions = 0
+      const compactDatafile = d.compactDatafile
+      d.compactDatafile = () => {
+        compactDatafile.call(d)
+        compactions++
+      }
+    })
+
+    afterEach(() => clock.restore())
+
+    it('setAutocompaction works if passed a number castable to a number below 5000ms', async () => {
       d.setAutocompactionInterval('0') // it should set the actual interval to 5000
-      await wait(6000)
-      assert.ok(i < 3)
-      assert.ok(i >= 1)
-    } finally {
-      d.compactDatafile = backup
+      clock.tick(4999)
+      assert.equal(compactions, 0)
+      const done = once(d, 'compaction.done')
+      clock.tick(1)
+      assert.equal(compactions, 1)
+      await done
       d.stopAutocompaction()
       assert.equal(d._autocompactionIntervalId, null)
-    }
+      clock.tick(20000)
+      assert.equal(compactions, 1)
+    })
+
+    it('A second interval ends the first one', async () => {
+      d.setAutocompactionInterval(5000)
+      d.setAutocompactionInterval(7000)
+      clock.tick(6999)
+      assert.equal(compactions, 0)
+      const done = once(d, 'compaction.done')
+      clock.tick(1)
+      assert.equal(compactions, 1)
+      await done
+    })
   })
 
   describe('Serialization hooks', async () => {

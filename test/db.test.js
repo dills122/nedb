@@ -2886,6 +2886,7 @@ describe('Database', function () {
     })
 
     it('Works with more documents than a function accepts as arguments', async function () {
+      this.timeout(60000) // It computes for more than a second, and longer on a busy machine
       const db = new Datastore()
       await db.insertAsync(Array.from({ length: 200000 }, (_, n) => ({ n })))
       assert.equal(await db.removeAsync({ n: 5 }, {}), 1)

@@ -1558,6 +1558,30 @@ describe('Persistence', function () {
 
     const folder = { filename: 'x', isDir: true }
 
+    it('The folder is also flushed after a rewrite has replaced the datafile', async function () {
+      const { rename } = fs.promises
+      const calls = []
+      fs.promises.open = async (name, ...args) => {
+        const handle = await open(name, ...args)
+        const sync = handle.sync.bind(handle)
+        handle.sync = () => {
+          calls.push(`flush ${name}`)
+          return sync()
+        }
+        return handle
+      }
+      fs.promises.rename = (...args) => {
+        calls.push('rename')
+        return rename(...args)
+      }
+      try {
+        await storage.crashSafeWriteFileLinesAsync(testDb, ['a'])
+      } finally {
+        fs.promises.rename = rename
+      }
+      assert.deepEqual(calls, ['flush workspace', `flush ${testDb}`, `flush ${testDb}~`, 'rename', 'flush workspace'])
+    })
+
     it('A folder that can\'t be opened for flushing is ignored', async function () {
       fs.promises.open = failWith('EISDIR')
       await storage.flushToStorageAsync(folder)

@@ -432,8 +432,8 @@ describe('Database async', function () {
       const docs2 = await d.findAsync({})
       assert.equal(docs2.length, 2)
 
-      docs2[0].hello.should.not.equal('world1')
-      docs2[1].hello.should.not.equal('world1')
+      assert.notEqual(docs2[0].hello, 'world1')
+      assert.notEqual(docs2[1].hello, 'world1')
     })
   }) // ==== End of '#getCandidates' ==== //
 
