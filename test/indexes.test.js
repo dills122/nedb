@@ -1,5 +1,6 @@
 /* eslint-env mocha */
 const Index = require('../lib/indexes')
+const model = require('../lib/model')
 const chai = require('chai')
 
 const { assert } = chai
@@ -758,6 +759,116 @@ describe('Indexes', function () {
 
       idx.remove([onlyFirst, onlySecond])
       idx.getAll().should.deep.equal([])
+    })
+  })
+
+  describe('Entries with several documents or several equal values', function () {
+    // Objects compare by their values only, so each of these has the same key
+    const twice = () => ({ _id: 'dup', a: [{ b: 1 }, { c: 1 }] })
+    const other = { _id: 'other', a: { b: 1 } }
+
+    it('Removing a document does not remove another one with an equal key', function () {
+      const idx = new Index({ fieldName: 'a' })
+      const dup = twice()
+      idx.insert([dup, other])
+
+      idx.remove(dup)
+
+      idx.getMatching([{ b: 1 }]).should.deep.equal([other])
+      idx.getAll().should.deep.equal([other])
+    })
+
+    it('Removing a document which is not in the index leaves it unchanged', function () {
+      const idx = new Index({ fieldName: 'a' })
+      idx.insert(other)
+
+      idx.remove({ a: { b: 1 } })
+      idx.remove({ a: [{ b: 1 }] })
+
+      idx.getAll().should.deep.equal([other])
+    })
+
+    it('Leaves no empty entry behind after removing the only document of a repeated value', function () {
+      const idx = new Index({ fieldName: 'a' })
+      const dup = twice()
+      idx.insert(dup)
+
+      idx.remove(dup)
+
+      idx.tree.getNumberOfKeys().should.equal(0)
+    })
+
+    it('Updating a document does not remove another one with an equal key', function () {
+      const idx = new Index({ fieldName: 'a' })
+      const dup = twice()
+      const updated = { _id: 'dup', a: 5 }
+      idx.insert([dup, other])
+
+      idx.update(dup, updated)
+
+      idx.getMatching([{ b: 1 }]).should.deep.equal([other])
+      idx.getMatching(5).should.deep.equal([updated])
+    })
+
+    it('A failed insert does not remove another document', function () {
+      const idx = new Index({ fieldName: 'a', unique: true })
+      const first = { a: { b: 2 } }
+      idx.insert(first)
+
+      assert.throws(() => idx.insert(twice()), /unique constraint/)
+
+      idx.getAll().should.deep.equal([first])
+    })
+
+    it('Holds exactly the expected documents after many inserts, updates and removes', function () {
+      const values = [undefined, null, 1, 2, '1', new Date(0), {}, { b: 1 }, { c: 1 }, [], [1, 1, 2], [{ b: 1 }, { b: 1 }], [{ c: 1 }, 2], [[1], [1]]]
+      const indexes = [
+        new Index({ fieldName: 'a', sparse: true }),
+        new Index({ fieldName: 'a,b' }),
+        new Index({ fieldName: 'b' })
+      ]
+      const docs = []
+      let seed = 1
+      const random = n => {
+        seed = (seed * 48271) % 2147483647
+        return seed % n
+      }
+      const createDoc = () => ({ a: values[random(values.length)], b: values[random(values.length)] })
+      const keysOf = (index, doc) => {
+        const key = model.getDotValues(doc, index.fieldName.split(','))
+        if (index.sparse && key === undefined) return []
+        return Array.isArray(key) ? key : [key]
+      }
+
+      for (let step = 0; step < 600; step += 1) {
+        const action = docs.length === 0 ? 0 : random(3)
+        if (action === 0) {
+          const doc = createDoc()
+          indexes.forEach(index => index.insert(doc))
+          docs.push(doc)
+        } else {
+          const position = random(docs.length)
+          const doc = docs[position]
+          if (action === 1) {
+            const newDoc = createDoc()
+            indexes.forEach(index => index.update(doc, newDoc))
+            docs[position] = newDoc
+          } else {
+            indexes.forEach(index => index.remove(doc))
+            docs.splice(position, 1)
+          }
+        }
+
+        for (const index of indexes) {
+          const expected = docs.filter(doc => keysOf(index, doc).length > 0)
+          const actual = new Set(index.getAll())
+          assert.strictEqual(actual.size, expected.length, `${index.fieldName} at step ${step}`)
+          for (const doc of expected) {
+            assert.isTrue(actual.has(doc), `${index.fieldName} at step ${step}`)
+            for (const key of keysOf(index, doc)) assert.include(index.tree.search(key), doc, `${index.fieldName} at step ${step}`)
+          }
+        }
+      }
     })
   })
 
