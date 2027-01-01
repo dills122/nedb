@@ -26,19 +26,13 @@ describe('Lines', function () {
     assert.deepEqual(await read(['ab\nc', 'd']), [['ab', false], ['cd', true]])
   })
 
-  it('Ignores a byte order mark at the start', async () => {
-    assert.deepEqual(await read(['\uFEFFab\n']), [['ab', false]])
-    assert.deepEqual(await read(['', '\uFEFF', 'ab\n']), [['ab', false]])
-  })
-
-  it('Keeps the same character anywhere else', async () => {
-    assert.deepEqual(await read(['ab\n', '\uFEFFcd\uFEFF\n']), [['ab', false], ['\uFEFFcd\uFEFF', false]])
+  it('Keeps a byte order mark, since only the reader of the line can tell who wrote it', async () => {
+    assert.deepEqual(await read(['\uFEFFab\n\uFEFFcd\n']), [['\uFEFFab', false], ['\uFEFFcd', false]])
   })
 
   it('Yields nothing without text', async () => {
     assert.deepEqual(await read([]), [])
-    assert.deepEqual(await read(['']), [])
-    assert.deepEqual(await read(['\uFEFF']), [])
+    assert.deepEqual(await read(['', '']), [])
   })
 
   it('Accepts an async iterable, and only reads the next chunk when asked to', async () => {

@@ -527,7 +527,9 @@ describe('Persistence', function () {
 
     for (const [name, loadText] of [['a stream', load], ['one string', loadAsString]]) {
       it(`Refuses a file that can't be a datafile and leaves it untouched, read as ${name}`, async function () {
-        for (const text of ['not a datafile', '\uFEFFnot a datafile', '\n\r\nnot a datafile']) {
+        // JSON escapes \r, so a crash can't explain it. It's the line end of old Macs
+        const oldMac = makeDocs(20).map(doc => model.serialize(doc)).join('\r')
+        for (const text of ['not a datafile', '\uFEFFnot a datafile', '\n\r\nnot a datafile', oldMac, oldMac + '\r', '\uFEFF' + oldMac]) {
           const error = await loadText(text).catch(err => err)
           assert.instanceOf(error, Error)
           assert.match(error.message, /^100% of the data file is corrupt/)
@@ -538,7 +540,9 @@ describe('Persistence', function () {
 
       it(`Opens what a crash can leave behind, read as ${name}`, async function () {
         const options = { corruptAlertThreshold: 0 }
-        assert.deepEqual((await loadText('{"_id":"a","x', options)).getAllData(), [])
+        for (const text of ['{"_id":"a","x', '{"_id":"a","x\r', '\uFEFF{"_id":"a","x']) {
+          assert.deepEqual((await loadText(text, options)).getAllData(), [])
+        }
         assert.deepEqual((await loadText('\0'.repeat(100), options)).getAllData(), [])
         assert.sameDeepMembers((await loadText(toLines(makeDocs(5)) + '\0'.repeat(100), options)).getAllData(), makeDocs(5))
 
@@ -556,9 +560,16 @@ describe('Persistence', function () {
       const db = await load(text, { corruptAlertThreshold: 0 })
       assert.sameDeepMembers(db.getAllData(), makeDocs(20))
 
-      // Editors also leave blank lines at the end
-      const db2 = await load(text + '\r\n\r\n', { corruptAlertThreshold: 0 })
-      assert.sameDeepMembers(db2.getAllData(), makeDocs(20))
+      // Editors also leave blank lines
+      for (const blanks of [text + '\r\n\r\n', '\uFEFF\r\n' + text.slice(1), '\uFEFF\n' + text.slice(1)]) {
+        const db2 = await load(blanks, { corruptAlertThreshold: 0 })
+        assert.sameDeepMembers(db2.getAllData(), makeDocs(20))
+      }
+      assert.deepEqual((await load('\uFEFF', { corruptAlertThreshold: 0 })).getAllData(), [])
+
+      // Two such files joined
+      const db3 = await load(text + '\uFEFF' + toLines([{ _id: 21 }]), { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db3.getAllData(), [...makeDocs(20), { _id: 21 }])
     })
 
     it('Documents are not lost or merged on reload whatever the type of their _id', async function () {
@@ -638,24 +649,45 @@ describe('Persistence', function () {
         assert.sameDeepMembers(db.getAllData(), [{ _id: 1, v: 'new' }, { _id: 2 }])
       })
 
-      it('A datafile saved by a Windows editor is loaded', async function () {
-        const text = '\uFEFF' + toHookedLines(makeDocs(20)).replace(/\n/g, '\r\n') + '\r\n'
-        for (const beforeDeserialization of [bd, async s => bd(s)]) {
-          const db = await load(text, { afterSerialization: as, beforeDeserialization, corruptAlertThreshold: 0 })
-          assert.sameDeepMembers(db.getAllData(), makeDocs(20))
+      it('Documents are kept if the hook returns a byte order mark at the start of a line', async function () {
+        const xor = s => Array.from(s, c => String.fromCharCode(c.charCodeAt(0) ^ '{'.charCodeAt(0) ^ 0xFEFF)).join('')
+        const options = { filename: testDb, afterSerialization: xor, beforeDeserialization: xor }
+
+        const db = await load('', options)
+        await db.insertAsync(makeDocs(20))
+        assert.equal(fs.readFileSync(testDb, 'utf8')[0], '\uFEFF')
+
+        for (let i = 0; i < 2; i++) {
+          const reloaded = new Datastore(options)
+          await reloaded.loadDatabaseAsync()
+          assert.sameDeepMembers(reloaded.getAllData(), makeDocs(20))
         }
       })
 
-      it('A hook can return a carriage return at the end of a line', async function () {
-        const db = await load(toLines(makeDocs(2)).replace(/\n/g, '!\r\n'), {
-          afterSerialization: s => s + '!\r',
-          beforeDeserialization: s => {
-            if (!s.endsWith('!\r')) throw new Error('Incomplete line')
-            return s.slice(0, -2)
-          },
-          corruptAlertThreshold: 0
-        })
-        assert.sameDeepMembers(db.getAllData(), makeDocs(2))
+      it('A byte order mark and carriage returns are accepted, whether the hook or an editor added them', async function () {
+        const refusals = {
+          throws: () => { throw new Error('Not written by the other hook') },
+          rejects: async () => { throw new Error('Not written by the other hook') },
+          'returns null': () => null
+        }
+        for (const hookMark of ['', '\uFEFF']) {
+          for (const hookReturn of ['', '\r']) {
+            for (const editorMark of ['', '\uFEFF']) {
+              for (const editorReturn of ['', '\r']) {
+                for (const [name, refuse] of Object.entries(refusals)) {
+                  const [start, end] = [hookMark + '<', '>' + hookReturn]
+                  const lines = makeDocs(20).map(doc => start + model.serialize(doc) + end + editorReturn + '\n')
+                  const db = await load(editorMark + lines.join(''), {
+                    afterSerialization: s => start + s + end,
+                    beforeDeserialization: s => s.startsWith(start) && s.endsWith(end) ? s.slice(start.length, -end.length) : refuse(),
+                    corruptAlertThreshold: 0
+                  })
+                  assert.sameDeepMembers(db.getAllData(), makeDocs(20), JSON.stringify({ hookMark, hookReturn, editorMark, editorReturn, name }))
+                }
+              }
+            }
+          }
+        }
       })
 
       it('A line whose hook throws or rejects is corrupt', async function () {
