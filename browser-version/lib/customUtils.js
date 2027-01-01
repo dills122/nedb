@@ -117,5 +117,23 @@ const crc32 = (text, start = 0) => {
   return ~crc >>> 0
 }
 
+/**
+ * Shim for {@link module:customUtilsNode.encodeLine}, lines stay text.
+ * @param {string} line
+ * @return {string}
+ * @alias module:customUtilsBrowser.encodeLine
+ */
+const encodeLine = line => line
+
+/**
+ * Put a line feed between lines.
+ * @param {string[]} lines
+ * @return {string}
+ * @alias module:customUtilsBrowser.joinLines
+ */
+const joinLines = lines => lines.join('\n')
+
 module.exports.uid = uid
 module.exports.crc32 = crc32
+module.exports.encodeLine = encodeLine
+module.exports.joinLines = joinLines

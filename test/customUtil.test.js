@@ -23,7 +23,7 @@ describe('customUtils', function () {
     })
   })
 
-  for (const [name, { crc32 }] of [['Node.js', customUtils], ['browser', browserCustomUtils]]) {
+  for (const [name, { crc32, encodeLine, joinLines }] of [['Node.js', customUtils], ['browser', browserCustomUtils]]) {
     describe(`crc32, ${name} version`, function () {
       it('Gives the CRC-32 of the text as UTF-8, where half a surrogate pair is written as U+FFFD', function () {
         assert.equal(crc32('123456789'), 0xcbf43926)
@@ -40,6 +40,15 @@ describe('customUtils', function () {
         assert.equal(crc32('', crc32('abc')), crc32('abc'))
         assert.equal(crc32('😀b', crc32('aé')), zlib.crc32('aé😀b'))
       })
+    })
+
+    it(`encodeLine and joinLines keep the bytes of short and long lines, ${name} version`, function () {
+      const [short, long] = ['é😀', '€'.repeat(1000)]
+      for (const lines of [[], [''], ['', ''], [short, ''], [long], ['', long, ''], [short, short, long, long, short, '', long]]) {
+        const encoded = lines.map(encodeLine)
+        assert.deepEqual(encoded.map(line => `${line}`), lines)
+        assert.equal(`${joinLines(encoded)}`, lines.join('\n'))
+      }
     })
   }
 })

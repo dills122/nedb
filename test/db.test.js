@@ -1242,9 +1242,9 @@ describe('Database', function () {
         it('Indexes can change while a compaction runs', async function () {
           await d.ensureIndexAsync({ fieldName: 'c' })
           let changes
-          fs.promises.open = async (filename, ...args) => {
-            // The new content has been written, and doesn't replace the datafile yet
-            if (filename === testDb + '~') {
+          fs.promises.open = async (filename, flags, ...args) => {
+            // To flush it: the new content has been written, and doesn't replace the datafile yet
+            if (filename === testDb + '~' && flags === 'r+') {
               changes = outcomes(
                 d.removeIndexAsync('a'),
                 d.insertAsync({ _id: '3', a: 1 }),
@@ -1252,7 +1252,7 @@ describe('Database', function () {
                 d.ensureIndexAsync({ ...uniqueB, sparse: true })
               )
             }
-            return open(filename, ...args)
+            return open(filename, flags, ...args)
           }
           await d.compactDatafileAsync()
           assert.deepEqual(await changes, [null, null, null, null])
