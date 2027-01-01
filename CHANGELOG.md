@@ -19,8 +19,7 @@ Calls:
 - `new Datastore('path/to/datafile')`, and `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
   `db.persistence` are deprecated. They still work, but print a warning, once. Use `{ filename: 'path/to/datafile' }`, and the
   functions of the datastore itself.
-- `setAutocompactionInterval` throws an error if the interval is missing or isn't a number. Before, a missing one meant 5
-  seconds.
+- `setAutocompactionInterval` throws an error if you leave out the interval. Before, that meant 5 seconds.
 - The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
 - Some error messages have other words. `errorType` is the same.
 
@@ -68,8 +67,8 @@ Code which goes deeper:
 - `compactDatafile`, which takes a callback, `setAutocompactionInterval` and `stopAutocompaction` are functions of the
   datastore now.
 - The event `warning` for problems which have no callback to go to.
-- Serialization hooks can return a promise, for example to use `crypto.subtle`. `testSerializationHooks: false` switches off
-  their check.
+- Serialization hooks can return a promise, for example to use `crypto.subtle`. In browsers, it must not wait for another
+  datastore with the same `filename`. `testSerializationHooks: false` switches off their check.
 - The option `modes` sets the permissions of the datafile and its folder.
 - Datafiles larger than 512 MB can be loaded.
 - `autoloadPromise`, to wait for a datastore with `autoload`.
@@ -84,7 +83,8 @@ Documents which were lost or hidden:
 - If looking for the datafile failed, for example because of an I/O error, loading replaced it with an empty one. Now loading
   fails.
 - Loading emptied a file which isn't a datafile, if it has a single line, or lines of JSON. Now loading fails in most cases, and
-  the file stays as it is. The README lists the others in "What can still be lost".
+  the file stays as it is. Some are still emptied: any file with `corruptAlertThreshold: 1`, and a file with a single line and no
+  line break at its end, if there are serialization hooks, or if it starts with `{` or a NUL byte and isn't JSON.
 - The first document was lost if the datafile starts with a byte order mark, as some editors on Windows add it.
 - A document was lost if `afterSerialization` returned a line break. Now the save fails.
 - After a document was removed or updated, a search using an index could miss another one, if the first one had two equal

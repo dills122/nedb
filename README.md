@@ -125,8 +125,8 @@ Loading creates the datafile, and its folder, if they don't exist. **Don't forge
 to load:** until that has succeeded, all calls which search or change documents
 wait.
 
-- **Only open a datafile once at a time.** Every datastore has its own copy of the
-  documents, so two datastores for one file, also in two programs, can delete what
+- **Only use one datastore for each `filename` at a time.** Every datastore has its
+  own copy of the documents, so two of them, also in two programs, can delete what
   the other one saved. Only in browsers,
   [several tabs](#using-the-same-datastore-in-several-tabs) can share one.
 - If loading fails, these calls keep waiting, and run after the next load which
@@ -135,8 +135,7 @@ wait.
   Catching `db.autoloadPromise` doesn't prevent that.
 - You can load again at any time, to read a datafile which was changed by
   something else. If the file can't be read, is damaged, or violates a unique
-  index, your datastore stays as it was. If only rewriting the file at the end
-  fails, you get the error, and the datastore holds what was read.
+  index, your datastore stays as it was.
 
 If you need several collections, create one datastore for each of them:
 
@@ -183,8 +182,7 @@ fs.existsSync('path/to/datafile') // false
 ```
 
 It is best to create a new datastore after that. If you keep using the old one,
-load it again first, even if it is in memory only. Indexes which you create or
-remove after dropping count for that next load.
+load it again first, even if it is in memory only.
 
 ### Persistence
 
@@ -213,46 +211,33 @@ there.
 
 If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
-from the datafile again. This is the same for `insert`, `update`, `remove`,
-`ensureIndex` and `removeIndex`.
+from the datafile again. Searching still works then.
 
-Searching still works then. That includes documents which have expired (see
-`expireAfterSeconds` in [Indexing](#indexing)) and can't be removed from the
-datafile: they are left out of the results, and a later search tries again to
-remove them.
-
-If your program stops in the middle of a save, the next load ignores a line which
-was only partly written. If that save was for several documents, the ones whose
-lines were complete are in the datastore, and the others aren't.
+If your program stops in the middle of a save, the next load ignores what was only
+partly written. If you were saving several documents at once, some of them can be
+there, and others not.
 
 #### What can still be lost
 
 - **Saves which the operating system hasn't written to the disk yet.** NeDB
   reports success as soon as the system has the data. That is enough if only your
   program crashes. But if the power fails, or the whole system crashes, the last
-  saves can be gone. The system decides when it writes them. With the default
-  settings of Linux, that is after about 30 seconds.
+  saves can be gone. With its default settings, Linux writes them after about 30
+  seconds.
 - **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
   them out without a warning, and removes them from the datafile.
-- **Files which aren't datafiles.** NeDB refuses to load most of them, but some are
-  emptied: any file with `corruptAlertThreshold: 1`, and a file with a single line
-  and no line break at its end, if you use serialization hooks or if the line
-  starts with `{` and isn't JSON.
+- **Files which aren't datafiles.** Loading rewrites the file, so make sure that
+  `filename` is a datafile. NeDB refuses most other files, but not all.
 - **What another program changes while your datastore is open.** NeDB doesn't
-  notice it, and the next compaction replaces the file with what your datastore
-  knows. If the other program has only written a part of a line, your next save is
-  added to that line. NeDB reports success, but your save is lost with that line,
-  or a small datafile can't be loaded anymore. So call `loadDatabaseAsync` after
-  such a change, before you save anything.
+  notice it. The next compaction overwrites it, and your next save can be lost,
+  too. So call `loadDatabaseAsync` after such a change, before you save anything.
 
 #### Permissions of the datafile
 
-When NeDB rewrites an existing datafile, it keeps the permissions of the file. It
-also keeps the owner and the group, if it is allowed to. If it can't keep the
-group, the new group only gets the permissions which everyone has.
-
-A new datafile gets the permissions `0o644`, and a new folder `0o755`, less what
-the umask of your program removes. You can choose others:
+Without `modes`, a new datafile gets the permissions `0o644`, and a new folder
+`0o755`, less what the umask of your program removes. An existing datafile keeps
+its permissions, and its owner and group if NeDB is allowed to keep them. You can
+choose other permissions:
 
 ```js
 const db = new Datastore({
@@ -262,9 +247,8 @@ const db = new Datastore({
 ```
 
 Both are optional, and the umask applies to them, too. `fileMode` is used every
-time the file is rewritten, which then belongs to the user who runs your program.
-`dirMode` is only for folders which NeDB creates. On Windows, `modes` doesn't
-work.
+time the file is rewritten, and `dirMode` only for folders which NeDB creates. On
+Windows, `modes` doesn't work.
 
 #### Serialization hooks
 
@@ -282,13 +266,10 @@ const db = new Datastore({
 
 - You always need both, and each has to undo the other. They can return a
   promise.
-- `afterSerialization` must not return a line break (`\n`). Such a save fails, and
-  nothing is written.
-- The first load tests them with random strings of 1 to 29 characters, before it
-  touches the datafile. If you don't get the same string back, or if a hook fails,
-  loading fails with an error. `testSerializationHooks: false` switches this test
-  off.
-- A datastore in memory only doesn't use them.
+- `afterSerialization` must not return a line break (`\n`), or the save fails.
+- The first load tests them with random strings, before it touches the datafile.
+  If the same string doesn't come back, loading fails.
+  `testSerializationHooks: false` switches this test off.
 
 ### Warnings
 
@@ -323,9 +304,8 @@ A document is an object. Its fields can hold strings, numbers, booleans, dates,
   can't be changed later.
 - Field names can't start with `$`, and can't contain a `.`.
 - A field which is `undefined` isn't saved. MongoDB would make it `null`.
-- `NaN`, `Infinity`, and dates which are invalid can't be saved as they are. They
-  become `null` in the datafile, so they are `null` after loading. The same is
-  true for `undefined` in an array.
+- `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null` in
+  the datafile, so they are `null` after loading.
 
 ```js
 const doc = {
@@ -746,26 +726,24 @@ Good to know:
 - **Which searches are faster:** the ones for a string, number, boolean, date or
   `null` in the indexed field, and the ones with `$in`, `$lt`, `$lte`, `$gt` and
   `$gte`. Inside of `$or`, `$and` and `$not`, indexes aren't used.
-- **Which index is used:** only one for each search. If the query has a value for
-  several indexed fields, it is the one of the first field. Without such a field,
-  it is an index over several fields, if the query has a value for each of them.
-  `$in` comes after that, and then `$lt` and the others.
+- **Which index is used:** only one for each search. If your query has values for
+  several fields with their own index, it is the one of the first such field in
+  your query. An index over several fields is only used if there is no such field.
 - **What to index:** fields which hold simple values, or arrays of them. An array
   is found by each of its elements, and with `unique`, no other document can have
-  any of them. Don't use `unique` for fields which hold objects: the names of
-  their fields don't count, so `{ a: 1 }` and `{ b: 1 }` are the same. Don't use it
-  for fields which can hold `Infinity` either: it is saved as `null`, and next to
-  another `null`, the datafile can't be loaded anymore.
+  any of them.
+- **Don't use `unique`** for fields which can hold `Infinity`. It is saved as
+  `null`, and next to another `null`, the datafile can't be loaded anymore. Don't
+  use it for fields which hold objects either: the names of their fields don't
+  count, so `{ a: 1 }` and `{ b: 1 }` are the same.
 - **Indexes are saved** in the datafile, and are there again after loading. You
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
   remove it and create it again.
-- **You can create and remove indexes before loading.** Then nothing is written
-  until you load, and loading saves the changes. If the datafile already has the
-  index, the options of your call replace its options, and the ones which you leave
-  out are off. If its documents violate a new unique index, loading fails. Only if
-  the index is also sparse, and they share a date or an empty object, the index is
-  left out instead, with the [warning](#warnings) `index-dropped`.
+- **You can create and remove indexes before loading.** Loading then saves the
+  changes. If the datafile already has the index, your options replace all of its
+  options. If the documents violate a new unique index, loading fails, or leaves
+  out the index with a [warning](#warnings).
 
 #### Documents which expire
 
@@ -834,14 +812,10 @@ Each tab still works with its own copy of the documents:
 - If two tabs update the same document, the last one wins, for the whole document.
 - **Don't use `compactDatafileAsync` or `setAutocompactionInterval`.** A
   compaction only writes what its own tab knows. So it deletes what the other tabs
-  saved in the meantime, and it can bring back documents which another tab removed
-  or dropped. Call `loadDatabaseAsync` instead. It compacts as well, and includes
-  the changes of the other tabs.
-- A unique index only looks at the documents of its own tab. If two tabs save the
-  same value, loading fails from then on. Only use unique indexes if a single tab
-  saves documents, or if the same value can't come from two tabs.
-- A serialization hook must not wait until another datastore with the same
-  `filename` has saved something. Both would wait forever.
+  saved in the meantime, and brings back what they removed. Call
+  `loadDatabaseAsync` instead, which compacts as well, and includes their changes.
+- **Only use unique indexes if two tabs can't save the same value.** Each tab only
+  checks its own copy, so both saves would succeed, and loading fails from then on.
 
 #### Bundling it yourself
 
@@ -854,9 +828,6 @@ Metro uses the `react-native` field of `package.json`. The documents are then
 saved with
 [@react-native-async-storage/async-storage](https://github.com/react-native-async-storage/async-storage),
 which you have to install yourself. You don't need any polyfills.
-
-Only use one datastore for each `filename` in your app. Two of them would
-overwrite what the other one saved.
 
 We only test this with a small replacement for AsyncStorage, not in a real app.
 
@@ -896,8 +867,8 @@ to matter to you. If you use an older version, also see
   `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
   `db.persistence`. They still work, but print a warning. Use `new Datastore({
   filename: 'path/to/datafile' })`, and call these functions on the datastore
-  itself. `setAutocompactionInterval` now throws an error if you don't give it a
-  number.
+  itself. `setAutocompactionInterval` now throws an error if you leave out the
+  interval.
 - **The option `nodeWebkitAppName` is gone.** It isn't even looked at, so your
   app would start with a new, empty datafile. Give the full path as `filename`:
   the file is in the folder `nedb-data` in the data folder of your app, which is
@@ -907,23 +878,17 @@ to matter to you. If you use an older version, also see
 
 #### Indexes
 
-- **The names of indexed fields can't contain a comma,** because a comma now
-  separates the fields of an index over several fields. If your datafile has such
-  an index, and a document has a field with this name, loading drops the index and
-  reports it with the warning `index-dropped`. Your documents don't change, and
-  searching still works, only slower.
-- **`ensureIndex` and `removeIndex` don't write anything before you load.** They
-  call back right away, and loading saves the changes.
-- **A list given to `removeIndex`** now means an index over several fields, in any
-  order. Before, `ensureIndex` and `removeIndex` took a list for the path to one
-  field, so `['a', 'b']` was the same as `'a.b'`. An index which was created like
-  that is loaded as `a.b`. But if version 2 has compacted the datafile since, it
-  looks like an index over the two fields `a` and `b`, and is loaded as one.
+- **The names of indexed fields can't contain a comma.** Loading drops the index
+  of such a field, with the [warning](#warnings) `index-dropped`. Your documents
+  don't change, and searching still works, only slower.
+- **A list of fields** now means an index over several fields. Before,
+  `['a', 'b']` was the path `'a.b'`, so write that in `ensureIndex` and
+  `removeIndex` if you used a list.
+- **`ensureIndex` and `removeIndex` don't write anything before you load.** Loading
+  saves the changes.
+- **They never call back before they return.** Before, they sometimes did.
 - **A removed index can still refuse an insert** which you called right before
   `removeIndex`, without waiting for it.
-- **`ensureIndex` and `removeIndex` never call back before they return.** Before,
-  they did so in a datastore which is in memory only. With a datafile,
-  `ensureIndex` did if the index existed or the call failed.
 
 #### Documents
 
@@ -936,21 +901,18 @@ to matter to you. If you use an older version, also see
 
 #### Files
 
-- **Fewer damaged lines are accepted.** 1 of 9 lines, or 2 of 19, were within the
-  limit of 10% before. Now they are above it, and loading fails. Lines of JSON
-  which aren't from NeDB now count as damaged, too. To load such a datafile without
-  these lines, set `corruptAlertThreshold` a little higher once, such as to `0.12`.
-- **Serialization hooks are checked when you load.** Before, the constructor did
-  that, and threw the error. Now `loadDatabase` gives you the error. Hooks can
-  return promises, and a datastore in memory only doesn't check them. If a hook
-  returns a line break, the save fails. Before, that document was lost.
+- **Fewer damaged lines are accepted.** 1 of 9 lines was within the limit of 10%
+  before. Now it is above it, and loading fails. Lines of JSON which aren't from
+  NeDB count as damaged, too. To load such a datafile without these lines, set
+  `corruptAlertThreshold` a little higher once, such as to `0.12`.
+- **Serialization hooks are checked when you load.** So `loadDatabase` gives you
+  the error. Before, the constructor threw it.
 - **The datafile keeps its permissions.** Before, loading and compacting made it
-  readable for everyone, unless your umask prevented that. A new datafile now gets
-  `0o644` and a new folder `0o755`, less the umask, where it was `0o666` and
-  `0o777` before. See [Permissions of the datafile](#permissions-of-the-datafile).
+  readable for everyone, unless your umask prevented that. The ones of a new
+  datafile are stricter than before, see
+  [Permissions of the datafile](#permissions-of-the-datafile).
 - **If loading again fails, your datastore keeps its documents.** Before, it was
-  empty after that. If only rewriting the datafile at the end fails, it holds what
-  was read, and you get the error.
+  empty after that.
 
 #### Code which goes deeper
 
@@ -976,16 +938,21 @@ to matter to you. If you use an older version, also see
 
 ### Going back
 
-Version 2.1.0 opens the datafiles of version 3. It only has problems with an index
-over several fields, which it takes for an index on one field. If that index is
-unique, it can't open the datafile, or it lets in documents which version 3 refuses
-to load. So remove such indexes with `removeIndex` before you go back.
+Version 2.1.0 opens the datafiles of version 3. But before you go back, remove your
+indexes over several fields with `removeIndex`. It would take each of them for an
+index on one field, and if that is unique, loading can fail.
 
-@seald-io/nedb 4.1.2 opens them as well, but deletes some documents without an
-error: the ones whose `_id` is `0`, `''`, `false` or `null`. Without serialization
-hooks, it also deletes the ones which contain the characters U+2028, U+2029 or
-U+0085. If that is more than about 5% of all documents, it refuses to open the
-datafile instead. It also forgets `expireAfterSeconds` when it loads.
+@seald-io/nedb 4.1.2 opens them as well, but deletes some documents when it loads,
+without an error:
+
+- **Certain `_id`s, however many there are:** it deletes the documents whose `_id`
+  is `0`, `''`, `false` or `null`. If several `_id`s are the same as text, such as
+  `1` and `'1'`, it only keeps one of them.
+- **Certain characters, without serialization hooks:** it splits lines at U+2028,
+  U+2029 and U+0085, so documents which contain them become damaged lines. It only
+  refuses the datafile if more than 10% of the lines are damaged.
+
+It also forgets `expireAfterSeconds`.
 
 ## Contributing
 
