@@ -1005,4 +1005,10 @@ describe('Indexes', function () {
 
     assert.deepStrictEqual(idx.getAll(), [{ a: 2, tf: 'bloup' }, { a: 5, tf: 'hello' }, { a: 8, tf: 'world' }])
   })
+
+  it('Get all elements if more of them have the same key than a function accepts as arguments', function () {
+    const idx = new Index({ fieldName: 'a' })
+    idx.insert(Array.from({ length: 200000 }, (_, _id) => ({ _id })))
+    idx.getAll().length.should.equal(200000)
+  })
 })

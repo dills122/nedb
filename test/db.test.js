@@ -2819,6 +2819,14 @@ describe('Database', function () {
         })
       })
     })
+
+    it('Works with more documents than a function accepts as arguments', async function () {
+      const db = new Datastore()
+      await db.insertAsync(Array.from({ length: 200000 }, (_, n) => ({ n })))
+      assert.equal(await db.removeAsync({ n: 5 }, {}), 1)
+      assert.equal(await db.removeAsync({}, { multi: true }), 199999)
+      assert.deepEqual(db.getAllData(), [])
+    })
   }) // ==== End of 'Remove' ==== //
 
   describe('Using indexes', function () {
