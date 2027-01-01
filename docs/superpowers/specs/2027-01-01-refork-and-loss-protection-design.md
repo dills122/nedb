@@ -128,6 +128,25 @@ These problems exist in both forks:
 | Removing a document can hide another one from an index until the next load, if its indexed array holds two equal objects, such as `[{b: 1}, {b: 1}]` | Only take a document out of an index entry it is in |
 | A document is lost, without an error, if the encryption hook returns a line break | The save fails with an error instead |
 
+### The search tree
+
+Every index keeps its documents in a sorted tree from a separate library. Dylan asked for an up-to-date one. Measured with NeDB's own comparison function and 100,000 documents, on a shared machine, so only large differences count:
+
+| Library | Last release | Insert | Look up | Long ranges | Memory |
+|---|---|---|---|---|---|
+| `@yetzt/binary-search-tree` (our 2.1.0) | 2021 | 232 ms | 188 ms | 56 ms | 14.5 MB |
+| `@seald-io/binary-search-tree` (the re-fork) | 2023 | 212 ms | 160 ms | 62 ms | 14.5 MB |
+| `@sailshq/binary-search-tree` | 2026 | 227 ms | 167 ms | 67 ms | 14.6 MB |
+| `functional-red-black-tree` | 2014 | 205 ms | 87 ms | 13 ms | 12.2 MB |
+| `@js-sdsl/ordered-map` | 2023 | 130 ms | 110 ms | 32 ms | 12.2 MB |
+| **`sorted-btree`** | 2026 | 138 ms | 97 ms | 14 ms | 8.7 MB |
+
+- **Choice:** `sorted-btree`. It's fast, uses the least memory, is actively maintained, has no dependencies and is MIT licensed.
+- The three `binary-search-tree` packages are forks of the same library by Louis Chatriot. Sails' fork also brings `underscore` back.
+- **Same answers:** 5 million random operations gave the same results as today's tree, with up to 1,800 different keys of all types, on versions 2.1.0 and 2.2.1.
+- **Effect in NeDB is modest,** because most time goes elsewhere: loading took 1.08 s instead of 1.15 s, and the heap was 58 MB instead of 72 MB.
+- It sits behind a small file of our own, `lib/tree.js`, so it can be replaced again without touching the indexes.
+
 ### What changes for people upgrading from 2.x
 
 To list in the README and changelog:
