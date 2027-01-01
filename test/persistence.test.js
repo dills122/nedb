@@ -2478,6 +2478,16 @@ describe('Persistence', function () {
       assert.lengthOf(findCopies(testDb), 3)
     })
 
+    it('Another program can be writing a copy with the same name', async function () {
+      clock = sinon.useFakeTimers({ now: Date.parse('2027-01-01T00:00:00.000Z'), toFake: ['Date'] })
+      const name = `${testDb}.damaged-2027-01-01T00-00-00-000Z`
+      fs.writeFileSync(`${name}~`, 'theirs')
+      const { warnings } = await load(damaged)
+      assert.equal(warnings[0].copy, `${name}-2`)
+      assert.equal(fs.readFileSync(`${name}~`, 'utf8'), 'theirs')
+      assert.isFalse(fs.existsSync(name))
+    })
+
     it('Both warnings name the same copy', async function () {
       const { warnings } = await load(damaged + withCheckLine('$$batch', ['{"_id":"k4"}', '{"_id":"k5"}']).slice(0, -5))
       const [copy] = findCopies(testDb)

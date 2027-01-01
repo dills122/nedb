@@ -469,8 +469,8 @@ describe('Browser storage', function () {
 
     it('A save which has to rewrite the datastore keeps what another tab appends while it runs', async function () {
       const damaged = '{"$$block":["00000000"]}\n{"_id":"1"}\n'
-      // It reads four times: whether the datafile is there, twice whether the copy is, and what it copies
-      for (const nbReads of [1, 2, 3, 4]) {
+      // It looks whether the datafile, the copy and the temporary file of one are there, and once more for the copy, and reads the datafile
+      for (const nbReads of [1, 2, 3, 4, 5]) {
         driver.stored = { d: damaged }
         const db = new Datastore({ filename: 'd' })
         db.on('warning', () => {})
