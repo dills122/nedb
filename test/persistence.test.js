@@ -283,27 +283,87 @@ describe('Persistence', function () {
     assert.deepEqual(indexes, { d: { fieldName: 'd' } })
   })
 
-  it('A list of fields in $$indexCreated is the path to one field, as in our versions up to 2.1.0', async function () {
-    const index = fieldName => ({ $$indexCreated: { fieldName, unique: true } })
-    const documents = [{ _id: 1, a: { b: 1 }, b: 1 }, { _id: 2, a: { b: 1 }, b: 1 }]
-    const load = async lines => {
+  describe('Lists of fields, as our versions up to 2.1.0 wrote them', function () {
+    const created = (fieldName, options) => ({ $$indexCreated: { fieldName, ...options } })
+    const unique = { unique: true }
+    const sparse = { sparse: true }
+    const sparseUnique = { unique: true, sparse: true }
+
+    const load = async (...lines) => {
       fs.writeFileSync(testDb, lines.map(line => model.serialize(line) + '\n').join(''))
       const db = new Datastore({ filename: testDb })
       await db.loadDatabaseAsync()
       return db
     }
 
-    const db = await load([index(['b']), index(['a', 'b']), documents[0]])
-    assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'a.b'])
-    assert.deepEqual(db.indexes['a.b'].getMatching(1), [documents[0]])
-    for (const doc of [{ b: 1 }, { a: { b: 1 } }]) {
-      assert.equal((await db.insertAsync(doc).catch(e => e)).errorType, 'uniqueViolated')
-    }
+    it('A list in $$indexCreated is the path to one field', async function () {
+      const doc = { _id: 1, a: { b: 1 }, b: 1 }
+      const db = await load(created(['b'], unique), created(['a', 'b'], unique), doc)
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'b', 'a.b'])
+      assert.deepEqual(db.indexes['a.b'].getMatching(1), [doc])
+      for (const duplicate of [{ b: 1 }, { a: { b: 1 } }]) {
+        assert.equal((await db.insertAsync(duplicate).catch(e => e)).errorType, 'uniqueViolated')
+      }
+    })
 
-    // These versions also wrote a list when such an index was removed
-    const removed = await load([index(['b']), index(['b', 'a']), index('a.b'), { $$indexRemoved: ['b'] }, { $$indexRemoved: ['b', 'a'] }, documents[0]])
-    assert.deepEqual(Object.keys(removed.indexes), ['_id', 'a.b'])
-    await load([index(['a', 'b']), { $$indexRemoved: ['a', 'b'] }, ...documents])
+    it('The same list in $$indexRemoved removes that index', async function () {
+      const db = await load(
+        created(['b'], unique), created(['b', 'a'], unique), created('a.b', unique), { $$indexRemoved: ['b'] }, { $$indexRemoved: ['b', 'a'] }
+      )
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'a.b'])
+
+      // Nothing was unique anymore when the second document was inserted
+      await load(created(['a', 'b'], unique), { $$indexRemoved: ['a', 'b'] }, { _id: 1, a: { b: 1 } }, { _id: 2, a: { b: 1 } })
+    })
+
+    it('A list in another order does not remove an index, since it is another path', async function () {
+      const both = await load(created(['a', 'b'], unique), created(['b', 'a'], unique), { $$indexRemoved: ['b', 'a'] })
+      assert.deepEqual(Object.keys(both.indexes), ['_id', 'a.b'])
+      assert.equal(both.indexes['a.b'].unique, true)
+
+      const one = await load(created(['a', 'b'], unique), { $$indexRemoved: ['b', 'a'] })
+      assert.deepEqual(Object.keys(one.indexes), ['_id', 'a.b'])
+    })
+
+    it('Two indexes on the same path become one, which refuses the same documents', async function () {
+      for (const [first, second, expected] of [
+        [unique, {}, { unique: true, sparse: false }],
+        [sparseUnique, {}, { unique: true, sparse: true }],
+        [sparseUnique, unique, { unique: true, sparse: false }],
+        [sparseUnique, sparseUnique, { unique: true, sparse: true }],
+        [unique, sparse, { unique: true, sparse: false }],
+        [sparse, {}, { unique: false, sparse: false }],
+        [sparse, sparse, { unique: false, sparse: true }]
+      ]) {
+        for (const lines of [
+          [created('a.b', first), created(['a', 'b'], second)], [created('a.b', second), created(['a', 'b'], first)],
+          [created(['a', 'b'], first), created('a.b', second)], [created(['a', 'b'], second), created('a.b', first)]
+        ]) {
+          const db = await load(...lines)
+          assert.deepEqual(Object.keys(db.indexes), ['_id', 'a.b'])
+          assert.deepEqual(db._getIndexOptions('a.b'), { fieldName: 'a.b', ...expected }, JSON.stringify(lines))
+        }
+      }
+    })
+
+    it('Only the expiry which worked in these versions is kept, so that loading does not delete more documents', async function () {
+      const expires = { expireAfterSeconds: 60 }
+      const doc = { _id: 1, a: { b: new Date(Date.now() - 3600 * 1000) }, b: new Date() }
+      for (const lines of [
+        [created(['a', 'b'], expires)], [created('a.b'), created(['a', 'b'], expires)], [created(['a', 'b'], expires), created('a.b')]
+      ]) {
+        const db = await load(...lines, doc)
+        assert.deepEqual(db.ttlIndexes, {})
+        assert.deepEqual(await db.findAsync({}), [doc])
+      }
+
+      assert.deepEqual((await load(created(['b'], expires))).ttlIndexes, { b: 60 })
+      for (const lines of [
+        [created('a.b', expires), created(['a', 'b'])],
+        [created(['a', 'b'], { expireAfterSeconds: 1 }), created('a.b', expires)],
+        [created('a.b', expires), created(['a', 'b'], { expireAfterSeconds: 1 })]
+      ]) assert.deepEqual((await load(...lines)).ttlIndexes, { 'a.b': 60 })
+    })
   })
 
   it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options (with stream)', function (done) {
