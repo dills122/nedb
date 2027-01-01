@@ -44,7 +44,8 @@ With Bower, `bower install dills122/nedb` gets you the files for browsers, in
 - The files for browsers need Chrome or Edge 80, Firefox 74, Safari 13.1, or
   newer. They are tested in Chromium.
 
-Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x).
+Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x). The
+[changelog](CHANGELOG.md) has the changes since 3.0.0.
 
 ## Documentation
 
@@ -89,6 +90,7 @@ order you made them.
 * [Updating documents](#updating-documents)
 * [Removing documents](#removing-documents)
 * [Indexing](#indexing)
+  * [Documents which expire](#documents-which-expire)
 * [Browsers](#browsers)
   * [Using the same datastore in several tabs](#using-the-same-datastore-in-several-tabs)
   * [Bundling it yourself](#bundling-it-yourself)
@@ -209,26 +211,25 @@ compaction at loading. An interval keeps a Node.js program running until you sto
 it. When a compaction or a load has ended and the datafile is compact, the
 datastore emits the event `compaction.done`.
 
-So that damage can be found, the datafile also contains checksums. Each save starts
-with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum for each
-of its other lines. After a compaction, there is a line `{"$$block":[...]}` before
-every 1,000 lines, or earlier if they are long. Loading compares them, and
-[warns](#warnings) you if something is wrong.
-
-You can still edit a datafile by hand while no program uses it. Loading keeps your
-changes, but warns you if lines were changed or removed. It is best to do that right
-after a compaction: if the last lines of a save are missing, it looks as if it was
-cut short, and all of it is left out.
-
 A compaction writes a new file, has it flushed to the disk, and only then
 replaces the datafile. If it is interrupted, the previous datafile is still
 there.
+
+The datafile also contains checksums, so that loading can find damage. Each save
+starts with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum
+for each of its other lines. A compacted file has a line `{"$$block":[...]}` before
+every 1,000 lines, or earlier if they are long.
+
+You can still edit a datafile by hand while no program uses it. Loading keeps your
+changes, but [warns](#warnings) you if lines were changed or removed. It is best to
+do that right after a compaction: if the last lines of a save are missing, it looks
+as if it was cut short, and all of it is left out.
 
 #### If a save fails
 
 If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
-from the datafile again. Searching still works then.
+from the datafile again.
 
 If it can't be cut off either, the next save rewrites the whole datafile. If your
 program ends before that, the save which has failed can be there again after
@@ -359,8 +360,8 @@ The [copy of a damaged datafile](#if-the-datafile-is-damaged) gets the permissio
 the datafile, but with a `fileMode` only those which that allows, too.
 
 Your program also has to be allowed to create files in the folder of the datafile.
-Without that, the first start can work, since saving doesn't need it, nor does
-loading a file which is compact already. But a later start fails with `EACCES`.
+Otherwise loading fails with `EACCES` once there is something to compact, even if an
+earlier start has worked.
 
 #### Serialization hooks
 
@@ -929,8 +930,6 @@ Everything works as in Node.js, with these differences:
   [localforage](https://github.com/localForage/localForage) picks the place,
   which is IndexedDB in today's browsers.
 - Every save writes all documents again, so saving takes longer the more you have.
-- If the browser can't read or save, for example because the storage is full or
-  blocked, you get the error, and the change is undone in memory.
 - There are no permissions, so `modes` has no effect.
 
 #### Using the same datastore in several tabs
@@ -1035,14 +1034,16 @@ to matter to you. If you use an older version, also see
   saves the changes.
 - **They never call back before they return.** Before, they sometimes did.
 - **After loading, they take effect in the order of your calls.** Before, they
-  changed the index right away. So a removed index can still refuse an insert which
-  you called right before `removeIndex`, without waiting for it.
+  changed the index right away.
 
 #### Documents
 
-- **Values which can't be saved are changed right away,** and not only when you load
-  the datafile again. `NaN`, `Infinity` and invalid dates become `null`, and fields
-  which are `undefined` are left out. See [Inserting documents](#inserting-documents).
+- **Values which can't be saved are changed right away,** such as `Infinity` to
+  `null`, and not only when you load the datafile again. See
+  [Inserting documents](#inserting-documents).
+- **What can't be saved at all is refused,** such as a document which is a string, or
+  `$set: { 'createdAt.by': 'me' }` if `createdAt` is a date. Before, most of these
+  calls succeeded, but what they changed was lost.
 - **`NaN` and invalid dates count as equal to `null`** in sorting, in unique
   indexes and for `$addToSet`, also in a datastore which is in memory only.
 - **`remove` counts a document once** if its `_id` is an array. Before, it counted
