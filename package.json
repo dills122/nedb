@@ -87,13 +87,11 @@
   },
   "browser": {
     "./lib/customUtils.js": "./browser-version/lib/customUtils.js",
-    "./lib/storage.js": "./browser-version/lib/storage.browser.js",
-    "./lib/byline.js": "./browser-version/lib/byline.js"
+    "./lib/storage.js": "./browser-version/lib/storage.browser.js"
   },
   "react-native": {
     "./lib/customUtils.js": "./browser-version/lib/customUtils.js",
-    "./lib/storage.js": "./browser-version/lib/storage.react-native.js",
-    "./lib/byline.js": "./browser-version/lib/byline.js"
+    "./lib/storage.js": "./browser-version/lib/storage.react-native.js"
   },
   "license": "MIT",
   "standard": {

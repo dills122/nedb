@@ -833,10 +833,6 @@ This is done for:
   [@react-native-async-storage/async-storage](https://github.com/react-native-async-storage/async-storage)
 - the [customUtils module](./browser-version/lib/customUtils.js) which uses Node.js
   `crypto` module. It is replaced by a good enough shim to generate ids that uses `Math.random()`.
-- the [byline module](./browser-version/lib/byline.js) which uses Node.js `stream`
-  (a fork of [`node-byline`](https://github.com/jahewson/node-byline) included in
-  the repo because it is unmaintained). It isn't used in the browser nor
-  react-native versions, therefore it is shimmed with an empty object.
 
 However, the `browser` and `react-native` versions rely on node native modules and therefore must be polyfilled:
 - `util` with https://github.com/browserify/node-util.

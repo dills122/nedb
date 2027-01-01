@@ -7,9 +7,9 @@ const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
-const { execFile, fork } = require('child_process')
+const { execFile, fork, spawnSync } = require('child_process')
 const { callbackify } = require('util')
-const { existsCallback } = require('./utils.test')
+const { existsCallback, wait } = require('./utils.test')
 const { ensureFileDoesntExistAsync } = require('../lib/storage')
 const Readable = require('stream').Readable
 
@@ -451,6 +451,213 @@ describe('Persistence', function () {
       })
     })
   })
+
+  describe('Reading the datafile', function () {
+    const toLines = docs => docs.map(doc => model.serialize(doc) + '\n').join('')
+    const makeDocs = n => Array.from({ length: n }, (_, i) => ({ _id: i + 1, value: 'some value' }))
+
+    // Node.js reads the datafile as a stream, browsers and React Native read it as one string
+    const readers = {
+      treatRawData: (db, text) => db.persistence.treatRawData(text),
+      treatRawStreamAsync: (db, text) => db.persistence.treatRawStreamAsync(Readable.from(text.match(/[^]{1,7}/g) || []))
+    }
+
+    const load = async (text, options) => {
+      fs.writeFileSync(testDb, text, 'utf8')
+      const db = new Datastore({ filename: testDb, ...options })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    for (const [name, char] of [['U+2028', '\u2028'], ['U+2029', '\u2029'], ['U+0085', '\u0085']]) {
+      it(`Text containing ${name} survives a reload`, async function () {
+        await d.insertAsync(makeDocs(50))
+        await d.insertAsync({ _id: 'x', t: 'a' + char + 'b' })
+
+        const reloaded = new Datastore({ filename: testDb })
+        await reloaded.loadDatabaseAsync()
+        assert.equal(reloaded.getAllData().length, 51)
+        assert.deepEqual(await reloaded.findOneAsync({ _id: 'x' }), { _id: 'x', t: 'a' + char + 'b' })
+      })
+    }
+
+    it('Characters cut between two binary chunks are read correctly', async function () {
+      const doc = { _id: 'é€😀', t: '\u2028' }
+      const stream = Readable.from([...Buffer.from(toLines([doc]))].map(byte => Buffer.from([byte])), { objectMode: false })
+      assert.deepEqual((await d.persistence.treatRawStreamAsync(stream)).data, [doc])
+    })
+
+    it('A half-written last line does not prevent loading', async function () {
+      const db = await load(toLines(makeDocs(5)) + '{"_id":6,"v', { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(5))
+      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+    })
+
+    it('A last line without a line break is kept if it is complete', async function () {
+      const db = await load(toLines(makeDocs(5)).slice(0, -1), { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(5))
+      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+    })
+
+    for (const [name, read] of Object.entries(readers)) {
+      it(`A crash during the very first insert does not prevent loading, with ${name}`, async function () {
+        const db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 })
+        for (const text of ['{"_id":1,"v', '\uFEFF{"_id":1,"v', '\0\0\0\0']) {
+          assert.deepEqual(await read(db, text), { data: [], indexes: {} })
+        }
+      })
+
+      it(`A half-written last line is not counted as corrupt, other lines still are, with ${name}`, async function () {
+        const error = await read(d, toLines(makeDocs(3)) + 'corrupt\n{"_id":6,"v').catch(err => err)
+        assert.instanceOf(error, Error)
+        assert.equal(error.message, '25% of the data file is corrupt, more than given corruptAlertThreshold (10%). Cautiously refusing to start NeDB to prevent dataloss.')
+        assert.deepEqual({ ...error }, { corruptionRate: 0.25, corruptItems: 1, dataLength: 4 })
+      })
+    }
+
+    it('Loads a datafile saved by a Windows editor', async function () {
+      const text = '\uFEFF' + toLines(makeDocs(20)).replace(/\n/g, '\r\n')
+      const db = await load(text, { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db.getAllData(), makeDocs(20))
+
+      // Editors also leave blank lines at the end
+      const db2 = await load(text + '\r\n\r\n', { corruptAlertThreshold: 0 })
+      assert.sameDeepMembers(db2.getAllData(), makeDocs(20))
+    })
+
+    it('Documents are not lost or merged on reload whatever the type of their _id', async function () {
+      const ids = ['7', 7, 0, '', false, new Date(1), new Date(2), { a: 1 }, { a: 2 }, '__proto__']
+      const expected = ids.map(_id => _id === 0 ? { _id, updated: true } : { _id })
+
+      await d.insertAsync([...ids, 'removed', new Date(3)].map(_id => ({ _id })))
+      assert.equal(await d.removeAsync({ _id: { $in: ['removed', new Date(3)] } }, { multi: true }), 2)
+      await d.updateAsync({ _id: 0 }, { $set: { updated: true } })
+
+      const text = fs.readFileSync(testDb, 'utf8')
+      for (const read of Object.values(readers)) assert.sameDeepMembers((await read(d, text)).data, expected)
+
+      // The second load only sees what the first one kept when compacting
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      await reloaded.loadDatabaseAsync()
+      assert.sameDeepMembers(reloaded.getAllData(), expected)
+    })
+
+    it('An error while reading is given to the callback', function () {
+      const filename = 'workspace/unreadable.db'
+      const child = spawnSync(process.execPath, ['-e', `
+        const fs = require('fs')
+        const Datastore = require('./lib/datastore')
+        const db = new Datastore({ filename: '${filename}' })
+        db.loadDatabase(err => {
+          if (err) throw err
+          fs.rmSync('${filename}')
+          fs.mkdirSync('${filename}')
+          db.loadDatabase(err => console.log(err.code))
+        })
+      `], { encoding: 'utf8', timeout: 8000 })
+      fs.rmSync(filename, { recursive: true, force: true })
+
+      assert.equal(child.stderr, '')
+      assert.equal(child.stdout, 'EISDIR\n')
+      assert.equal(child.status, 0)
+    })
+
+    describe('With hooks', function () {
+      const as = s => 'before_' + s + '_after'
+      const bd = s => {
+        if (!s.startsWith('before_') || !s.endsWith('_after')) throw new Error('Not written by the other hook')
+        return s.slice(7, -6)
+      }
+      const toHookedLines = docs => docs.map(doc => as(model.serialize(doc)) + '\n').join('')
+
+      // Mocha ignores them, but they stop a normal process
+      const unhandledRejections = []
+      const onUnhandledRejection = reason => unhandledRejections.push(reason)
+
+      beforeEach(function () {
+        unhandledRejections.length = 0
+        process.on('unhandledRejection', onUnhandledRejection)
+      })
+
+      afterEach(function () {
+        process.off('unhandledRejection', onUnhandledRejection)
+      })
+
+      it('Hooks still run in parallel', async function () {
+        const text = toLines(makeDocs(50))
+        const start = Date.now()
+        const db = await load(text, { afterSerialization: s => s, beforeDeserialization: s => wait(20).then(() => s) })
+        assert.isBelow(Date.now() - start, 500)
+        assert.equal(db.getAllData().length, 50)
+      })
+
+      it('Lines are applied in order, whichever hook ends first', async function () {
+        const delays = [30, 1, 15]
+        const text = toLines([{ _id: 1, v: 'old' }, { _id: 1, v: 'new' }, { _id: 2 }])
+        const db = await load(text, {
+          afterSerialization: s => s,
+          beforeDeserialization: s => wait(delays.shift()).then(() => s)
+        })
+        assert.sameDeepMembers(db.getAllData(), [{ _id: 1, v: 'new' }, { _id: 2 }])
+      })
+
+      it('A datafile saved by a Windows editor is loaded', async function () {
+        const text = '\uFEFF' + toHookedLines(makeDocs(20)).replace(/\n/g, '\r\n') + '\r\n'
+        for (const beforeDeserialization of [bd, async s => bd(s)]) {
+          const db = await load(text, { afterSerialization: as, beforeDeserialization, corruptAlertThreshold: 0 })
+          assert.sameDeepMembers(db.getAllData(), makeDocs(20))
+        }
+      })
+
+      it('A hook can return a carriage return at the end of a line', async function () {
+        const db = await load(toLines(makeDocs(2)).replace(/\n/g, '!\r\n'), {
+          afterSerialization: s => s + '!\r',
+          beforeDeserialization: s => {
+            if (!s.endsWith('!\r')) throw new Error('Incomplete line')
+            return s.slice(0, -2)
+          },
+          corruptAlertThreshold: 0
+        })
+        assert.sameDeepMembers(db.getAllData(), makeDocs(2))
+      })
+
+      it('A line whose hook throws or rejects is corrupt', async function () {
+        const text = toHookedLines(makeDocs(3)) + 'corrupt\n'
+        const hooks = {
+          sync: bd,
+          async: async s => bd(s),
+          // The last line fails long before the first one is done
+          slow: async s => {
+            const res = bd(s)
+            await wait(20)
+            return res
+          }
+        }
+        for (const [name, beforeDeserialization] of Object.entries(hooks)) {
+          const error = await load(text, { afterSerialization: as, beforeDeserialization }).catch(err => err)
+          assert.deepEqual({ ...error }, { corruptionRate: 0.25, corruptItems: 1, dataLength: 4 }, name)
+        }
+        assert.deepEqual(unhandledRejections, [])
+      })
+
+      it('An error of the stream is the one reported, even if hooks are still running', async function () {
+        const error = new Error('Disk failure')
+        const stream = new Readable({ read () {} })
+        stream.push('one\ntwo\n')
+        setTimeout(() => stream.destroy(error), 5)
+
+        const db = new Datastore({
+          filename: testDb,
+          afterSerialization: s => s,
+          beforeDeserialization: s => wait(20).then(() => { throw new Error('Wrong key') })
+        })
+        assert.equal(await db.persistence.treatRawStreamAsync(stream).catch(err => err), error)
+        await wait(30)
+        assert.deepEqual(unhandledRejections, [])
+      })
+    })
+  }) // ==== End of 'Reading the datafile' ==== //
 
   it('Can listen to compaction events', function (done) {
     d.on('compaction.done', function () {
