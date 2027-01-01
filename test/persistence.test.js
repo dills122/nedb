@@ -1635,6 +1635,33 @@ describe('Persistence', function () {
       }
     })
 
+    it('The disk is full during a rewrite: the datafile stays as it is, and the next save works', async function () {
+      const { write, writev } = fs
+      const diskFull = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+      const db = await load()
+      await db.insertAsync([{ _id: '1' }, { _id: '2' }, { _id: '3' }])
+      await db.removeAsync({ _id: '2' })
+      await db.insertAsync({ _id: '4' })
+      const contents = fs.readFileSync(file, 'utf8')
+      const failAfterAPart = (fd, ...args) => {
+        fs.writeSync(fd, '{"_id"')
+        setImmediate(args.pop(), diskFull)
+      }
+      Object.assign(fs, { write: failAfterAPart, writev: failAfterAPart }) // What the stream calls
+      try {
+        assert.strictEqual(await db.compactDatafileAsync().catch(err => err), diskFull)
+      } finally {
+        Object.assign(fs, { write, writev })
+      }
+      assert.equal(fs.readFileSync(file, 'utf8'), contents)
+      assert.isFalse(fs.existsSync(file + '~'))
+
+      await db.insertAsync({ _id: '5' })
+      assert.equal(fs.readFileSync(file, 'utf8'), contents + '{"_id":"5"}\n')
+      await db.compactDatafileAsync()
+      assert.deepEqual((await load()).getAllData().map(({ _id }) => _id).sort(), ['1', '3', '4', '5'])
+    })
+
     it('The error of the rewrite is reported if it can\'t be removed', async function () {
       const db = await load()
       failRename()
