@@ -156,6 +156,18 @@ describe('Reading check lines', function () {
     assert.deepEqual(read([batch(a, b), a, d], { hasHooks: true }), expected(['a', 'd'], { damaged: 1, damagedLines: [3] }))
   })
 
+  it('A line which hides damage counts as damaged, unless it stands for a missing one', function () {
+    const readHiding = lines => {
+      const reader = new CheckReader(() => {}, true)
+      lines.forEach((line, i) => reader.add([line], parse(line), i + 1, false, line === d || line === batch(d)))
+      const { damaged, damagedLines } = reader.end()
+      return [damaged, damagedLines]
+    }
+    assert.deepEqual(readHiding([batch(a), a, d]), [1, [3]])
+    assert.deepEqual(readHiding([batch(a), a, batch(d), d]), [1, [3]])
+    assert.deepEqual(readHiding([batch(a, b), d, b]), [1, [2]])
+  })
+
   it('A save whose last line is there, but can\'t be read, is not unfinished', function () {
     const hooked = 'not JSON, as if the hook had failed'
     assert.deepEqual(read([batch(a, hooked), a, hooked], { isLastUnfinished: true }), expected(['a'], { damaged: 1, damagedLines: [3] }))

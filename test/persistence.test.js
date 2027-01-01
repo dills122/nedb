@@ -2008,6 +2008,55 @@ describe('Persistence', function () {
       }
     })
 
+    it('The same if a hook stops at the first zero byte, and the lines have no checksums', async function () {
+      const hex = {
+        afterSerialization: text => Buffer.from(text).toString('hex'),
+        beforeDeserialization: text => Buffer.from(text, 'hex').toString()
+      }
+      const lines = allDocs.map(doc => hex.afterSerialization(model.serialize(doc)))
+      // They took the place of a line feed, and of the beginning of the third line
+      const damaged = [lines[0], lines[1] + '\0'.repeat(10) + lines[2].slice(9), ...lines.slice(3), ''].join('\n')
+      const { docs, warnings } = await load(damaged, hex)
+      assert.deepEqual(docs, allDocs.toSpliced(2, 1))
+      assert.deepEqual(warnings.map(({ type, count, lines }) => ({ type, count, lines })), [{ type: 'damaged', count: 1, lines: [2] }])
+    })
+
+    it('Zero bytes which a hook writes itself are not damage', async function () {
+      const swap = text => text.replace(/[a\0]/g, char => char === 'a' ? '\0' : 'a') // So each check line has some, too
+      const swapAsync = async text => swap(text)
+      const strict = text => {
+        if (!text.includes('\0')) throw new Error('not written by this hook')
+        return text.slice(0, -1)
+      }
+      for (const hooks of [
+        { afterSerialization: swap, beforeDeserialization: swap },
+        { afterSerialization: swapAsync, beforeDeserialization: swapAsync },
+        { afterSerialization: text => text + '\0', beforeDeserialization: strict }
+      ]) {
+        const options = { ...hooks, corruptAlertThreshold: 0 }
+        const lines = []
+        for (const doc of batchDocs) lines.push(await hooks.afterSerialization(model.serialize(doc)))
+        const { db, docs } = await load(lines.join('\n') + '\n', options) // As an older version writes it
+        assert.deepEqual(docs, batchDocs)
+        await db.insertAsync(single)
+
+        const contents = fs.readFileSync(testDb, 'utf8')
+        assert.include(contents, '\0')
+        const again = await load(contents, options)
+        assert.sameDeepMembers(again.docs, [...batchDocs, single])
+        assert.deepEqual([...again.warnings, again.error], [null])
+      }
+    })
+
+    it('Only check lines and lines without a checksum are read again because of zero bytes', async function () {
+      let nbCalls = 0
+      const swap = text => text.replace(/[a\0]/g, char => char === 'a' ? '\0' : 'a')
+      const beforeDeserialization = text => { nbCalls += 1; return swap(text) }
+      const lines = Array.from({ length: 20 }, (_, i) => model.serialize({ _id: `a${i}` }))
+      await load(toFile([['$$batch', lines.map(line => JSON.parse(line))]], swap), { afterSerialization: swap, beforeDeserialization, testSerializationHooks: false })
+      assert.equal(nbCalls, 21 + 3)
+    })
+
     it('If damage brings back a value which is unique, the error says so', async function () {
       const db = (await load('')).db
       await db.ensureIndexAsync({ fieldName: 'mail', unique: true })
