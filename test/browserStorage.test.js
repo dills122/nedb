@@ -335,6 +335,9 @@ describe('Browser storage', function () {
       // Dropping the datastore doesn't remove the copy
       await db.dropDatabaseAsync()
       assert.deepEqual(driver.stored, { [copy]: damaged })
+
+      await new Datastore({ filename: copy }).dropDatabaseAsync() // As the README says, without loading it
+      assert.deepEqual(driver.stored, {})
     })
 
     it('If damaged data can be copied, but not repaired after that, the copy is removed', async function () {

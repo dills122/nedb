@@ -242,7 +242,7 @@ Two kinds of apps rely on the rewrite, so for them every load still does it:
 
 Today, loading drops unreadable lines and immediately rewrites the file without them. From 3.1.0, if anything was `damaged` or an unfinished save was left out:
 
-1. Copy the original to `<datafile>.damaged-<date and time>`, with the same permissions, and flush it.
+1. Copy the original to `<datafile>.damaged-<date and time>`, with the same permissions, and flush it. With an explicit `fileMode`, the copy only gets the permissions which both have, so that `0o600` also covers it. Until it is complete, its name ends with `~`.
 2. Only then rewrite the datafile.
 3. If one of both fails, the datastore opens and can be searched, but the datafile stays untouched, and a copy made in step 1 is removed again. Each save first tries steps 1 and 2 again, and returns an error if they fail.
 

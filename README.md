@@ -246,16 +246,19 @@ can still look at what was left out. The [warning](#warnings) has this name as
 
 - **NeDB doesn't delete these copies**, also not when you drop the database. Delete
   them when you don't need them anymore. They contain your documents, and are only
-  encrypted if the datafile was.
+  encrypted if the datafile was. If the name of one ends with `~`, your program was
+  stopped while NeDB was writing it, so it is incomplete.
 - **If the file can't be copied and repaired**, for example because the disk is
   full, loading still succeeds, and you can search. But the datafile stays as it
   is, no copy is left, and the `copy` of the warning is `null`. Every save tries
   again, and fails until both work. If you move the datafile away yourself, the
-  next save writes a new one, with all documents which were loaded.
+  next save writes a new one, with all documents which were loaded, and with the
+  [permissions](#permissions-of-the-datafile) of a new datafile.
 - A copy which such a save has made also lies next to the datafile, but no warning
   tells you its name.
 - In browsers and React Native, the copy is saved in the same place as the
-  documents, under this name.
+  documents, under this name. To delete it there, call
+  `await new Datastore({ filename: copy }).dropDatabaseAsync()`.
 
 #### What can still be lost
 
@@ -279,6 +282,8 @@ can still look at what was left out. The [warning](#warnings) has this name as
 - **What another program changes while your datastore is open.** NeDB doesn't
   notice it. The next compaction overwrites it, and your next save can be lost,
   too. So call `loadDatabaseAsync` after such a change, before you save anything.
+- **Backups which are hard links.** Saves change the datafile itself, so a hard link
+  to it changes, too. Make a copy instead.
 
 #### Permissions of the datafile
 
@@ -297,6 +302,13 @@ const db = new Datastore({
 Both are optional, and the umask applies to them, too. `fileMode` is used every
 time the file is rewritten, which every load does then. `dirMode` is only used for
 folders which NeDB creates. On Windows, `modes` doesn't work.
+
+The [copy of a damaged datafile](#if-the-datafile-is-damaged) gets the permissions of
+the datafile, but with a `fileMode` only those which that allows, too.
+
+Your program also has to be allowed to create files in the folder of the datafile.
+Without that, the first start can work, since saving doesn't need it, nor does
+loading a file which is compact already. But a later start fails with `EACCES`.
 
 #### Serialization hooks
 

@@ -151,6 +151,9 @@ describe('React Native storage', function () {
     assert.match(copy, /^d\.damaged-[\dTZ-]+$/)
     assert.deepEqual([...stored.keys()].sort(), ['d', copy])
     assert.equal(stored.get(copy), damaged)
+
+    await new Datastore({ filename: copy }).dropDatabaseAsync() // As the README says, without loading it
+    assert.deepEqual([...stored.keys()], ['d'])
     assert.deepEqual(rows(), [{ _id: '1', é: 1 }])
   })
 

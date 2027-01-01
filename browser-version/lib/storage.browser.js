@@ -112,11 +112,13 @@ const appendFileAsync = (filename, toAppend, options) => withLockAsync(filename,
  * Copies the item at one path to another one.
  * @param {string} from
  * @param {string} to Fails if it exists
+ * @param {number} [mode]
  * @return {Promise<void>}
  * @alias module:storageBrowser.copyFileAsync
  * @async
  */
-const copyFileAsync = async (from, to) => {
+const copyFileAsync = async (from, to, mode) => {
+  // The mode does not matter in browser setup
   if (await existsAsync(to)) throw new Error(`${to} exists already`)
   await writeFileAsync(to, await readFileAsync(from))
 }

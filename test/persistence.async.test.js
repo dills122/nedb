@@ -1275,7 +1275,7 @@ describe('permissions', function () {
       assert.deepEqual([uid, gid], [1234, 5678])
     })
 
-    it('The copy of a damaged datafile has its permissions, also if there is a fileMode', async function () {
+    it('The copy of a damaged datafile has its permissions, but only those which a fileMode allows', async function () {
       for (const mode of [0o600, 0o664, 0o440]) {
         for (const fileMode of [undefined, 0o640]) {
           await writeDatafile(testDb, mode)
@@ -1284,7 +1284,7 @@ describe('permissions', function () {
           db.on('warning', () => {})
           await db.loadDatabaseAsync()
           const [copy] = findCopies(testDb)
-          assert.equal(await getMode(copy), mode)
+          assert.equal(await getMode(copy), fileMode === undefined ? mode : mode & fileMode)
           assert.equal(await getMode(testDb), fileMode ?? mode)
           removeCopies(testDb)
           await fs.unlink(testDb)
@@ -1301,7 +1301,7 @@ describe('permissions', function () {
       let modeBefore
       try {
         fs.chown = async (...args) => {
-          modeBefore = await getMode(copy)
+          modeBefore = await getMode(copy + '~')
           return chown(...args)
         }
         await storage.copyFileAsync(testDb, copy)

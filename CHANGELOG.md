@@ -39,7 +39,8 @@
   `dropDatabase`. If the file can't be copied and repaired, for example because the disk is full, loading succeeds, but the file stays
   as it is, and every save fails until both work. Before, loading removed damaged lines without keeping them.
 - Loading doesn't rewrite the datafile if it is compact already. `compaction.done` is still emitted then. With serialization hooks or a
-  `fileMode`, loading always rewrites it, as before.
+  `fileMode`, loading always rewrites it, as before. If your backups are hard links to the datafile, copy it instead now, since your next
+  saves change the same file.
 
 ### Fixed
 

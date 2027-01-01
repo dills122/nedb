@@ -2276,10 +2276,11 @@ describe('Persistence', function () {
 
   describe('Copies of a damaged datafile', function () {
     const { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync } = storage
-    const { open } = fs.promises
+    const { open, rename } = fs.promises
     const from = 'workspace/original'
     const to = 'workspace/copy'
-    const removeFiles = () => { for (const name of [from, to]) fs.rmSync(name, { force: true }) }
+    const temp = to + '~'
+    const removeFiles = () => { for (const name of [from, to, temp]) fs.rmSync(name, { force: true }) }
     let clock
 
     beforeEach(removeFiles)
@@ -2287,7 +2288,7 @@ describe('Persistence', function () {
       clock?.restore()
       clock = null
       Object.assign(storage, { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync })
-      fs.promises.open = open
+      Object.assign(fs.promises, { open, rename })
       removeFiles()
     })
 
@@ -2306,22 +2307,27 @@ describe('Persistence', function () {
       return { db, error, warnings }
     }
 
-    it('copyFileAsync copies a file, and flushes the copy and its folder', async function () {
+    it('copyFileAsync copies a file, which gets its name once it is complete and flushed, and flushes the folder', async function () {
       const contents = Buffer.from([0, 255, 10, ...Array(200000).fill(7)]) // Not only text
       fs.writeFileSync(from, contents)
-      const flushed = []
+      const calls = []
       fs.promises.open = async (name, ...args) => {
         const handle = await open(name, ...args)
         const sync = handle.sync.bind(handle)
         handle.sync = async () => {
-          flushed.push([name, fs.readFileSync(to).equals(contents)])
-          return sync()
+          await sync()
+          calls.push(['flush', name, [to, temp].filter(name => fs.existsSync(name))])
         }
         return handle
       }
+      fs.promises.rename = async (...args) => {
+        assert.isTrue(fs.readFileSync(temp).equals(contents))
+        await rename(...args)
+        calls.push(['rename', ...args])
+      }
       await storage.copyFileAsync(from, to)
-      assert.deepEqual(flushed, [[to, true], ['workspace', true]])
-      assert.isTrue(fs.readFileSync(from).equals(contents))
+      assert.deepEqual(calls, [['flush', temp, [temp]], ['rename', temp, to], ['flush', 'workspace', [to]]])
+      for (const name of [from, to]) assert.isTrue(fs.readFileSync(name).equals(contents))
     })
 
     it('copyFileAsync never changes or removes a file which exists already', async function () {
@@ -2329,6 +2335,14 @@ describe('Persistence', function () {
       fs.writeFileSync(to, 'b')
       assert.equal((await storage.copyFileAsync(from, to).catch(err => err)).code, 'EEXIST')
       assert.equal(fs.readFileSync(to, 'utf8'), 'b')
+      assert.isFalse(fs.existsSync(temp))
+
+      // Another program writes the same copy
+      fs.rmSync(to)
+      fs.writeFileSync(temp, 'c')
+      assert.equal((await storage.copyFileAsync(from, to).catch(err => err)).code, 'EEXIST')
+      assert.equal(fs.readFileSync(temp, 'utf8'), 'c')
+      assert.isFalse(fs.existsSync(to))
       await assertRejects(storage.copyFileAsync('workspace/missing', 'workspace/other'), /ENOENT/)
       assert.isFalse(fs.existsSync('workspace/other'))
     })
@@ -2343,16 +2357,23 @@ describe('Persistence', function () {
           handle[method] = async () => {
             if (method === 'writeFile') await original('a'.repeat(500))
             else await original()
-            size = fs.statSync(to).size
+            size = fs.statSync(temp).size
             throw new Error('ENOSPC')
           }
           return handle
         }
         await assertRejects(storage.copyFileAsync(from, to), 'ENOSPC')
         assert.equal(size, method === 'writeFile' ? 500 : 1000)
-        assert.isFalse(fs.existsSync(to))
+        for (const name of [to, temp]) assert.isFalse(fs.existsSync(name))
       })
     }
+
+    it('copyFileAsync leaves nothing behind if the copy can not get its name', async function () {
+      fs.writeFileSync(from, 'a')
+      fs.promises.rename = async () => { throw new Error('EIO') }
+      await assertRejects(storage.copyFileAsync(from, to), 'EIO')
+      for (const name of [to, temp]) assert.isFalse(fs.existsSync(name))
+    })
 
     it('copyFileAsync leaves nothing behind if the folder can not be flushed', async function () {
       fs.writeFileSync(from, 'a')
@@ -2361,7 +2382,7 @@ describe('Persistence', function () {
         return open(name, ...args)
       }
       await assertRejects(storage.copyFileAsync(from, to), 'EIO')
-      assert.isFalse(fs.existsSync(to))
+      for (const name of [to, temp]) assert.isFalse(fs.existsSync(name))
     })
 
     it('A healthy datafile is not copied', async function () {
@@ -2377,7 +2398,7 @@ describe('Persistence', function () {
         clock = sinon.useFakeTimers({ now: Date.parse('2027-01-01T14:54:56.446Z'), toFake: ['Date'] })
         const calls = []
         storage.copyFileAsync = async (...args) => {
-          calls.push(['copy', ...args])
+          calls.push(['copy', ...args.slice(0, 2)])
           await copyFileAsync(...args)
           calls.push('copied')
         }

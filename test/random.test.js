@@ -57,7 +57,7 @@ describe('Random programs', function () {
       rename: async (...args) => {
         if (fails()) throw diskError()
         await rename(...args)
-        failsToFlush = fails() // The datafile is already replaced then
+        failsToFlush = fails() // The datafile is already replaced then, or the copy has its name
       },
       open: async (filename, ...args) => {
         if (failsToFlush) {
@@ -65,13 +65,12 @@ describe('Random programs', function () {
           throw diskError()
         }
         const file = await open(filename, ...args)
-        if (!filename.includes('.damaged-')) return file
-        if (fails()) {
+        if (filename.includes('.damaged-') && fails()) {
           file.writeFile = async () => {
             await file.write('{"_id')
             throw diskError()
           }
-        } else failsToFlush = fails() // The next one is the folder of the copy
+        }
         return file
       }
     })
