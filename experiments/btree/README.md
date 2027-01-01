@@ -1,5 +1,7 @@
 # How fast can a sorted tree for JavaScript get?
 
+**This continued as [Tree of Bee](https://github.com/Shrimpworks/tree-of-bee).** What is below is the first round, and isn't kept up to date. New here: [Tree of Bee inside NeDB](nedb/README.md).
+
 Experiments, for fun and learning. Nothing in the NeDB package uses them.
 
 ## Short answer
