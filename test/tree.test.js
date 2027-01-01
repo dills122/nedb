@@ -13,6 +13,16 @@ const contentOf = tree => {
   return content
 }
 
+/**
+ * Is it the very key which was stored, and not a later one which compares as equal? NaN and invalid dates are stored as
+ * null, and instead of another Date, the tree gives an equal one
+ */
+const isStoredKey = (key, stored) => {
+  if (compareThings(stored, null) === 0) return key === null
+  if (stored instanceof Date) return key instanceof Date && key.getTime() === stored.getTime()
+  return Object.is(key, stored)
+}
+
 /** What the tree should do, kept in a plain array sorted by key */
 class SortedList {
   constructor (unique) {
@@ -106,10 +116,9 @@ describe('Tree', function () {
         assert.strictEqual(tree.getNumberOfKeys(), list.entries.length, `number of keys at step ${step}`)
         const content = contentOf(tree)
         assert.strictEqual(content.length, list.entries.length, `entries at step ${step}`)
-        // The very key it was stored under, not a later one which compares as equal
         const wrong = content.findIndex(({ key, docs }, i) => {
           const { key: first, docs: expected } = list.entries[i]
-          return !Object.is(key, Number.isNaN(first) ? null : first) ||
+          return !isStoredKey(key, first) ||
             docs.length !== expected.length || docs.some((doc, j) => doc !== expected[j])
         })
         assert.strictEqual(wrong, -1, `entry ${wrong} at step ${step}`)
@@ -243,6 +252,20 @@ describe('Tree', function () {
     assert.deepEqual(tree.search(NaN), ['second'])
     tree.delete(NaN, 'second')
     assert.deepEqual(contentOf(tree), [{ key: 1, docs: ['one'] }])
+  })
+
+  it('Counts NaN and invalid dates as null, also inside of lists and objects', function () {
+    const pairs = [[null, new Date(NaN)], [[null], [NaN]], [{ a: null }, { a: new Date(NaN) }]]
+
+    for (const [first, second] of [...pairs, ...pairs.map(pair => pair.slice().reverse())]) {
+      const tree = createTree(true)
+      tree.insert(first, 'first')
+
+      assert.throws(() => tree.insert(second, 'second'), /unique constraint/)
+      assert.deepEqual(tree.search(second), ['first'])
+      tree.delete(second, 'first')
+      assert.strictEqual(tree.getNumberOfKeys(), 0)
+    }
   })
 
   it('Calls nothing for the nodes of an empty tree', function () {
