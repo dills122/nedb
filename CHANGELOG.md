@@ -2,100 +2,102 @@
 
 ## [3.1.0]
 
+This version protects your documents better: against saves which were cut short, damaged datafiles, and other programs which use the
+same file. It also fixes a known [security problem](#security), CVE-2021-23395.
+
 ### Changed
 
+Please read these before you update.
+
+Values and calls:
+
+- With a datafile, inserting and updating change the values which can't be saved. `NaN`, `Infinity`, invalid dates, and `undefined`
+  in an array become `null`, and fields which are `undefined` are left out. Before, that only happened with the next load. So a
+  search for `Infinity` finds nothing, and an upsert with `Infinity` in its query inserts a new document each time. If you use
+  `$min` or `$max` on a field, leave it out at first, and don't start with `Infinity`. Datastores which are in memory only keep
+  these values.
+- What can't be saved at all is refused with an error, also in a datastore which is in memory only. Before, most of these calls
+  succeeded, but what they changed was lost, or the datafile couldn't be loaded anymore:
+  - Documents which aren't objects, such as `insert([[doc]])`, and updates with a date or an array.
+  - An `_id` which is an empty array.
+  - Modifiers with a path through anything else than objects and arrays, such as `$set: { 'createdAt.by': 'me' }`. With
+    `multi: true`, one such document stops the change for all of them.
+  - Modifiers with a name in an array which isn't a position, such as `list.length`, or with a position more than 1,500,000 beyond
+    its end, or one which would make it longer than 100,000,000.
 - `ensureIndex` and `removeIndex` take effect in the order of your calls, like all other operations. Before, they changed the
   index right away, so a new unique index could refuse an insert which you had called before it. Before loading, they still
   don't wait.
-- If loading again can't rewrite the datafile, the warning `index-dropped` comes when that load has ended, and not with the
-  next rewrite.
-- With a datafile, inserting and updating change the values which can't be saved. Before, they only changed with the next load.
-  `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null`, and fields which are `undefined` are left out.
-  So the document you get back from `insert({ a: Infinity })` has `a: null`. A search for `Infinity` finds nothing, and an upsert
-  with `Infinity` in its query inserts a new document each time. If you use `$min` or `$max` on a field, leave it out at first,
-  and don't start with `Infinity`. Datastores which are in memory only keep these values.
-- What can't be saved is refused with an error, and nothing is changed, also in a datastore which is in memory only. Before, most
-  of these calls succeeded, but the change was gone after loading, or the datafile couldn't be loaded anymore:
-  - Documents which aren't objects, such as `insert('text')` or `insert([[doc]])`, and updates with a date or an array.
-  - An `_id` which is an empty array.
-  - Modifiers with a path through something which isn't an object or an array, such as `$set: { 'createdAt.by': 'me' }` or a path
-    through `null`.
-  - Modifiers with a name in an array which isn't a position, such as `list.-1` or `list.length`, or with a position more than
-    1,500,000 beyond its end, or one which would make it longer than 100,000,000.
-- With `multi: true`, one document for which the path of a modifier doesn't work now stops the change for all of them, with that
-  error. Before, such a document was skipped silently and the others were changed.
-- The datafile contains checksums. Each save starts with a line such as `{"$$batch":["9a3f01c2"]}`, with one checksum for each of
-  its other lines. When the datafile is rewritten, there is a line `{"$$block":[...]}` before every 1,000 lines, or earlier if they
-  are long. This takes 25 bytes for saving one document, and about 11 bytes per document in a rewritten file. Serialization hooks
-  get these lines, too. Older versions ignore them.
-- A save is loaded completely or not at all. If a crash or a power cut has cut the last one short, all of it is left out, with the
-  new warning `incomplete-save`. Before, some of the documents which you had saved with one call could be there, and others not. This
-  can still happen for a save which an older version has written.
-- Damage in the datafile is reported with the new warning `damaged`, with the number of lines and the first ten line numbers. Before,
-  lines which couldn't be read vanished without a word. Lines which were changed but can still be read are kept as before, and lines
-  which are missing are noticed, too. If the datafile is damaged and a unique index refuses its documents, the error says both.
+- `db.indexes` and `db.ttlIndexes` inherit nothing anymore, so `db.indexes.hasOwnProperty('a')` fails. Use
+  `Object.hasOwn(db.indexes, 'a')`.
+
+Datafiles:
+
+- The datafile contains lines with checksums, `{"$$batch":[...]}` before each save and `{"$$block":[...]}` in a compacted file.
+  Serialization hooks get them, too. If another program of yours reads the file, it has to skip them. Older versions of NeDB do.
+  They take 25 bytes for a save of one document, and about 11 bytes per document in a compacted file.
+- If a datafile is damaged or ends with an unfinished save, loading keeps a copy of it, such as
+  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. NeDB doesn't delete these copies, also not with `dropDatabase`, so do that yourself.
+- If a damaged datafile can't be copied and repaired, for example because the disk is full, loading succeeds, but every save fails
+  until both work.
 - With `corruptAlertThreshold: 0`, loading also fails if lines were changed or are missing. Otherwise, only lines which can't be read
   count, as before.
-- Before loading repairs a datafile which is damaged or ends with an unfinished save, it copies the file to a name such as
-  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. The warnings have this name as `copy`. NeDB doesn't delete these copies, also not with
-  `dropDatabase`. If the file can't be copied and repaired, for example because the disk is full, loading succeeds, but the file stays
-  as it is, and every save fails until both work. Before, loading removed damaged lines without keeping them.
-- Loading doesn't rewrite the datafile if it is compact already. `compaction.done` is still emitted then. With serialization hooks or a
-  `fileMode`, loading always rewrites it, as before. If your backups are hard links to the datafile, copy it instead now, since your next
-  saves change the same file.
+- Loading doesn't rewrite the datafile if it is compact already, unless there are serialization hooks or a `fileMode`.
+  `compaction.done` is still emitted. If your backups are hard links to the datafile, copy it instead now, since your next saves
+  change the same file.
 
-- NeDB notices if something else changes the datafile, such as another program, or a second datastore with the same `filename`. Before,
-  the next compaction or load of one program deleted what the other one had saved, without a word. See the new section
-  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile):
-  - A save is still added to the file, with the new warning `changed-elsewhere`, once until you load again. `compactDatafile` fails with
-    the `errorType` `datafileChanged`, and automatic compactions are skipped, with the same warning.
-  - If the datafile was deleted or emptied while your program was running, the next save writes all documents from memory again, with
-    this warning. Before, the file only had what was saved after that.
-  - In browsers, `compactDatafile` also fails once another tab has changed something. Before, it deleted that. Saves of other tabs are
-    normal there and give no warning.
-  - A load which finds that the file has changed before it could rewrite it reads it again. Two programs which load the same file at
-    the same time could cut it before, or fail with `ENOENT`.
+Several programs, or browser tabs, with the same datafile:
 
-### Fixed
-
-- If a save fails and what was written of it can't be cut off again, the next save rewrites the datafile. Before, the save which had
-  failed could be there after loading, together with later ones.
-- If loading again leaves out an index, but can't rewrite the datafile, the next save rewrites it. Before, that save was added to the
-  file which still had the index, and then it couldn't be loaded anymore.
-- Removing an index which 2.1.0 or older has written with a list, such as `['a', 'b']` for `a.b`, lasts, also if loading again
-  couldn't rewrite the datafile. Before, the index came back with the next load.
-- An index on a field such as `constructor` or `toString` works. Before, `ensureIndex` did nothing for it, so `unique` wasn't
-  enforced. So if your data already has duplicates there, `ensureIndex` with `unique` fails now. An index on `__proto__`, which no
-  document has, is refused with an error.
-- `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
-- A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
-  `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
-  only one of the documents was left after loading.
-- `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
-- An array of a class of its own, such as `class List extends Array`, is saved as an array, also if the class has a function
-  `toJSON`. Before, memory and the datafile could hold different values.
-- A list with holes, such as `new Array(2)`, can be in an indexed field, also if an update leaves the holes there, as
-  `$set: { 'list.5': 1 }` on a short list does.
-- `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
-- A projection leaves out paths through `__proto__`, which no document has. Through an array, such as `{ 'list.__proto__': 1 }`,
-  it failed.
-- An error which a listener of `compaction.done` throws is an uncaught exception, as for callbacks. Before, loading or compacting
-  failed with it, although the datafile was already rewritten.
-
-### Security
-
-- Updates and projections can't change the prototype of all objects anymore (known as CVE-2021-23395 for `nedb`). Before,
-  `$set: { '__proto__.x': 1 }` gave every object in your program a field `x`, and a projection could remove functions such as
-  `toString` from them. If your app passes on modifiers or projections from outside, please update. Modifiers with a path through
-  `__proto__` are refused now, and a field called `__proto__` is left out of documents.
+- If something else has changed the datafile, `compactDatafile` fails with the `errorType` `datafileChanged`, until you call
+  `loadDatabase`. In browsers, that is the case once another tab has saved something. Automatic compactions are skipped then. See
+  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
+- If the datafile is deleted or emptied while your program is running, the next save writes all documents from memory again. Before,
+  the file only had what was saved after that. To remove everything, use `dropDatabase`.
 
 ### Improved
 
-- The sorted tree of the indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
-  With 100,000 documents, inserting, updating and removing take less than half the time, and `findOne` about a third less.
-  Searching for ranges takes as long as before. `nedb.min.js` is about 5 KB larger when compressed with gzip.
-- Loading and compacting write the datafile in pieces, so they need less memory. Compacting a datafile of 200 MB needed
-  about 35 MB, instead of 300 MB. In browsers and React Native, the whole file still has to be in memory.
+- A save is loaded completely or not at all. If a crash or a power cut has cut the last one short, all of it is left out, with the
+  new warning `incomplete-save`. Before, you could find some of the documents which you had saved with one call, and others not.
+- Damage in the datafile is reported with the new warning `damaged`, also if lines were changed or are missing. Before, lines which
+  couldn't be read vanished without a word. If a unique index refuses the documents of a damaged file, the error says so.
+- Changes of other programs aren't overwritten anymore. Before, the next compaction of one program deleted what another one had
+  saved, without a word. Now there is the new warning `changed-elsewhere`, and saves are still added to the file.
+- Loading a compact datafile takes a quarter to a half less time. But if the file has to be rewritten, loading takes 16 to 28%
+  longer with documents of 20 KB or more, and about 13% longer after many single saves. In browsers, such a load takes about 50%
+  longer, and compacting 50,000 documents took 125 ms instead of 50 ms.
+- Compacting needs far less memory: for a datafile of 200 MB less than 30 MB, and not 300 MB. In browsers and React Native, the whole
+  file still has to be in memory.
+- Inserting, updating or removing 100,000 documents with one call takes a fifth to a half less time, since the sorted tree of the
+  indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
+- `nedb.min.js` has 37 KB when compressed with gzip, instead of 27 KB.
+
+### Fixed
+
+- If a save failed and what was written of it couldn't be cut off again, it could be there after loading. Now the next save
+  rewrites the datafile.
+- If loading again couldn't rewrite the datafile, an index which was left out or removed could come back with the next load, and then
+  the file couldn't be loaded anymore.
+- If two programs loaded the same datafile at the same time, loading could fail with `ENOENT`, or cut the file short.
+- A unique index accepted values which are the same once they are saved, such as `Infinity` next to `null`, or `{ a: undefined }`
+  next to `{}`. Then the datafile couldn't be loaded anymore. With such `_id`s, only one of the documents was left after loading.
+- `ensureIndex` did nothing for a field such as `constructor` or `toString`, so `unique` wasn't enforced. If your documents already
+  have duplicates there, `ensureIndex` fails now.
+- After `removeIndex('_id')`, every insert or load failed. Now it is refused with an error.
+- `$addToSet` added values such as `Infinity` or `{ a: undefined }` again after loading.
+- An array of a class of its own, such as `class List extends Array`, could be something else after loading, if the class has a
+  function `toJSON`. Now it is saved as an array.
+- Lists with holes, such as `new Array(2)`, were refused in an indexed field, also if an update had left the holes, as
+  `$set: { 'list.5': 1 }` does in a short list.
+- `$unset`, and projections which omit fields, failed if their path goes through `null`. Now they do nothing.
+- If a listener of `compaction.done` threw an error, loading or compacting failed, although the datafile was already rewritten. Now
+  it is an uncaught exception, as for callbacks.
+
+### Security
+
+- Updates and projections can't change the prototype of all objects anymore. This problem is known as CVE-2021-23395 for the package
+  `nedb`, which has no fixed version. Before, `$set: { '__proto__.x': 1 }` or `$set: { 'constructor.prototype.x': 1 }` gave every
+  object in your program a field `x`, and a projection could remove functions such as `toString` from them. If your app passes on
+  modifiers or projections from outside, please update. Modifiers and indexes with a path through `__proto__` are refused now, and
+  projections leave it out.
 
 ## [3.0.0]
 
