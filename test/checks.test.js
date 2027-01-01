@@ -1,7 +1,7 @@
 /* eslint-env mocha */
 const zlib = require('zlib')
 const { assert } = require('chai')
-const { CheckReader, getCheckLine, getChecksum } = require('../lib/checks')
+const { CheckReader, getCheckLine, getChecksum, parseCheckLine } = require('../lib/checks')
 const model = require('../lib/model')
 
 const ada = '{"_id":"k1","name":"Ada"}'
@@ -20,6 +20,18 @@ describe('Check lines', function () {
     assert.equal(getCheckLine('$$batch', [ada]), `{"$$batch":["${zlib.crc32(ada).toString(16).padStart(8, '0')}"]}`)
     assert.equal(getCheckLine('$$block', ['123456789', '']), '{"$$block":["cbf43926","00000000"]}')
     assert.deepEqual(model.deserialize(getCheckLine('$$block', ['123456789', ''])), { $$block: ['cbf43926', '00000000'] })
+  })
+
+  it('A check line is parsed like any JSON, however many checksums it has', function () {
+    const single = getCheckLine('$$batch', [ada])
+    for (const line of [
+      single, getCheckLine('$$block', [ada]), getCheckLine('$$batch', [ada, ada]), '{"$$batch":[]}', '{"$$batch":["cbf4392"]}',
+      '{"$$batch":["CBF43926"]}', '{"$$batch":["\\u0030bf439"]}', '{"$$batch":["cbf43926"],"_id":1}', `${single} `
+    ]) assert.deepEqual(parseCheckLine(line), JSON.parse(line), line)
+    for (const line of [single.slice(0, -1), `${single}x`, `${single}${single}`, single.replace(':', '')]) {
+      assert.throws(() => parseCheckLine(line), SyntaxError)
+    }
+    for (const line of [ada, ` ${single}`, '{"$$indexRemoved":"a"}', '']) assert.isNull(parseCheckLine(line))
   })
 })
 
