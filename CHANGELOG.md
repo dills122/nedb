@@ -8,7 +8,7 @@ except for some with damaged lines (see "Files").
 
 ### Changed
 
-Please read these before you upgrade. The README has more about each of them, in "Upgrading from 2.x".
+Please read these before you upgrade. The README has more about most of them, in "Upgrading from 2.x".
 
 Calls:
 
@@ -28,9 +28,9 @@ Indexes:
 - The names of indexed fields can't contain a comma. Loading leaves out an existing index on such a field, and reports it
   with the warning `index-dropped`. The documents stay as they are.
 - `ensureIndex` and `removeIndex` don't write anything before the datastore is loaded. Loading saves the changes.
-- `removeIndex` takes a list of fields for an index over several fields. Before, such a list was the path to one field. An
-  index which 2.x created with a list is loaded as an index on that path. Once 2.x has compacted the datafile, it is loaded
-  as an index over several fields.
+- A list of fields given to `ensureIndex` or `removeIndex` means an index over several fields. Before, such a list was the
+  path to one field. An index which 2.x created with a list is loaded as an index on that path. Once 2.x has compacted the
+  datafile, it is loaded as an index over several fields.
 - An insert called right before `removeIndex`, without waiting for it, can still be refused by that index.
 - `ensureIndex` and `removeIndex` never call back before they return. Before, they did in a datastore which is in memory only,
   and with a datafile, `ensureIndex` did if the index existed or the call failed.
@@ -83,9 +83,9 @@ Documents which were lost or hidden:
 - If looking for the datafile failed, for example because of an I/O error, loading replaced it with an empty one. Now loading
   fails.
 - Loading emptied a file which isn't a datafile, if it has a single line, or lines of JSON. Now loading fails in most cases, and
-  the file stays as it is. Some are still emptied: any file with `corruptAlertThreshold: 1`, lines of JSON
-  next to one which has an `_id`, and a file with a single line and no line break at its end, if there are serialization
-  hooks, or if it starts with `{` or a NUL byte and isn't JSON.
+  the file stays as it is. Some are still emptied: any file with `corruptAlertThreshold: 1`, lines of JSON next to one with
+  an `_id`, and a file with a single line and no line break at its end, if there are serialization hooks, or if it starts
+  with `{` or a NUL byte and isn't JSON.
 - The first document was lost if the datafile starts with a byte order mark, as some editors on Windows add it.
 - A document was lost if `afterSerialization` returned a line break. Now the save fails.
 - After a document was removed or updated, a search using an index could miss another one, if the first one had two equal
