@@ -7,7 +7,9 @@ const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const model = require('../lib/model')
 const storage = require('../lib/storage')
+const Executor = require('../lib/executor')
 const { callbackify } = require('util')
+const { spawnSync } = require('child_process')
 
 const { assert } = chai
 chai.should()
@@ -311,4 +313,121 @@ describe('Executor', function () {
       testExecutorWorksWithoutCallback(d, done)
     })
   }) // ==== End of 'With non persistent database' ====
+
+  describe('Other events', function () {
+    const busy = ms => {
+      const end = Date.now() + ms
+      while (Date.now() < end);
+    }
+
+    // Searches which take 5 ms each, and how many of them had run, and had ended for the caller, when a timer got its turn
+    const script = `
+      const Datastore = require('./')
+      const busy = ${busy}
+      const main = async () => {
+        const db = new Datastore()
+        await db.insertAsync({ _id: 1 })
+        const ways = {
+          'waiting calls': (query, onEnd) => Promise.all(Array.from({ length: 30 }, () => db.findOneAsync(query).then(onEnd))),
+          'chain of promises': async (query, onEnd) => { for (let i = 0; i < 30; i++) onEnd(await db.findOneAsync(query)) },
+          'chain of callbacks': (query, onEnd) => new Promise(resolve => {
+            let left = 30
+            const next = () => db.findOne(query, () => { onEnd(); if (--left) next(); else resolve() })
+            next()
+          })
+        }
+        const results = {}
+        for (const [name, run] of Object.entries(ways)) {
+          let [ran, ended, timer] = [0, 0, null]
+          setTimeout(() => { timer = { ran, ended } }, 1)
+          await run({ $where () { busy(5); ran += 1; return true } }, () => { ended += 1 })
+          results[name] = { timer, ended }
+        }
+        console.log(JSON.stringify(results))
+      }
+      main()`
+
+    const run = prepare => {
+      const { stdout, stderr, status, signal } = spawnSync(process.execPath, ['-e', prepare + script], { encoding: 'utf8', timeout: 8000 })
+      assert.deepEqual([stderr, status, signal], ['', 0, null]) // It ends by itself
+      const results = JSON.parse(stdout)
+      assert.deepEqual(Object.keys(results), ['waiting calls', 'chain of promises', 'chain of callbacks'])
+      for (const { ended } of Object.values(results)) assert.equal(ended, 30)
+      return results
+    }
+
+    for (const [name, prepare] of [['setImmediate', ''], ['a MessageChannel if there is no setImmediate', 'delete globalThis.setImmediate;']]) {
+      it(`Have their turn while searches run, with ${name}`, function () {
+        for (const [way, { timer }] of Object.entries(run(prepare))) {
+          assert.isNotNull(timer, way)
+          assert.isBelow(timer.ran, 10, way)
+          // With callbacks, the one of the last search can come after the timer
+          if (way !== 'chain of callbacks') assert.equal(timer.ended, timer.ran, way)
+        }
+      })
+    }
+
+    it('Searches also work if there is neither setImmediate nor MessageChannel', function () {
+      run('delete globalThis.setImmediate; delete globalThis.MessageChannel;')
+    })
+
+    it('Only have a turn if 10 ms have passed since the last one, or if the clock was set back', async function () {
+      const executor = new Executor()
+      executor.ready = true
+      const { now } = Date
+      let time = executor._lastTurn
+      let hadTurn = false
+      const turnsAfter = []
+      Date.now = () => time
+      try {
+        // How long each task takes
+        await Promise.all([4, 4, 4, 4, 4, 4, 4, -1000, 4, 4, 4, 4].map((ms, i) => executor.pushAsync(async () => {
+          if (hadTurn) turnsAfter.push(i - 1)
+          hadTurn = false
+          setImmediate(() => { hadTurn = true })
+          time += ms
+        })))
+      } finally {
+        Date.now = now
+      }
+      assert.deepEqual(turnsAfter, [2, 5, 7, 10])
+    })
+
+    it('A fake setImmediate, as tests use it to control callbacks, doesn\'t stop the operations', async function () {
+      const executor = new Executor()
+      executor.ready = true
+      const original = globalThis.setImmediate
+      globalThis.setImmediate = () => {}
+      try {
+        for (let i = 0; i < 3; i++) await executor.pushAsync(async () => { busy(11) })
+      } finally {
+        globalThis.setImmediate = original
+      }
+    })
+
+    it('Tasks still run one at a time and in order, also the ones called while other events have their turn', async function () {
+      const executor = new Executor()
+      executor.ready = true
+      const events = []
+      const push = name => executor.pushAsync(async () => {
+        events.push(`start ${name}`)
+        busy(6)
+        await null
+        events.push(`end ${name}`)
+      })
+      const late = []
+      setTimeout(() => {
+        events.push('timer')
+        late.push(push('late 1'), push('late 2'))
+      }, 1)
+      await Promise.all(Array.from({ length: 8 }, (_, i) => push(i)))
+      await Promise.all(late)
+
+      const timer = events.indexOf('timer')
+      assert.isBelow(timer, 8)
+      assert.equal(timer % 2, 0) // Between two tasks
+      events.splice(timer, 1)
+      assert.deepEqual(events, [0, 1, 2, 3, 4, 5, 6, 7, 'late 1', 'late 2'].flatMap(name => [`start ${name}`, `end ${name}`]))
+    })
+  }) // ==== End of 'Other events' ====
 })

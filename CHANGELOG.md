@@ -22,8 +22,6 @@ Calls:
 - `setAutocompactionInterval` throws an error if the interval isn't a number. Before, it took 5 seconds.
 - The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
 - Some error messages have other words. `errorType` is the same.
-- In browsers, a chain of callbacks which only reads, or uses a datastore in memory only, doesn't let the page have a turn
-  until it ends.
 
 Indexes:
 
