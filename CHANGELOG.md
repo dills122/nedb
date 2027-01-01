@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.0.0] - unreleased
+## [3.0.0]
 
 This version is built on [@seald-io/nedb](https://github.com/seald/nedb) 4.1.2 (84b6fc9). Their history is in
 [CHANGELOG-seald.md](CHANGELOG-seald.md). The callbacks work as in 2.1.0, and it opens the datafiles of all older versions,
@@ -55,7 +55,7 @@ Files:
 
 Code which goes deeper:
 
-- The files for browsers need Chrome or Edge 85, Firefox 79, Safari 14, or newer.
+- The files for browsers need Chrome or Edge 80, Firefox 74, Safari 13.1, or newer.
 - webpack 4 can't read the code. Use webpack 5 or newer.
 - `Datastore` is a class, so `Datastore.call(this)` doesn't work anymore. Use `class MyDatastore extends Datastore`.
 - Cursors can be awaited. So if an `async` function returns one, its caller gets the documents.
@@ -118,6 +118,11 @@ Others:
 
 Against their version 4.1.2, these have changed:
 
+- Of "Changed" above, these apply to you, too: an index on a field with a comma, index changes before loading, an insert
+  right before `removeIndex`, `NaN` and invalid dates, names with `$`, an `_id` which is an array, lines of JSON which aren't
+  from NeDB, newer browsers, and webpack 5.
+- The TypeScript types are corrected, mainly of cursors and lists of documents. So TypeScript can now find mistakes in your
+  code which it didn't see before.
 - Callbacks are also called without `process.nextTick`, which React Native and many bundlers don't have. Their version
   needs it there, and calls nothing without it.
 - A deprecated call warns the first time only, not every time.
@@ -149,7 +154,6 @@ Against their version 4.1.2, these have changed:
 - `removeIndex` takes a list of fields, in any order.
 - The callbacks of `loadDatabase`, `ensureIndex` and `removeIndex` don't get an extra `undefined` anymore, and a failed
   `update` only passes on the error.
-- Most of what is under "Fixed" above also applies to their version. [docs/seald-bug-report.md](https://github.com/dills122/nedb/blob/master/docs/seald-bug-report.md)
-  has a script for each problem.
+- Most of what is under "Fixed" above also applies to their version.
 - The files for browsers can also be loaded in web workers, with `require()` and with AMD.
 - Node.js 22.12.0 or newer is needed.

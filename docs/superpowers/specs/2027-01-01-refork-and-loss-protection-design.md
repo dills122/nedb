@@ -1,6 +1,6 @@
 # Re-fork from seald and strengthen loss protection
 
-Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). Nothing here is built yet.
+Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). 3.0.0 is built. 3.1.0 and 3.2.0 aren't.
 
 ## What and why
 
@@ -183,6 +183,10 @@ The second and fourth rows come from tests. Seald's version refused to open a fi
 ---
 
 ## Release 3.1.0: loss protection
+
+### First step: simplify how indexes are changed
+
+`ensureIndex` and `removeIndex` do all their work in their own turn, as they already do after `dropDatabase`. Then most of `_savedIndexes`, `_unsavedIndexes`, `_laterIndexChanges`, `waitingDrops` and `_droppedIndexes` can go. After that, the part of `_parseAsync` which merges index lines gets a function of its own.
 
 ### Check lines
 

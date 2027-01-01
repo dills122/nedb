@@ -41,7 +41,7 @@ With Bower, `bower install dills122/nedb` gets you the files for browsers, in
   and 26.
 - Version 1.9.2 is the last one for older versions of Node.js.
 - Electron has to contain Node.js 22.12.0 or newer. We don't test it ourselves.
-- The files for browsers need Chrome or Edge 85, Firefox 79, Safari 14, or
+- The files for browsers need Chrome or Edge 80, Firefox 74, Safari 13.1, or
   newer. They are tested in Chromium.
 
 Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x).
@@ -232,6 +232,8 @@ there, and others not.
 - **What another program changes while your datastore is open.** NeDB doesn't
   notice it. The next compaction overwrites it, and your next save can be lost,
   too. So call `loadDatabaseAsync` after such a change, before you save anything.
+- **Documents whose `_id`s become the same when they are saved,** such as `Infinity`
+  and `null`, or `{ a: undefined }` and `{}`. Only one of them is left after loading.
 
 #### Permissions of the datafile
 
@@ -741,6 +743,9 @@ Good to know:
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
   remove it and create it again.
+- **Wait for your inserts before you create or remove a `unique` index.** Otherwise,
+  the new index can already refuse an insert which you called before it, and a
+  removed one still can.
 - **You can create and remove indexes before loading.** Loading then saves the
   changes. If the datafile already has the index, your options replace all of its
   options. If the documents violate a new unique index, loading fails, and the
