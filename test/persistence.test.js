@@ -3740,6 +3740,15 @@ describe('Persistence', function () {
       assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
     })
 
+    it('If the datafile lacks an index on a field such as constructor, and the load could not rewrite it, the next save does', async function () {
+      await d.ensureIndexAsync({ fieldName: 'constructor' })
+      fs.writeFileSync(testDb, '{"_id":"1"}\n')
+      failRewrite()
+      await assertRejects(d.loadDatabaseAsync(), /EIO/)
+      await d.insertAsync({ _id: '2' })
+      assert.deepEqual(Object.keys((await load()).indexes), ['_id', 'constructor'])
+    })
+
     for (const [before, now, docs] of [
       ['unique', 'not unique', [{ _id: '1', b: 1 }, { _id: '2', b: 1 }]],
       ['not sparse', 'sparse', [{ _id: '1' }, { _id: '2' }]]

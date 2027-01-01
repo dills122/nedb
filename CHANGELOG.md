@@ -21,7 +21,9 @@
   - Modifiers with a path through something which isn't an object or an array, such as `$set: { 'createdAt.by': 'me' }` or a path
     through `null`.
   - Modifiers with a name in an array which isn't a position, such as `list.-1` or `list.length`, or with a position more than
-    1,500,000 beyond its end.
+    1,500,000 beyond its end, or one which would make it longer than 100,000,000.
+- With `multi: true`, one document for which the path of a modifier doesn't work now stops the change for all of them, with that
+  error. Before, such a document was skipped silently and the others were changed.
 - The datafile contains checksums. Each save starts with a line such as `{"$$batch":["9a3f01c2"]}`, with one checksum for each of
   its other lines. When the datafile is rewritten, there is a line `{"$$block":[...]}` before every 1,000 lines, or earlier if they
   are long. This takes 25 bytes for saving one document, and about 11 bytes per document in a rewritten file. Serialization hooks
@@ -48,6 +50,9 @@
   failed could be there after loading, together with later ones.
 - If loading again leaves out an index, but can't rewrite the datafile, the next save rewrites it. Before, that save was added to the
   file which still had the index, and then it couldn't be loaded anymore.
+- An index on a field such as `constructor` or `toString` works. Before, `ensureIndex` did nothing for it, so `unique` wasn't
+  enforced. So if your data already has duplicates there, `ensureIndex` with `unique` fails now. An index on `__proto__`, which no
+  document has, is refused with an error.
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 - A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
@@ -55,8 +60,11 @@
 - `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
 - An array of a class of its own, such as `class List extends Array`, is saved as an array, also if the class has a function
   `toJSON`. Before, memory and the datafile could hold different values.
-- A list with holes, such as `new Array(2)`, can be in an indexed field.
+- A list with holes, such as `new Array(2)`, can be in an indexed field, also if an update leaves the holes there, as
+  `$set: { 'list.5': 1 }` on a short list does.
 - `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
+- A projection leaves out paths through `__proto__`, which no document has. Through an array, such as `{ 'list.__proto__': 1 }`,
+  it failed.
 - An error which a listener of `compaction.done` throws is an uncaught exception, as for callbacks. Before, loading or compacting
   failed with it, although the datafile was already rewritten.
 
