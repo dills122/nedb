@@ -137,8 +137,8 @@ wait.
 - With `autoload` and no `onload`, a failed load throws an uncaught exception.
   Catching `db.autoloadPromise` doesn't prevent that.
 - You can load again at any time, to read a datafile which was changed by
-  something else. If the file can't be read, is damaged, or violates a unique
-  index, your datastore stays as it was.
+  something else. If the file can't be read, has too much damage, or violates a
+  unique index, your datastore stays as it was.
 
 If you need several collections, create one datastore for each of them:
 
@@ -161,10 +161,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the lines can't be read. A last line which was
-  cut off doesn't count. With `0`, any damage is enough, also a line which was
-  changed or is missing, but not a last save which was only partly written. See
-  [What can still be lost](#what-can-still-be-lost).
+  fails if more than this part of the lines can't be read, not counting a last
+  save which was cut short. With `0`, it also fails if lines were changed or are
+  missing. See [If the datafile is damaged](#if-the-datafile-is-damaged).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
 * **afterSerialization**, **beforeDeserialization** and
@@ -240,30 +239,39 @@ documents at once, you never find only some of them. What was saved before stays
 
 #### If the datafile is damaged
 
-Loading repairs a datafile which is damaged, or which ends with an unfinished save.
-Before that, it copies the file to a name such as
-`<datafile>.damaged-2027-01-01T14-54-56-446Z`, with the current time in UTC. So you
-can still look at what was left out. The [warning](#warnings) has this name as
-`copy`.
+Loading keeps every document it can read, also from a line which was changed. It
+leaves out the lines it can't read, and emits the [warning](#warnings) `damaged`.
+Check your documents then, and use a backup if some are missing or wrong.
 
-- **NeDB doesn't delete these copies**, also not when you drop the database. Delete
-  them when you don't need them anymore. They contain your documents, and are only
-  encrypted if the datafile was. If the name of one ends with `~`, your program was
-  stopped while NeDB was writing it. It is incomplete, so you can delete it.
+With too much damage, loading fails with one of these errors, and the file stays as
+it is:
+
+- **`50% of the data file is corrupt`**: more lines can't be read than
+  `corruptAlertThreshold` allows. Check that `filename` is the right file, and that
+  your [hooks](#serialization-hooks) use the right key. Otherwise, use a backup, or
+  set `corruptAlertThreshold` to `1` once, to load what can be read.
+- **`The data file is damaged, and the given corruptAlertThreshold is 0`**: without
+  this option, NeDB loads and repairs the file.
+- **`The datafile is damaged, which can be the reason`**: a unique index refuses the
+  documents, for example because a line is missing which had changed one of them. Use
+  a backup, or correct the file by hand.
+
+Before loading repairs a datafile which is damaged, or ends with an unfinished save,
+it copies the file to a name such as `<datafile>.damaged-2027-01-01T14-54-56-446Z`,
+with the time in UTC. The warning has this name as `copy`.
+
+- **NeDB doesn't delete these copies.** Delete them when you don't need them
+  anymore. They contain your documents, and are only encrypted if the datafile was.
+  One whose name ends with `~` is incomplete, since your program was stopped
+  meanwhile, so you can delete it.
 - **If the file can't be copied and repaired**, for example because the disk is
-  full, loading still succeeds, and you can search. But the datafile stays as it
-  is, no copy is left, and the `copy` of the warning is `null`. Every save tries
-  again, and fails until both work. If you move the datafile away yourself, the
-  next save writes a new one, with all documents which were loaded, and with the
-  [permissions](#permissions-of-the-datafile) of a new datafile. Only if something
-  else has changed the datafile after it was copied, the copy stays, and the warning
-  has its name.
-- If the reason in that warning isn't about the disk, such as `Error`, one of the
-  documents can be the cause, for example because a field name was damaged into `.`.
-  Then each save fails with an error which says what is wrong with it. You can still
-  search for this document, and once you remove it, saves work again.
-- A copy which such a save has made also lies next to the datafile, but no warning
-  tells you its name.
+  full, you can still search. But the datafile stays as it is, and `copy` is `null`.
+  Every save tries again, without another warning, and fails until both work. If you
+  move the datafile away, the next save writes a new one, with all documents which
+  were loaded.
+- **If the disk isn't the reason,** a document can be, for example because a field
+  name was damaged into `.`. The error of each save says what is wrong. Once you
+  remove this document, saves work again.
 - In browsers and React Native, the copy is saved in the same place as the
   documents, under this name. To delete it there, call
   `await new Datastore({ filename: copy }).dropDatabaseAsync()`.
@@ -311,18 +319,12 @@ warning, since another tab can have dropped it.
   program crashes. But if the power fails, or the whole system crashes, the last
   saves can be gone. With its default settings, Linux writes them after about 30
   seconds.
-- **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
-  out the lines it can't read, and removes them from the datafile. They are still in
-  [the copy](#if-the-datafile-is-damaged). Lines which were changed but can still be
-  read are kept as they are. The [warning](#warnings) `damaged` tells you about
-  both, and about missing lines. If a unique index then
-  refuses the documents, loading fails, and the error also says that the file is
-  damaged. But lines which an older version has written have no checksums until they
-  are loaded once, so there, only unreadable ones are noticed.
-- **Lines of JSON which mean nothing to NeDB.** Loading removes them, however many
-  there are, and makes no copy.
-- **Files which aren't datafiles.** Loading can rewrite the file, so make sure that
-  `filename` is a datafile. NeDB refuses most other files, but not all.
+- **Damaged lines,** see [above](#if-the-datafile-is-damaged). In lines of an older
+  version, which have no checksums until they are loaded once, NeDB only notices
+  damage which makes them unreadable.
+- **Lines of JSON which aren't from NeDB.** If a file has such lines, and at least
+  one with an `_id`, loading removes them without a copy or a warning. So make sure
+  that `filename` is a datafile.
 - **What another program changes at the same moment.** NeDB looks for
   [other changes](#if-something-else-changes-the-datafile) right before it replaces
   the datafile, but this isn't a lock. What another program saves after that look, or
@@ -382,7 +384,8 @@ const db = new Datastore({
   `beforeDeserialization` can read your old lines, too, nothing in it stays
   unencrypted after the next load.
 - The first load tests them with random strings, before it touches the datafile.
-  If the same string doesn't come back, loading fails.
+  If the same string doesn't come back, loading fails with
+  `beforeDeserialization is not the reverse of afterSerialization`.
   `testSerializationHooks: false` switches this test off.
 
 ### Warnings
@@ -398,19 +401,17 @@ db.on('warning', ({ type, message, filename, ...details }) => {
 
 | `type` | What happened | Details |
 |---|---|---|
-| `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
+| `unhandled-error` | A call failed, and you gave it no callback, so its error comes here. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
-| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | `copy`: [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied and repaired |
-| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
+| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it, or only its last line if an older version wrote it. Check which of your last changes are there before you make them again. | `copy`: the name of [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied and repaired |
+| `damaged` | Lines of the datafile were changed, can't be read or are missing. See [If the datafile is damaged](#if-the-datafile-is-damaged). | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
 | `changed-elsewhere` | [Something else has changed the datafile](#if-something-else-changes-the-datafile) while your datastore was open. This comes once until you load it again. Or the datafile was missing or empty. The message says which. | |
 
-If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
-print it with `console.warn`. A warning never stops your program.
+If nobody listens, Node.js prints `[type] NeDBWarning: message`. Browsers and React
+Native print it without the type. A warning never stops your program.
 
 `message` never contains values from your documents. `error` can, for example the
 value which violates a unique index. Keep that in mind if you log it.
-
-The functions ending in `Async` always give you the error through their promise.
 
 ### Inserting documents
 
