@@ -515,6 +515,42 @@ describe('Persistence', function () {
       })
     }
 
+    const loadAsString = async (...args) => {
+      const { readFileStream } = storage
+      storage.readFileStream = undefined // as in browsers and React Native
+      try {
+        return await load(...args)
+      } finally {
+        storage.readFileStream = readFileStream
+      }
+    }
+
+    for (const [name, loadText] of [['a stream', load], ['one string', loadAsString]]) {
+      it(`Refuses a file that can't be a datafile and leaves it untouched, read as ${name}`, async function () {
+        for (const text of ['not a datafile', '\uFEFFnot a datafile', '\n\r\nnot a datafile']) {
+          const error = await loadText(text).catch(err => err)
+          assert.instanceOf(error, Error)
+          assert.match(error.message, /^100% of the data file is corrupt/)
+          assert.deepEqual({ ...error }, { corruptionRate: 1, corruptItems: 1, dataLength: 1 })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), text)
+        }
+      })
+
+      it(`Opens what a crash can leave behind, read as ${name}`, async function () {
+        const options = { corruptAlertThreshold: 0 }
+        assert.deepEqual((await loadText('{"_id":"a","x', options)).getAllData(), [])
+        assert.deepEqual((await loadText('\0'.repeat(100), options)).getAllData(), [])
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(5)) + '\0'.repeat(100), options)).getAllData(), makeDocs(5))
+
+        // It is a datafile if anything else could be read, whatever its last line looks like
+        assert.sameDeepMembers((await loadText(toLines(makeDocs(5)) + 'garbage', options)).getAllData(), makeDocs(5))
+
+        // A hook can return anything, so the start of the line says nothing
+        const hooks = { afterSerialization: s => 'x' + s, beforeDeserialization: s => s.slice(1) }
+        assert.deepEqual((await loadText('x{"_id":"a","x', { ...options, ...hooks })).getAllData(), [])
+      })
+    }
+
     it('Loads a datafile saved by a Windows editor', async function () {
       const text = '\uFEFF' + toLines(makeDocs(20)).replace(/\n/g, '\r\n')
       const db = await load(text, { corruptAlertThreshold: 0 })
