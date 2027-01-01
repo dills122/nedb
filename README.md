@@ -258,6 +258,10 @@ can still look at what was left out. The [warning](#warnings) has this name as
   [permissions](#permissions-of-the-datafile) of a new datafile. Only if something
   else has changed the datafile after it was copied, the copy stays, and the warning
   has its name.
+- If the reason in that warning isn't about the disk, such as `Error`, one of the
+  documents can be the cause, for example because a field name was damaged into `.`.
+  Then each save fails with an error which says what is wrong with it. You can still
+  search for this document, and once you remove it, saves work again.
 - A copy which such a save has made also lies next to the datafile, but no warning
   tells you its name.
 - In browsers and React Native, the copy is saved in the same place as the

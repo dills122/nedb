@@ -62,6 +62,8 @@
   failed could be there after loading, together with later ones.
 - If loading again leaves out an index, but can't rewrite the datafile, the next save rewrites it. Before, that save was added to the
   file which still had the index, and then it couldn't be loaded anymore.
+- Removing an index which 2.1.0 or older has written with a list, such as `['a', 'b']` for `a.b`, lasts, also if loading again
+  couldn't rewrite the datafile. Before, the index came back with the next load.
 - An index on a field such as `constructor` or `toString` works. Before, `ensureIndex` did nothing for it, so `unique` wasn't
   enforced. So if your data already has duplicates there, `ensureIndex` with `unique` fails now. An index on `__proto__`, which no
   document has, is refused with an error.

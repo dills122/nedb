@@ -2710,6 +2710,23 @@ describe('Persistence', function () {
       assert.lengthOf(findCopies(testDb), 1) // Nothing is damaged anymore
     })
 
+    it('An index which 2.1.0 wrote with a list is removed for good, also if the load could not rewrite the datafile', async function () {
+      const list = '{"$$indexCreated":{"fieldName":["a","b"],"unique":true,"sparse":false}}\n'
+      const path = '{"$$indexCreated":{"fieldName":"a.b","unique":true,"sparse":false}}\n'
+      for (const indexes of [list, list + path, path + list]) {
+        const db = (await load('')).db
+        fs.writeFileSync(testDb, '{"_id":"1","a":{"b":1}}\n' + indexes) // Such as a backup
+        storage.crashSafeWriteFileLinesAsync = async () => { throw diskFull }
+        await assertRejects(db.loadDatabaseAsync(), /ENOSPC/)
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await db.removeIndexAsync('a.b')
+        await db.insertAsync({ _id: '2', a: { b: 1 } })
+        const reloaded = await load()
+        assert.isNull(reloaded.error)
+        assert.deepEqual(Object.keys(reloaded.db.indexes), ['_id'])
+      }
+    })
+
     it('If the copy can not be removed after that, the reason is still why the rewrite has failed', async function () {
       storage.crashSafeWriteFileLinesAsync = async () => { throw diskFull }
       storage.unlinkAsync = async () => { throw new Error('EACCES') }
@@ -2719,6 +2736,21 @@ describe('Persistence', function () {
       assert.strictEqual(await db.insertAsync({ _id: 'k4' }).catch(err => err), diskFull)
     })
 
+    it('If a document can not be saved again, it can be found and removed, and then saves work again', async function () {
+      const contents = '{"$$block":["00000000"]}\n{"_id":"1",".":1}\n'
+      const { db, error, warnings } = await load(contents)
+      assert.isNull(error)
+      assert.include(warnings[0].message, 'could not be copied and rewritten (Error)')
+      await assertRejects(db.insertAsync({ _id: '2' }), 'Field names cannot contain a .')
+      assert.deepEqual(await db.findAsync({}), [{ _id: '1', '.': 1 }])
+      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+      await db.removeAsync({ _id: '1' })
+      await db.insertAsync({ _id: '2' })
+      assert.deepEqual((await load()).db.getAllData(), [{ _id: '2' }])
+      assert.deepEqual(findCopies(testDb).map(copy => fs.readFileSync(copy, 'utf8')), [contents])
+    })
+
     it('The warning says why it could not be copied and rewritten', async function () {
       const eio = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
       for (const [error, reason] of [
@@ -2726,6 +2758,9 @@ describe('Persistence', function () {
         [Object.assign(new Error('Failed to flush to storage'), { errorOnFsync: eio }), 'EIO'],
         [Object.assign(new Error('Failed to flush to storage'), { errorOnFsync: undefined, errorOnClose: eio }), 'EIO'],
         [new TypeError('contents of a document'), 'TypeError'],
+        [new DOMException('The storage is full', 'QuotaExceededError'), 'QuotaExceededError'], // Its code is a number
+        [new DOMException('Something failed', 'UnknownError'), 'UnknownError'], // Its code is 0
+        [Object.assign(new Error(), { name: '' }), 'unknown reason'],
         [undefined, 'unknown reason'] // A hook can fail without giving one
       ]) {
         storage.crashSafeWriteFileLinesAsync = () => Promise.reject(error)
