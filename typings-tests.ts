@@ -399,6 +399,7 @@ db.on('warning', warning => {
   warning.indexName // $ExpectType string | undefined
   warning.count // $ExpectType number | undefined
   warning.lines // $ExpectType number[] | undefined
+  warning.copy // $ExpectType string | null | undefined
   // @ts-expect-error
   warning.notExistingKey // should fail
 })

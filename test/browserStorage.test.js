@@ -180,6 +180,8 @@ describe('Browser storage', function () {
         ['setItem', () => storage.appendFileAsync('d', 'new\n')],
         ['getItem', () => storage.readFileAsync('d')],
         ['getItem', () => storage.existsAsync('d')],
+        ['getItem', () => storage.copyFileAsync('d', 'e')],
+        ['setItem', () => storage.copyFileAsync('d', 'e')],
         ['removeItem', () => storage.unlinkAsync('d')]
       ]) {
         driver.fail[method] = null
@@ -308,6 +310,44 @@ describe('Browser storage', function () {
       assert.deepEqual(driver.stored, { d: 'a\nb\nc\n' })
       await storage.crashSafeWriteFileLinesAsync('d', (async function * () {})())
       assert.deepEqual(driver.stored, { d: '' })
+    })
+
+    it('Copies data, but never over something which is there', async function () {
+      driver.stored = { d: 'a\n', e: 'b\n', empty: '' }
+      await storage.copyFileAsync('d', 'f')
+      for (const to of ['e', 'empty']) await assertRejects(storage.copyFileAsync('d', to), `${to} exists already`)
+      assert.deepEqual(driver.stored, { d: 'a\n', e: 'b\n', empty: '', f: 'a\n' })
+    })
+
+    it('Damaged data are copied before they are repaired, and a warning has the name of the copy', async function () {
+      const damaged = '{"$$block":["00000000"]}\n{"_id":"1","é":1}\n'
+      driver.stored.d = damaged
+      const db = new Datastore({ filename: 'd' })
+      const warned = new Promise(resolve => db.on('warning', resolve))
+      await db.loadDatabaseAsync()
+      const { type, copy } = await warned
+      assert.equal(type, 'damaged')
+      assert.match(copy, /^d\.damaged-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z$/)
+      assert.deepEqual(Object.keys(driver.stored).sort(), ['d', copy])
+      assert.equal(driver.stored[copy], damaged)
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1', é: 1 }])
+
+      // Dropping the datastore doesn't remove the copy
+      await db.dropDatabaseAsync()
+      assert.deepEqual(driver.stored, { [copy]: damaged })
+    })
+
+    it('Data which are compact already are not written again by loading', async function () {
+      const db = await openAsync()
+      await db.insertAsync({ _id: '1' })
+      await db.loadDatabaseAsync()
+      const { setItem } = store
+      store.setItem = () => assert.fail('should not write')
+      try {
+        assert.deepEqual(ids(await openAsync()), ['1'])
+      } finally {
+        store.setItem = setItem
+      }
     })
 
     it('Saves and rewrites have check lines, and are written at once', async function () {

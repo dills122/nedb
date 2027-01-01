@@ -93,7 +93,9 @@ describe('React Native storage', function () {
       ['removeItem', () => storage.unlinkAsync('d')],
       ['getItem', () => storage.renameAsync('d', 'e')],
       ['setItem', () => storage.renameAsync('d', 'e')],
-      ['removeItem', () => storage.renameAsync('missing', 'd')]
+      ['removeItem', () => storage.renameAsync('missing', 'd')],
+      ['getItem', () => storage.copyFileAsync('d', 'e')],
+      ['setItem', () => storage.copyFileAsync('d', 'e')]
     ]) {
       fail[method] = failure
       await assertRejects(run(), isFailure)
@@ -129,6 +131,27 @@ describe('React Native storage', function () {
       assert.deepEqual(db.getAllData(), [{ _id: '1' }])
       assert.deepEqual(rows(), [{ _id: '1' }])
     }
+  })
+
+  it('Copies data, but never over something which is there', async function () {
+    stored = new Map([['d', 'a\n'], ['e', 'b\n'], ['empty', '']])
+    await storage.copyFileAsync('d', 'f')
+    for (const to of ['e', 'empty']) await assertRejects(storage.copyFileAsync('d', to), `${to} exists already`)
+    assert.deepEqual([...stored], [['d', 'a\n'], ['e', 'b\n'], ['empty', ''], ['f', 'a\n']])
+  })
+
+  it('Damaged data are copied before they are repaired, and a warning has the name of the copy', async function () {
+    const damaged = '{"$$block":["00000000"]}\n{"_id":"1","é":1}\n'
+    stored.set('d', damaged)
+    const db = new Datastore({ filename: 'd' })
+    const warned = new Promise(resolve => db.on('warning', resolve))
+    await db.loadDatabaseAsync()
+    const { type, copy } = await warned
+    assert.equal(type, 'damaged')
+    assert.match(copy, /^d\.damaged-[\dTZ-]+$/)
+    assert.deepEqual([...stored.keys()].sort(), ['d', copy])
+    assert.equal(stored.get(copy), damaged)
+    assert.deepEqual(rows(), [{ _id: '1', é: 1 }])
   })
 
   it('dropDatabase reports data which cannot be looked up or removed', async function () {

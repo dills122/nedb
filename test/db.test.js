@@ -3,7 +3,7 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const sinon = require('sinon')
-const { apply, assertRejects, createRandom, each, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
+const { apply, assertRejects, createRandom, each, removeCopies, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -843,6 +843,7 @@ describe('Database', function () {
         }
       } finally {
         fs.rmSync(copy, { force: true })
+        removeCopies(copy) // NeDB has copied each file which ends within a save
       }
     }
 

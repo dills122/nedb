@@ -1,11 +1,12 @@
 /* eslint-env mocha */
 const { rejects } = require('assert')
 const fs = require('fs/promises')
+const path = require('path')
 const vm = require('vm')
 const zlib = require('zlib')
 const { assert } = require('chai')
 const { callbackify, promisify } = require('util')
-const { constants: fsConstants } = require('fs')
+const { constants: fsConstants, readdirSync, rmSync } = require('fs')
 const storage = require('../lib/storage')
 const { callBack, deprecate } = require('../lib/utils')
 
@@ -88,8 +89,20 @@ const withoutCheckLines = (contents, read = line => line, { allListed = false } 
   return otherLines.join('\n')
 }
 
+// The copies which NeDB has made of a damaged datafile, in the order in which it made them
+const findCopies = filename => {
+  const folder = path.dirname(filename)
+  return readdirSync(folder).filter(name => name.startsWith(`${path.basename(filename)}.damaged-`)).sort().map(name => `${folder}/${name}`)
+}
+
+const removeCopies = filename => {
+  for (const copy of findCopies(filename)) rmSync(copy)
+}
+
 module.exports.assertRejects = assertRejects
 module.exports.createRandom = createRandom
+module.exports.findCopies = findCopies
+module.exports.removeCopies = removeCopies
 module.exports.replaceStorage = replaceStorage
 module.exports.withoutCheckLines = withoutCheckLines
 module.exports.whilst = whilst

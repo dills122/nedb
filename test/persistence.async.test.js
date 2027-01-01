@@ -4,7 +4,7 @@ const { promises: fs } = require('fs')
 const path = require('path')
 const assert = require('assert').strict
 const sinon = require('sinon')
-const { exists, withoutCheckLines } = require('./utils.test.js')
+const { exists, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
@@ -18,6 +18,8 @@ const Readable = require('stream').Readable
 
 describe('Persistence async', function () {
   let d
+
+  afterEach(function () { removeCopies(testDb) })
 
   beforeEach(async () => {
     d = new Datastore({ filename: testDb })
@@ -367,6 +369,7 @@ describe('Persistence async', function () {
       dataLength: 4,
       message: '25% of the data file is corrupt, more than given corruptAlertThreshold (0%). Cautiously refusing to start NeDB to prevent dataloss.'
     })
+    removeCopies(corruptTestFilename)
   })
 
   it('Can listen to compaction events', async () => {
@@ -1270,6 +1273,44 @@ describe('permissions', function () {
       assert.deepEqual(await loadAndCompact(), [0o640, 0o640])
       const { uid, gid } = await fs.stat(testDb)
       assert.deepEqual([uid, gid], [1234, 5678])
+    })
+
+    it('The copy of a damaged datafile has its permissions, also if there is a fileMode', async function () {
+      for (const mode of [0o600, 0o664, 0o440]) {
+        for (const fileMode of [undefined, 0o640]) {
+          await writeDatafile(testDb, mode)
+          await fs.appendFile(testDb, '{"_id":"2"')
+          const db = new Datastore({ filename: testDb, modes: { fileMode } })
+          db.on('warning', () => {})
+          await db.loadDatabaseAsync()
+          const [copy] = findCopies(testDb)
+          assert.equal(await getMode(copy), mode)
+          assert.equal(await getMode(testDb), fileMode ?? mode)
+          removeCopies(testDb)
+          await fs.unlink(testDb)
+        }
+      }
+    })
+
+    it('Until its copy is complete, only the owner can read it, and it gets the owner and the group of the original', async function () {
+      if (process.getuid() !== 0) this.skip() // Only root can give a file away
+      const copy = testDb + '-copy'
+      const { chown } = fs
+      await writeDatafile(testDb, 0o664)
+      await fs.chown(testDb, 1234, 5678)
+      let modeBefore
+      try {
+        fs.chown = async (...args) => {
+          modeBefore = await getMode(copy)
+          return chown(...args)
+        }
+        await storage.copyFileAsync(testDb, copy)
+      } finally {
+        fs.chown = chown
+      }
+      assert.equal(modeBefore, 0o600)
+      const { uid, gid } = await fs.stat(copy)
+      assert.deepEqual([uid, gid, await getMode(copy)], [1234, 5678, 0o664])
     })
 
     it('The group is kept if the owner can not be, and a failure to keep either is ignored', async function () {

@@ -200,6 +200,8 @@ declare namespace Nedb {
     count?: number;
     /** The first ten line numbers, as they were before loading */
     lines?: number[];
+    /** The copy of the datafile as it was before loading */
+    copy?: string | null;
   }
 
   /** A cursor without a callback. `await` and `exec` both give the result */

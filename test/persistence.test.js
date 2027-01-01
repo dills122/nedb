@@ -3,7 +3,8 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const zlib = require('zlib')
-const { apply, assertRejects, waterfall, withoutCheckLines } = require('./utils.test.js')
+const sinon = require('sinon')
+const { apply, assertRejects, findCopies, removeCopies, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -20,6 +21,8 @@ chai.should()
 
 describe('Persistence', function () {
   let d
+
+  afterEach(function () { removeCopies(testDb) })
 
   beforeEach(function (done) {
     d = new Datastore({ filename: testDb })
@@ -544,6 +547,7 @@ describe('Persistence', function () {
           assert.strictEqual(err.corruptItems, 1)
           assert.strictEqual(err.dataLength, 4)
 
+          removeCopies(corruptTestFilename)
           done()
         })
       })
@@ -1809,9 +1813,16 @@ describe('Persistence', function () {
       this.timeout(60000)
       const contents = Buffer.from(small)
       for (let length = 0; length <= contents.length; length += 1) {
-        const { docs, error, types } = await load(contents.subarray(0, length))
+        const text = contents.subarray(0, length)
+        const { docs, error, types } = await load(text)
         assert.isNull(error)
         assert.deepEqual({ docs, types }, expectedAfterCut(contents, length, 0), `${length} bytes`)
+
+        // What was left out is in the copy
+        const copies = findCopies(testDb)
+        assert.lengthOf(copies, types.length)
+        for (const copy of copies) assert.isTrue(fs.readFileSync(copy).equals(text))
+        removeCopies(testDb)
       }
     })
 
@@ -1876,7 +1887,7 @@ describe('Persistence', function () {
           const { docs, warnings } = await load(text.replace(from, to))
           assert.deepEqual(docs, allDocs.map(doc => doc.name === from ? { ...doc, name: to } : doc))
           assert.lengthOf(warnings, 1)
-          const { message, ...rest } = warnings[0]
+          const { message, copy, ...rest } = warnings[0]
           assert.deepEqual(rest, { type: 'damaged', filename: testDb, count: 1, lines: [line] })
           assert.include(message, testDb)
           assert.include(message, `see line ${line}; a missing line has the number of the line with its checksum`)
@@ -1918,7 +1929,7 @@ describe('Persistence', function () {
           const { docs, warnings } = await load(saved + unfinished + end, { corruptAlertThreshold: 0 })
           assert.deepEqual(docs, blockDocs)
           assert.lengthOf(warnings, 1)
-          const { message, ...rest } = warnings[0]
+          const { message, copy, ...rest } = warnings[0]
           assert.deepEqual(rest, { type: 'incomplete-save', filename: testDb })
           assert.include(message, testDb)
           assert.include(message, 'In a file from an older version of NeDB, only its last line was')
@@ -2258,6 +2269,192 @@ describe('Persistence', function () {
       assert.match(fs.readFileSync(testDb, 'utf8'), /^(key2:[\w+/]+=*\n){5}$/)
       assert.deepEqual(db.getAllData(), docs)
       assert.isTrue(await isRewrittenBy(open(hooksWith('key2'))))
+    })
+  })
+
+  describe('Copies of a damaged datafile', function () {
+    const { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync } = storage
+    const { open } = fs.promises
+    const from = 'workspace/original'
+    const to = 'workspace/copy'
+    const removeFiles = () => { for (const name of [from, to]) fs.rmSync(name, { force: true }) }
+    let clock
+
+    beforeEach(removeFiles)
+    afterEach(function () {
+      clock?.restore()
+      clock = null
+      Object.assign(storage, { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync })
+      fs.promises.open = open
+      removeFiles()
+    })
+
+    const healthy = withCheckLine('$$block', ['{"_id":"k1"}', '{"_id":"k2"}'])
+    const damaged = healthy.replace('k2', 'k3')
+    const unfinished = healthy + withCheckLine('$$batch', ['{"_id":"k4"}', '{"_id":"k5"}']).slice(0, -5)
+
+    const load = async (contents, options) => {
+      if (contents !== undefined) fs.writeFileSync(testDb, contents)
+      const db = new Datastore({ filename: testDb, ...options })
+      const warnings = []
+      db.on('warning', warning => warnings.push(warning))
+      const error = await db.loadDatabaseAsync().then(() => null, err => err)
+      await wait(5) // Warnings are sent from a timer
+      return { db, error, warnings }
+    }
+
+    it('copyFileAsync copies a file, and flushes the copy and its folder', async function () {
+      const contents = Buffer.from([0, 255, 10, ...Array(200000).fill(7)]) // Not only text
+      fs.writeFileSync(from, contents)
+      const flushed = []
+      fs.promises.open = async (name, ...args) => {
+        const handle = await open(name, ...args)
+        const sync = handle.sync.bind(handle)
+        handle.sync = async () => {
+          flushed.push([name, fs.readFileSync(to).equals(contents)])
+          return sync()
+        }
+        return handle
+      }
+      await storage.copyFileAsync(from, to)
+      assert.deepEqual(flushed, [[to, true], ['workspace', true]])
+      assert.isTrue(fs.readFileSync(from).equals(contents))
+    })
+
+    it('copyFileAsync never changes or removes a file which exists already', async function () {
+      fs.writeFileSync(from, 'a')
+      fs.writeFileSync(to, 'b')
+      assert.equal((await storage.copyFileAsync(from, to).catch(err => err)).code, 'EEXIST')
+      assert.equal(fs.readFileSync(to, 'utf8'), 'b')
+      await assertRejects(storage.copyFileAsync('workspace/missing', 'workspace/other'), /ENOENT/)
+      assert.isFalse(fs.existsSync('workspace/other'))
+    })
+
+    for (const method of ['writeFile', 'sync', 'close']) {
+      it(`copyFileAsync leaves nothing behind if it fails in ${method}`, async function () {
+        fs.writeFileSync(from, 'a'.repeat(1000))
+        let size
+        fs.promises.open = async (...args) => {
+          const handle = await open(...args)
+          const original = handle[method].bind(handle)
+          handle[method] = async () => {
+            if (method === 'writeFile') await original('a'.repeat(500))
+            else await original()
+            size = fs.statSync(to).size
+            throw new Error('ENOSPC')
+          }
+          return handle
+        }
+        await assertRejects(storage.copyFileAsync(from, to), 'ENOSPC')
+        assert.equal(size, method === 'writeFile' ? 500 : 1000)
+        assert.isFalse(fs.existsSync(to))
+      })
+    }
+
+    it('copyFileAsync leaves nothing behind if the folder can not be flushed', async function () {
+      fs.writeFileSync(from, 'a')
+      fs.promises.open = async (name, ...args) => {
+        if (name === 'workspace') throw new Error('EIO')
+        return open(name, ...args)
+      }
+      await assertRejects(storage.copyFileAsync(from, to), 'EIO')
+      assert.isFalse(fs.existsSync(to))
+    })
+
+    it('A healthy datafile is not copied', async function () {
+      for (const contents of ['', healthy, healthy + withCheckLine('$$batch', ['{"_id":"k4"}']), '{"_id":"k1"}\n', healthy.replaceAll('\n', '\r\n')]) {
+        const { warnings } = await load(contents)
+        assert.deepEqual(warnings, [])
+        assert.deepEqual(findCopies(testDb), [])
+      }
+    })
+
+    for (const [what, contents, type] of [['is damaged', damaged, 'damaged'], ['ends with an unfinished save', unfinished, 'incomplete-save']]) {
+      it(`If the datafile ${what}, it is copied before it is rewritten, and the warning has the name of the copy`, async function () {
+        clock = sinon.useFakeTimers({ now: Date.parse('2027-01-01T14:54:56.446Z'), toFake: ['Date'] })
+        const calls = []
+        storage.copyFileAsync = async (...args) => {
+          calls.push(['copy', ...args])
+          await copyFileAsync(...args)
+          calls.push('copied')
+        }
+        storage.crashSafeWriteFileLinesAsync = async (...args) => {
+          calls.push('rewrite')
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        const copy = `${testDb}.damaged-2027-01-01T14-54-56-446Z`
+        const { warnings } = await load(contents)
+        assert.deepEqual(calls, [['copy', testDb, copy], 'copied', 'rewrite'])
+        assert.equal(fs.readFileSync(copy, 'utf8'), contents)
+        assert.notEqual(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(warnings.map(({ type, copy }) => ({ type, copy })), [{ type, copy }])
+        assert.include(warnings[0].message, copy)
+
+        // It is repaired now
+        assert.deepEqual((await load()).warnings, [])
+        assert.deepEqual(findCopies(testDb), [copy])
+      })
+    }
+
+    it('A copy never replaces another file', async function () {
+      clock = sinon.useFakeTimers({ now: Date.parse('2027-01-01T00:00:00.000Z'), toFake: ['Date'] })
+      const name = `${testDb}.damaged-2027-01-01T00-00-00-000Z`
+      fs.writeFileSync(name, 'mine')
+      for (const contents of [damaged, unfinished]) await load(contents)
+      assert.deepEqual([name, `${name}-2`, `${name}-3`].map(name => fs.readFileSync(name, 'utf8')), ['mine', damaged, unfinished])
+      assert.lengthOf(findCopies(testDb), 3)
+    })
+
+    it('Both warnings name the same copy', async function () {
+      const { warnings } = await load(damaged + withCheckLine('$$batch', ['{"_id":"k4"}', '{"_id":"k5"}']).slice(0, -5))
+      const [copy] = findCopies(testDb)
+      assert.isString(copy)
+      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['incomplete-save', copy], ['damaged', copy]])
+      assert.lengthOf(findCopies(testDb), 1)
+    })
+
+    it('If the datafile is gone when it should be copied, it is written again from memory', async function () {
+      storage.existsAsync = async filename => {
+        if (filename === testDb) fs.rmSync(testDb)
+        return existsAsync(filename)
+      }
+      const { error, warnings } = await load(damaged)
+      assert.isNull(error)
+      assert.deepEqual(findCopies(testDb), [])
+      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', null]])
+      storage.existsAsync = existsAsync
+      assert.deepEqual((await load()).db.getAllData(), [{ _id: 'k1' }, { _id: 'k3' }])
+    })
+
+    it('If a load was refused because of the damage, compacting copies the datafile, too, but only once', async function () {
+      const { db } = await load(healthy)
+      const garbage = 'garbage\n'.repeat(5) + healthy
+      fs.writeFileSync(testDb, garbage)
+      await assertRejects(db.loadDatabaseAsync(), /corrupt/)
+      await db.insertAsync({ _id: 'k4' })
+      assert.deepEqual(findCopies(testDb), [])
+
+      for (let i = 0; i < 2; i += 1) await db.compactDatafileAsync()
+      const copies = findCopies(testDb)
+      assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [garbage + withCheckLine('$$batch', ['{"_id":"k4"}'])])
+      assert.deepEqual((await load()).db.getAllData().map(({ _id }) => _id), ['k1', 'k2', 'k4'])
+    })
+
+    it('If a load fails after it has replaced the datafile, it still warns, since the next one finds no damage', async function () {
+      storage.crashSafeWriteFileLinesAsync = async (...args) => {
+        await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+      }
+      const { db, error, warnings } = await load(damaged)
+      assert.equal(error.message, 'last flush')
+      const copies = findCopies(testDb)
+      assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
+      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', copies[0]]])
+
+      storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+      await db.loadDatabaseAsync()
+      await wait(5)
+      assert.lengthOf(warnings, 1)
     })
   })
 

@@ -109,6 +109,19 @@ const appendFileAsync = (filename, toAppend, options) => withLockAsync(filename,
 })
 
 /**
+ * Copies the item at one path to another one.
+ * @param {string} from
+ * @param {string} to Fails if it exists
+ * @return {Promise<void>}
+ * @alias module:storageBrowser.copyFileAsync
+ * @async
+ */
+const copyFileAsync = async (from, to) => {
+  if (await existsAsync(to)) throw new Error(`${to} exists already`)
+  await writeFileAsync(to, await readFileAsync(from))
+}
+
+/**
  * Read data at given path.
  * @function
  * @param {string} filename
@@ -184,6 +197,8 @@ module.exports.existsAsync = existsAsync
 module.exports.renameAsync = renameAsync
 
 module.exports.writeFileAsync = writeFileAsync
+
+module.exports.copyFileAsync = copyFileAsync
 
 module.exports.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
 
