@@ -8,6 +8,7 @@ const { PlainTree } = require('./plain')
 const { NumTree } = require('./num')
 const { StrTree } = require('./str')
 const { SplitTree } = require('./split')
+const { FlatNum, FlatStr } = require('./flat')
 const { LazyList, WithMap } = require('./lazy')
 const { WasmNum, WasmStr, NativeTree } = require('./compiled')
 
@@ -39,6 +40,8 @@ class SortedBtree {
 }
 
 // No order at all, only to compare with: about the fastest exact lookup JavaScript has. Dates and arrays don't work in it
+const lessThan = (a, b) => a < b ? -1 : a > b ? 1 : 0
+
 class JustMap {
   constructor () { this.t = new Map() }
   get (key) { return this.t.get(key) }
@@ -46,8 +49,16 @@ class JustMap {
   delete (key) { return this.t.delete(key) }
 }
 
+// V8 learns per piece of code which types it sees. Code that sees everything is optimised for nothing in particular.
+// So load a fresh copy of the same file for every type of key. Doesn't work where a page forbids creating code from text
+const fs = require('fs'); const path = require('path')
+const copies = {}
+function plainCopy (type) {
+  if (!copies[type]) { const m = { exports: {} }; new Function('module', 'require', 'process', fs.readFileSync(path.join(__dirname, 'plain.js'), 'utf8') + '\n//' + type)(m, require, process); copies[type] = m.exports.PlainTree } // eslint-disable-line no-new-func
+  return new copies[type]({ compare: lessThan })
+}
+
 const split = (numbers, strings) => o => new SplitTree({ ...o, numbers, strings })
-const lessThan = (a, b) => a < b ? -1 : a > b ? 1 : 0
 const compiled = v => split(() => new WasmNum('num' + v), () => new WasmStr('str' + v))
 
 const trees = {
@@ -56,6 +67,8 @@ const trees = {
   plain: o => new PlainTree(o),
   heads: split(() => new NumTree(), () => new StrTree()),
   'heads+map': split(() => new WithMap(new NumTree()), () => new WithMap(new StrTree())),
+  flat: split(() => new FlatNum(), () => new FlatStr()),
+  copies: split(() => plainCopy('numbers'), () => plainCopy('strings')),
   lazy: split(() => new LazyList(), () => new LazyList()),
   wasm: compiled(''),
   native: split(() => new NativeTree('num'), () => new NativeTree('str'))

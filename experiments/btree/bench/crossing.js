@@ -19,6 +19,7 @@ for (const kind of ['id', 'num']) {
   // Fills the buffer with up to 1024 keys, gives how many
   const fill = (tree, list, from) => {
     const to = Math.min(list.length, from + 1024)
+    if (tree.u32.length === 0) tree._view()
     if (kind === 'num') { const f = new Float64Array(tree.x.memory.buffer, tree.x.in(), 1024); for (let i = from; i < to; i++) f[i - from] = list[i]; return to - from }
     if (tree.room < 65536) tree._room(65536)
     if (tree.u8.length === 0) tree._view()

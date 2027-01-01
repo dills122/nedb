@@ -1,0 +1,18 @@
+
+id, 100000 keys in random order
+an empty call                                                        8 ns per key
+copy the string                                                     53 ns per key
+copy the string and read it on the other side                       72 ns per key
+copy the string and find it                                        305 ns per key
+  ... and fetch the document                                       307 ns per key
+  ... the same, 1,024 keys per call                                266 ns per key
+insert one by one                                                  303 ns per key
+insert, 1,024 keys per call                                        292 ns per key
+only sort the keys, comparing with <                               408 ns per key
+only sort the keys, without a comparison function                  309 ns per key
+insert sorted keys, 1,024 per call                                 107 ns per key
+
+num, 100000 keys in random order
+an empty call                                                        8 ns per key
+find it                                                            158 ns per key
+  ... and fetch the document                                       161 ns per key
