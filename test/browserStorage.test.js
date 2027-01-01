@@ -430,6 +430,18 @@ describe('Browser storage', function () {
       assert.deepEqual(driver.stored, {})
     })
 
+    it('After a load which could not rewrite the datastore, a save keeps what another tab has saved since', async function () {
+      const tab1 = await openAsync()
+      const tab2 = await openAsync()
+      await tab1.ensureIndexAsync({ fieldName: 'a' }) // Saves fewer options than a rewrite
+      await tab2.insertAsync({ _id: '1' })
+      driver.fail.setItem = failure
+      await assertRejects(tab1.loadDatabaseAsync(), isFailure)
+      await tab2.insertAsync({ _id: '2' })
+      await tab1.insertAsync({ _id: '3' })
+      assert.deepEqual(ids(await openAsync()), ['1', '2', '3'])
+    })
+
     it('A save which has to rewrite the datastore keeps what another tab appends in the meantime', async function () {
       const damaged = '{"$$block":["00000000"]}\n{"_id":"1"}\n'
       driver.stored.d = damaged

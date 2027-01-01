@@ -45,8 +45,8 @@
 
 - If a save fails and what was written of it can't be cut off again, the next save rewrites the datafile. Before, the save which had
   failed could be there after loading, together with later ones.
-- If loading again can read the datafile but not rewrite it, the next save rewrites it. Before, that save was added to a file which could
-  still have an index that loading had left out, and then it couldn't be loaded anymore.
+- If loading again leaves out an index, but can't rewrite the datafile, the next save rewrites it. Before, that save was added to the
+  file which still had the index, and then it couldn't be loaded anymore.
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 - A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,

@@ -228,9 +228,8 @@ If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
 from the datafile again. Searching still works then.
 
-If it can't be cut off either, the next save rewrites the whole datafile. So does
-the next save after a load which failed because it couldn't rewrite the file. If
-your program ends before that, the save which has failed can be there again after
+If it can't be cut off either, the next save rewrites the whole datafile. If your
+program ends before that, the save which has failed can be there again after
 loading.
 
 If your program stops in the middle of a save, the next load leaves out all of it,
