@@ -95,7 +95,6 @@ describe('Persistence async', function () {
   })
 
   it('Well formatted lines that have no _id are not included in the data', async function () {
-    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
     const now = new Date()
     const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
       model.serialize({ _id: '2', hello: 'world' }) + '\n' +
@@ -109,7 +108,6 @@ describe('Persistence async', function () {
   })
 
   it('Well formatted lines that have no _id are not included in the data (with stream)', async () => {
-    d.persistence.corruptAlertThreshold = 1 // to prevent a corruption alert
     const now = new Date()
     const rawData = model.serialize({ _id: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
       model.serialize({ _id: '2', hello: 'world' }) + '\n' +

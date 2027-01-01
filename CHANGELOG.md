@@ -45,7 +45,7 @@ Documents:
 Files:
 
 - The limit of `corruptAlertThreshold` is counted in another way. 1 damaged line of 9, or 2 of 19, were accepted before, and
-  are refused now. Lines of JSON which aren't from NeDB count as damaged.
+  are refused now. Lines of JSON count as damaged, too, if none of them is from NeDB.
 - Serialization hooks are checked by the first load, which fails if they don't fit together. Before, the constructor threw
   the error. They aren't checked anymore if the datastore is in memory only.
 - A new datafile gets the permissions `0o644`, and a new folder `0o755`, less the umask. Before, it was `0o666` and `0o777`.
@@ -83,8 +83,9 @@ Documents which were lost or hidden:
 - If looking for the datafile failed, for example because of an I/O error, loading replaced it with an empty one. Now loading
   fails.
 - Loading emptied a file which isn't a datafile, if it has a single line, or lines of JSON. Now loading fails in most cases, and
-  the file stays as it is. Some are still emptied: any file with `corruptAlertThreshold: 1`, and a file with a single line and no
-  line break at its end, if there are serialization hooks, or if it starts with `{` or a NUL byte and isn't JSON.
+  the file stays as it is. Some are still emptied: any file with `corruptAlertThreshold: 1`, lines of JSON
+  next to one which has an `_id`, and a file with a single line and no line break at its end, if there are serialization
+  hooks, or if it starts with `{` or a NUL byte and isn't JSON.
 - The first document was lost if the datafile starts with a byte order mark, as some editors on Windows add it.
 - A document was lost if `afterSerialization` returned a line break. Now the save fails.
 - After a document was removed or updated, a search using an index could miss another one, if the first one had two equal

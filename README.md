@@ -158,9 +158,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the lines is damaged, or isn't from NeDB. With
-  `0`, a single such line is enough. A last line which was only partly written
-  doesn't count. See [What can still be lost](#what-can-still-be-lost).
+  fails if more than this part of the lines is damaged. With `0`, a single damaged
+  line is enough. A last line which was only partly written doesn't count. See
+  [What can still be lost](#what-can-still-be-lost).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
 * **afterSerialization**, **beforeDeserialization** and
@@ -225,7 +225,8 @@ there, and others not.
   saves can be gone. With its default settings, Linux writes them after about 30
   seconds.
 - **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
-  them out without a warning, and removes them from the datafile.
+  them out without a warning, and removes them from the datafile. It does the same
+  with lines of JSON which mean nothing to NeDB, however many there are.
 - **Files which aren't datafiles.** Loading rewrites the file, so make sure that
   `filename` is a datafile. NeDB refuses most other files, but not all.
 - **What another program changes while your datastore is open.** NeDB doesn't
@@ -903,9 +904,9 @@ to matter to you. If you use an older version, also see
 #### Files
 
 - **Fewer damaged lines are accepted.** 1 of 9 lines was within the limit of 10%
-  before. Now it is above it, and loading fails. Lines of JSON which aren't from
-  NeDB count as damaged, too. To load such a datafile without these lines, set
-  `corruptAlertThreshold` a little higher once, such as to `0.12`.
+  before. Now it is above it, and loading fails. To load such a datafile without
+  the damaged lines, set `corruptAlertThreshold` a little higher once, such as to
+  `0.12`.
 - **Serialization hooks are checked when you load.** So `loadDatabase` gives you
   the error. Before, the constructor threw it.
 - **The datafile keeps its permissions.** Before, loading and compacting made it

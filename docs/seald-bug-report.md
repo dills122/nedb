@@ -270,7 +270,8 @@ Prints `false`, should be `true`.
 
 **Cause:** the line can be read, so it doesn't count as damaged. But it has no
 `_id`, so it is left out. **Our solution:** lines which have neither an `_id` nor a
-key starting with `$$` count as damaged.
+key starting with `$$` count as damaged if there are no others. Next to others, they
+can come from NeDB: `removeIndex()` without a name writes the line `{}`.
 
 ## The datafile can't be opened
 
