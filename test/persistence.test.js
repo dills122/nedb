@@ -739,7 +739,8 @@ describe('Persistence', function () {
         const text = toLines([{ _id: 1, v: 'old' }, { _id: 1, v: 'new' }, { _id: 2 }])
         const db = await load(text, {
           afterSerialization: s => s,
-          beforeDeserialization: s => wait(delays.shift()).then(() => s)
+          beforeDeserialization: s => wait(delays.shift()).then(() => s),
+          testSerializationHooks: false // The check would use up the delays
         })
         assert.sameDeepMembers(db.getAllData(), [{ _id: 1, v: 'new' }, { _id: 2 }])
       })
@@ -975,6 +976,151 @@ describe('Persistence', function () {
           })
         })
       })
+    })
+
+    const hooksDb = 'workspace/hooks/test.db'
+    const mismatched = 'beforeDeserialization is not the reverse of afterSerialization, cautiously refusing to start NeDB to prevent dataloss'
+    const lineBreak = 'afterSerialization must not return a line break, the document would be lost'
+    const kinds = { sync: hook => hook, async: hook => async s => hook(s) }
+
+    const removeHooksDb = () => fs.rmSync('workspace/hooks', { recursive: true, force: true })
+    beforeEach(removeHooksDb)
+    afterEach(removeHooksDb)
+
+    const countingHooks = () => {
+      const calls = { after: 0, before: 0 }
+      return {
+        calls,
+        afterSerialization: s => { calls.after += 1; return as(s) },
+        beforeDeserialization: s => { calls.before += 1; return bd(s) }
+      }
+    }
+
+    // Puts a line break where a document has a |
+    const breakingHooks = {
+      afterSerialization: s => s.replace('|', '\n'),
+      beforeDeserialization: s => s.replace('\n', '|')
+    }
+
+    for (const [kind, wrap] of Object.entries(kinds)) {
+      it(`Loading refuses hooks that are not the reverse of one another, ${kind}`, async function () {
+        const db = new Datastore({ filename: hooksDb, afterSerialization: wrap(as), beforeDeserialization: wrap(s => s) })
+        await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+        assert.isFalse(fs.existsSync('workspace/hooks'))
+      })
+
+      it(`Loading rejects with the error of a hook which fails, ${kind}`, async function () {
+        const error = new Error('No key')
+        const fail = wrap(() => { throw error })
+        for (const hooks of [
+          { afterSerialization: fail, beforeDeserialization: bd },
+          { afterSerialization: as, beforeDeserialization: fail }
+        ]) {
+          const db = new Datastore({ filename: hooksDb, ...hooks })
+          assert.strictEqual(await db.loadDatabaseAsync().catch(err => err), error)
+          assert.isFalse(fs.existsSync('workspace/hooks'))
+        }
+      })
+    }
+
+    it('Loading does not change an existing datafile if the hooks don\'t match', async function () {
+      const text = as(model.serialize({ _id: '1' })) + '\n'
+      fs.mkdirSync('workspace/hooks')
+      fs.writeFileSync(hooksDb, text)
+      const db = new Datastore({ filename: hooksDb, afterSerialization: as, beforeDeserialization: s => s })
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+      assert.deepEqual(db.getAllData(), [])
+    })
+
+    it('After a check which failed, calls keep waiting and the next load checks again', async function () {
+      let key = 'wrong'
+      const db = new Datastore({
+        filename: hooksDb,
+        afterSerialization: as,
+        beforeDeserialization: s => key === 'wrong' ? s : bd(s)
+      })
+      let inserted = false
+      const insert = db.insertAsync({ _id: '1' }).then(() => { inserted = true })
+
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      await assertRejects(db.loadDatabaseAsync(), { message: mismatched })
+      assert.isFalse(inserted)
+
+      key = 'right'
+      await db.loadDatabaseAsync()
+      await insert
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), as(model.serialize({ _id: '1' })) + '\n')
+    })
+
+    it('testSerializationHooks: false skips the check', async function () {
+      const db = new Datastore({ filename: hooksDb, afterSerialization: as, beforeDeserialization: s => s, testSerializationHooks: false })
+      await db.loadDatabaseAsync()
+    })
+
+    it('In-memory datastores skip the check', async function () {
+      const hooks = countingHooks()
+      const db = new Datastore({ inMemoryOnly: true, ...hooks })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 0, before: 0 })
+    })
+
+    it('The check runs once per datastore', async function () {
+      const hooks = countingHooks()
+      const db = new Datastore({ filename: hooksDb, ...hooks })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 29, before: 29 })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(hooks.calls, { after: 29, before: 29 })
+      await db.insertAsync({ a: 1 })
+      assert.deepEqual(hooks.calls, { after: 30, before: 29 })
+    })
+
+    it('A save fails if the hook returns a line break', async function () {
+      const db = new Datastore({ filename: hooksDb, ...breakingHooks })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      const text = fs.readFileSync(hooksDb, 'utf8')
+
+      await assertRejects(db.insertAsync({ t: 'a|b' }), { message: lineBreak })
+      await assertRejects(db.insertAsync([{ _id: '2' }, { t: 'a|b' }]), { message: lineBreak })
+      await assertRejects(db.updateAsync({ _id: '1' }, { $set: { t: 'a|b' } }), { message: lineBreak })
+      assert.deepEqual(await db.findAsync({}), [{ _id: '1' }])
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+    })
+
+    it('A compaction fails before writing anything if the hook returns a line break', async function () {
+      let broken = false
+      const db = new Datastore({
+        filename: hooksDb,
+        afterSerialization: s => broken ? breakingHooks.afterSerialization(s) : s,
+        beforeDeserialization: breakingHooks.beforeDeserialization
+      })
+      await db.loadDatabaseAsync()
+      await db.insertAsync([{ _id: '1' }, { _id: '2', t: 'a|b' }])
+      const text = fs.readFileSync(hooksDb, 'utf8')
+
+      broken = true
+      await assertRejects(db.compactDatafileAsync(), { message: lineBreak })
+      await assertRejects(db.loadDatabaseAsync(), { message: lineBreak })
+      assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
+      assert.isFalse(fs.existsSync(hooksDb + '~'))
+      assert.equal(db.getAllData().length, 2)
+    })
+
+    it('A hook can return other line breaks, or something which only converts to a string', async function () {
+      const hooks = {
+        afterSerialization: s => ({ toString: () => '\r\u2028' + s }),
+        beforeDeserialization: s => String(s).slice(2)
+      }
+      const db = new Datastore({ filename: hooksDb, ...hooks })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      await db.compactDatafileAsync()
+
+      const reloaded = new Datastore({ filename: hooksDb, corruptAlertThreshold: 0, ...hooks })
+      await reloaded.loadDatabaseAsync()
+      assert.deepEqual(reloaded.getAllData(), [{ _id: '1' }])
     })
   }) // ==== End of 'Serialization hooks' ==== //
 

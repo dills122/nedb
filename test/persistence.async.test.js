@@ -606,7 +606,8 @@ describe('Persistence async', function () {
         filename: hookTestFilename,
         autoload: true,
         afterSerialization: () => { throw error },
-        beforeDeserialization: bd
+        beforeDeserialization: bd,
+        testSerializationHooks: false // The check would fail the load, this is about the hook failing later
       })
 
       await assert.rejects(d.insertAsync({ hello: 'world' }), error)
@@ -638,7 +639,8 @@ describe('Persistence async', function () {
       const d2 = new Datastore({
         filename: hookTestFilename,
         afterSerialization: as,
-        beforeDeserialization: () => { throw error }
+        beforeDeserialization: () => { throw error },
+        testSerializationHooks: false // The check would fail the load, this is about the hook failing later
       })
       await assert.rejects(d2.loadDatabaseAsync(), new Error('100% of the data file is corrupt, more than given corruptAlertThreshold (10%). Cautiously refusing to start NeDB to prevent dataloss.'))
     })
