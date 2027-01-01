@@ -22,6 +22,8 @@
     through `null`.
   - Modifiers with a name in an array which isn't a position, such as `list.-1` or `list.length`, or with a position more than
     1,500,000 beyond its end, or one which would make it longer than 100,000,000.
+- With `multi: true`, one document for which the path of a modifier doesn't work now stops the change for all of them, with that
+  error. Before, such a document was skipped silently and the others were changed.
 - The datafile contains checksums. Each save starts with a line such as `{"$$batch":["9a3f01c2"]}`, with one checksum for each of
   its other lines. When the datafile is rewritten, there is a line `{"$$block":[...]}` before every 1,000 lines, or earlier if they
   are long. This takes 25 bytes for saving one document, and about 11 bytes per document in a rewritten file. Serialization hooks
