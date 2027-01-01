@@ -1263,14 +1263,14 @@ describe('Database', function () {
           await d.ensureIndexAsync({ ...uniqueB, sparse: true })
           await d.insertAsync(duplicates[0])
           fs.promises.open = async (filename, ...args) => {
-            if (filename === testDb + '~') throw diskFull
-            return open(filename, ...args)
+            if (filename !== testDb + '~') return open(filename, ...args)
+            fs.promises.open = open // The next save rewrites the datafile, too
+            throw diskFull
           }
           const load = d.loadDatabaseAsync()
           assert.deepEqual(await outcomes(
             load, d.insertAsync(duplicates[1]), d.removeIndexAsync('b'), d.insertAsync(duplicates[1])
           ), [diskFull, 'uniqueViolated', null, null])
-          fs.promises.open = open
           assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
           await checkReloaded()
         })
