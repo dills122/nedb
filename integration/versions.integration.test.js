@@ -68,12 +68,14 @@ const documents = readable => {
   if (readable.falsyIds) {
     docs[11]._id = 0
     docs[12]._id = ''
+    docs[16]._id = false
+    docs[17]._id = null
   }
   return docs
 }
 
 // 20 documents, some changed and one removed, and the indexes. Returns what the datafile holds then
-const write = async (Datastore, filename, hooks, readable) => {
+const write = async (Datastore, filename, hooks, readable, { compact = false } = {}) => {
   const db = await open(Datastore, filename, hooks)
   for (const options of indexes) await call(db, 'ensureIndex', options)
   await call(db, 'ensureIndex', { fieldName: 'removed' })
@@ -84,6 +86,10 @@ const write = async (Datastore, filename, hooks, readable) => {
   await call(db, 'remove', { _id: 'doc19' }, {})
   const docs = await allDocs(db)
   assert.lengthOf(docs, 19)
+  if (compact) {
+    await call(db, 'compactDatafile')
+    assert.lengthOf(fs.readFileSync(filename, 'utf8').trimEnd().split('\n'), docs.length + indexes.length)
+  }
   return docs
 }
 
@@ -105,8 +111,8 @@ const assertIndexesWork = async (db, { expiry }) => {
 
 const versions = [
   { name: '2.1.0', Old: Ours, keepsExpiry: true, reads: () => ({ unicodeLineBreaks: true, falsyIds: true }) },
-  // 4.1.2 takes \u2028, \u2029 and \x85 for line breaks, unless hooks hide them, and skips documents whose _id is 0 or ''.
-  // It also forgets the expiry of an index when it loads
+  // 4.1.2 takes \u2028, \u2029 and \x85 for line breaks, unless hooks hide them, and skips documents with a falsy _id: 0, '',
+  // false and null. It also forgets the expiry of an index when it loads
   { name: '@seald-io/nedb 4.1.2', Old: Seald, keepsExpiry: false, reads: hooks => ({ unicodeLineBreaks: Boolean(hooks), falsyIds: false }) }
 ]
 
@@ -135,14 +141,16 @@ describe('Integration - Moving between versions', function () {
         await assertIndexesWork(db, { expiry: keepsExpiry })
       })
 
-      it(`${name} opens a datafile written by 3.0.0${withHooks}`, async () => {
-        const written = await write(Current, filename, hooks, reads(hooks))
+      for (const [compacted, compact] of [['', false], [' and compacted', true]]) {
+        it(`${name} opens a datafile written${compacted} by 3.0.0${withHooks}`, async () => {
+          const written = await write(Current, filename, hooks, reads(hooks), { compact })
 
-        const db = await open(Old, filename, hooks)
-        assert.deepEqual(await allDocs(db), written)
-        assert.deepEqual(savedIndexes(filename, hooks), expectedIndexes({ expiry: keepsExpiry }))
-        await assertIndexesWork(db, { expiry: keepsExpiry })
-      })
+          const db = await open(Old, filename, hooks)
+          assert.deepEqual(await allDocs(db), written)
+          assert.deepEqual(savedIndexes(filename, hooks), expectedIndexes({ expiry: keepsExpiry }))
+          await assertIndexesWork(db, { expiry: keepsExpiry })
+        })
+      }
     }
   }
 
