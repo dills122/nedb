@@ -26,8 +26,9 @@ module.exports = (env, argv) => {
     output: {
       path: path.join(__dirname, 'browser-version/out'),
       filename: pathData => `${pathData.chunk.name.toLowerCase()}${minimize ? '.min' : ''}.js`,
-      libraryTarget: 'window',
-      library: '[name]'
+      // As a global, also in web workers, and with CommonJS and AMD
+      library: { name: '[name]', type: 'umd' },
+      globalObject: 'globalThis'
     }
   }
 }

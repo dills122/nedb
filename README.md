@@ -785,6 +785,9 @@ global `Nedb`:
 </script>
 ```
 
+In a web worker, load it with `importScripts`. The files also work with
+`require()` and with AMD, which then give you `Nedb` instead of a global.
+
 Everything works as in Node.js, with these differences:
 
 - With a `filename`, the documents are saved in the browser, under this name.

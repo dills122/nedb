@@ -75,6 +75,7 @@
     "test": "mocha --timeout 10000 \"./test/**/*.test.js\"",
     "test:integration": "mocha \"./integration/**/*.integration.test.js\"",
     "test:all": "npm test && npm run test:integration",
+    "test:browser": "mocha ./browser-version/test/builtFiles.test.js",
     "coverage": "nyc --reporter=text-summary --reporter=lcov npm run test:all",
     "coverage:check": "nyc --check-coverage --lines 90 --functions 90 --branches 85 --statements 90 --reporter=text-summary --reporter=lcov npm run test:all",
     "example:basic": "node ./examples/basic-usage.js",

@@ -66,6 +66,7 @@ If behavior changes, update the relevant contract and docs in the same change.
 - Lint: `npm run lint`
 - Types: `npm run test:typings`
 - Files for browsers: `npm run build:browser`
+- Test that the built files can be loaded: `npm run test:browser`, after building them
 - API documentation: `npm run generateDocs:markdown`
 
 ## Branch And PR Metadata

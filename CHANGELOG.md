@@ -147,4 +147,5 @@ Against their version 4.1.2, these have changed:
   `update` only passes on the error.
 - Most of what is under "Fixed" above also applies to their version. [docs/seald-bug-report.md](https://github.com/dills122/nedb/blob/master/docs/seald-bug-report.md)
   has a script for each problem.
+- The files for browsers can also be loaded in web workers, with `require()` and with AMD.
 - Node.js 22.12.0 or newer is needed.
