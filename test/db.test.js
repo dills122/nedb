@@ -837,7 +837,9 @@ describe('Database', function () {
       try {
         for (let i = 1; i <= lines.length; i += 1) {
           fs.writeFileSync(copy, lines.slice(0, i).join('\n') + '\n')
-          await new Datastore({ filename: copy }).loadDatabaseAsync()
+          const db = new Datastore({ filename: copy })
+          db.on('warning', () => {}) // If it ends within a save
+          await db.loadDatabaseAsync()
         }
       } finally {
         fs.rmSync(copy, { force: true })

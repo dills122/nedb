@@ -158,8 +158,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the lines is damaged. With `0`, a single damaged
-  line is enough. A last line which was only partly written doesn't count. See
+  fails if more than this part of the lines can't be read. With `0`, a single one
+  is enough, and so is a line which was changed or is missing. A last save which
+  was only partly written doesn't count. See
   [What can still be lost](#what-can-still-be-lost).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
@@ -206,7 +207,13 @@ event `compaction.done`.
 So that damage can be found, the datafile also contains checksums. Each save starts
 with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum for each
 of its other lines. After a compaction, there is a line `{"$$block":[...]}` before
-every 1,000 lines, or earlier if they are long.
+every 1,000 lines, or earlier if they are long. Loading compares them, and
+[warns](#warnings) you if something is wrong.
+
+You can still edit a datafile by hand while no program uses it. Loading keeps your
+changes, but warns you if lines were changed or removed. It is best to do that right
+after a compaction: if the last lines of a save are missing, it looks as if it was
+cut short, and all of it is left out.
 
 A compaction writes a new file, has it flushed to the disk, and only then
 replaces the datafile. If it is interrupted, the previous datafile is still
@@ -218,9 +225,9 @@ If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
 from the datafile again. Searching still works then.
 
-If your program stops in the middle of a save, the next load ignores what was only
-partly written. If you were saving several documents at once, some of them can be
-there, and others not.
+If your program stops in the middle of a save, the next load leaves out all of it,
+with the [warning](#warnings) `incomplete-save`. So if you were saving several
+documents at once, you never find only some of them. What was saved before stays.
 
 #### What can still be lost
 
@@ -230,8 +237,13 @@ there, and others not.
   saves can be gone. With its default settings, Linux writes them after about 30
   seconds.
 - **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
-  them out without a warning, and removes them from the datafile. It does the same
-  with lines of JSON which mean nothing to NeDB, however many there are.
+  out the lines it can't read, and removes them from the datafile. Lines which were
+  changed but can still be read are kept as they are. The [warning](#warnings)
+  `damaged` tells you about both, and about missing lines. But lines which an older
+  version has written have no checksums until they are loaded once, so there, only
+  unreadable ones are noticed.
+- **Lines of JSON which mean nothing to NeDB.** Loading removes them, however many
+  there are.
 - **Files which aren't datafiles.** Loading rewrites the file, so make sure that
   `filename` is a datafile. NeDB refuses most other files, but not all.
 - **What another program changes while your datastore is open.** NeDB doesn't
@@ -285,7 +297,7 @@ Some problems have no callback or promise to go to. The datastore emits them as
 `warning` events:
 
 ```js
-db.on('warning', ({ type, message, filename, operation, error, indexName }) => {
+db.on('warning', ({ type, message, filename, ...details }) => {
   console.warn(filename, type, message)
 })
 ```
@@ -294,6 +306,8 @@ db.on('warning', ({ type, message, filename, operation, error, indexName }) => {
 |---|---|---|
 | `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
+| `incomplete-save` | Loading left out the last save, since it was cut short, for example by a crash or a power cut. Check whether you have to make these changes again. | |
+| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept everything it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the line numbers of the first ten, as they were before loading. A missing line has the one of the line with its checksum |
 
 If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
 print it with `console.warn`. A warning never stops your program.

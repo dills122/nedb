@@ -26,6 +26,13 @@
   its other lines. When the datafile is rewritten, there is a line `{"$$block":[...]}` before every 1,000 lines, or earlier if they
   are long. This takes 25 bytes for saving one document, and about 11 bytes per document in a rewritten file. Serialization hooks
   get these lines, too. Older versions ignore them.
+- A save is loaded completely or not at all. If a crash or a power cut has cut the last one short, all of it is left out, with the
+  new warning `incomplete-save`. Before, some of the documents which you had saved with one call could be there, and others not.
+- Damage in the datafile is reported with the new warning `damaged`, with the number of lines and the first ten line numbers. Before,
+  lines which couldn't be read vanished without a word. Lines which were changed but can still be read are kept as before, and lines
+  which are missing are noticed, too.
+- With `corruptAlertThreshold: 0`, loading also fails if lines were changed or are missing. Otherwise, only lines which can't be read
+  count, as before.
 
 ### Fixed
 

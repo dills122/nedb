@@ -64,7 +64,7 @@ const createLocks = () => {
   return locks
 }
 
-const rows = contents => withoutCheckLines(contents).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+const rows = contents => withoutCheckLines(contents, undefined, { allListed: true }).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
 
 describe('Browser storage', function () {
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')

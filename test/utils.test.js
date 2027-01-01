@@ -69,8 +69,8 @@ const replaceStorage = replacement => {
 }
 
 // The contents of a datafile without its check lines, after making sure that each of them fits the lines after it. `read` undoes
-// the hook
-const withoutCheckLines = (contents, read = line => line) => {
+// the hook. With `allListed`, a line which no check line lists is refused, too
+const withoutCheckLines = (contents, read = line => line, { allListed = false } = {}) => {
   let checksums = [] // Of the lines which have to come next
   const otherLines = contents.split('\n').filter(line => {
     const [, list] = /^\{"\$\$(?:batch|block)":(\[.*\])\}$/.exec(read(line)) ?? []
@@ -81,6 +81,7 @@ const withoutCheckLines = (contents, read = line => line) => {
       return false
     }
     if (checksums.length > 0) assert.equal(zlib.crc32(line).toString(16).padStart(8, '0'), checksums.shift(), line)
+    else if (allListed) assert.equal(line, '', 'no check line lists this line')
     return true
   })
   assert.lengthOf(checksums, 0, 'lines are missing at the end')

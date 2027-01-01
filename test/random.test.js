@@ -80,7 +80,7 @@ describe('Random programs', function () {
 
   const loadCopyAsync = async () => {
     fs.copyFileSync(testDb, copyDb)
-    const db = new Datastore({ filename: copyDb })
+    const db = new Datastore({ filename: copyDb, corruptAlertThreshold: 0 })
     await db.loadDatabaseAsync()
     return db
   }
@@ -227,7 +227,7 @@ describe('Random programs', function () {
     await new Promise(resolve => setImmediate(resolve)) // The last callers still have to hear of their result
     if (problems.length > 0) throw problems[0]
     assert.deepEqual([...unanswered.keys()], [], 'calls without an answer')
-    withoutCheckLines(fs.readFileSync(testDb, 'utf8')) // Also makes sure that they fit
+    withoutCheckLines(fs.readFileSync(testDb, 'utf8'), undefined, { allListed: true })
     const second = await loadCopyAsync()
     assert.deepEqual(stateOf(second), stateOf(d))
     assert.deepEqual(stateOf(second).docs, [...docs.values()].sort(byId))

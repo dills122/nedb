@@ -15,7 +15,7 @@ describe('React Native storage', function () {
   const resolveFilename = Module._resolveFilename
   const failure = new Error('database or disk is full')
   const isFailure = err => err === failure
-  const rows = () => withoutCheckLines(stored.get('d')).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+  const rows = () => withoutCheckLines(stored.get('d'), undefined, { allListed: true }).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
   let storage, stored, fail, restoreStorage
 
   // fail[method] is the reason given when the next call to method is rejected

@@ -392,11 +392,13 @@ db.removeIndex('somefield', (err: Error | null) => {
 })
 
 db.on('warning', warning => {
-  warning.type // $ExpectType "unhandled-error" | "index-dropped"
+  warning.type // $ExpectType "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged"
   warning.message // $ExpectType string
   warning.filename // $ExpectType string | null
   warning.operation // $ExpectType string | undefined
   warning.indexName // $ExpectType string | undefined
+  warning.count // $ExpectType number | undefined
+  warning.lines // $ExpectType number[] | undefined
   // @ts-expect-error
   warning.notExistingKey // should fail
 })

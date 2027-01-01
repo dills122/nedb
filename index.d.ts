@@ -188,7 +188,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 declare namespace Nedb {
   /** A problem that has no callback or promise to go to */
   interface Warning {
-    type: "unhandled-error" | "index-dropped";
+    type: "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged";
     message: string;
     filename: string | null;
     /** The method which failed */
@@ -196,6 +196,10 @@ declare namespace Nedb {
     error?: Error & { errorType?: string; code?: string };
     /** The index which was dropped */
     indexName?: string;
+    /** How many lines of the datafile were changed, unreadable or missing */
+    count?: number;
+    /** The line numbers of the first ten, as they were before loading */
+    lines?: number[];
   }
 
   /** A cursor without a callback. `await` and `exec` both give the result */
