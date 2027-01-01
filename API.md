@@ -521,8 +521,9 @@ This function acts synchronously on the indexes, however the persistence of the 
 executor. If that fails, the index is not kept.</p>
 <p>If the index already exists, its options don't change. Only <code>expireAfterSeconds</code> is added if it has none. If it isn't saved
 yet, this succeeds or fails together with its creation.</p>
-<p>Before the database is loaded, nothing is written. The load saves the index, or keeps the one which the datafile already
-has. It fails if the index is unique and the documents of the datafile violate it.</p>
+<p>Before the database is loaded, nothing is written. The load saves the index. If the datafile already has it with other
+options, the ones given here replace them, and options which are left out are off. The load fails if the index is unique and
+the documents of the datafile violate it.</p>
 <p>If <code>dropDatabase</code> was called right before, the index is only created when that has ended.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  

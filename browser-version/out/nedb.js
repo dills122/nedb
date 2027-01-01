@@ -557,7 +557,7 @@ const Index = __webpack_require__(637)
 const model = __webpack_require__(488)
 const warn = __webpack_require__(48)
 const Persistence = __webpack_require__(350)
-const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, deprecate } = __webpack_require__(976)
+const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, defer, toError, deprecate } = __webpack_require__(976)
 
 /**
  * Callback with no parameter
@@ -924,13 +924,15 @@ class Datastore extends EventEmitter {
        * @type {?Promise}
        */
       this.autoloadPromise = this.loadDatabaseAsync()
-      this.autoloadPromise
-        .then(() => {
-          if (options.onload) options.onload()
-        }, err => {
+      const onLoaded = err => {
+        try {
           if (options.onload) options.onload(err)
-          else throw err
-        })
+          else if (err) throw err
+        } catch (error) {
+          defer(() => { throw error }) // Within the promise, it would be an unhandled rejection
+        }
+      }
+      this.autoloadPromise.then(() => onLoaded(null), err => onLoaded(toError(err)))
     } else this.autoloadPromise = null
     /**
      * Interval if {@link Datastore#setAutocompactionInterval} was called.
@@ -1107,7 +1109,8 @@ class Datastore extends EventEmitter {
   /**
    * Put what was read from the datafile in place of all documents and indexes. Indexes which are only in memory are kept, and
    * those whose removal still waits to be saved are left out. If both have an index, its options are the ones of the datafile,
-   * except for an expiry set in memory. Nothing changes if an index refuses the documents.
+   * except for an expiry set in memory. But if the one in memory still waits to be saved, it is what the app asked for, and all
+   * its options win. Nothing changes if an index refuses the documents.
    * @param {{data: document[], indexes: Object.<string, rawIndex>}} contents
    * @return {Array.<{indexName: string, reason: string}>} The indexes which were left out because they can't be used anymore
    * @private
@@ -1141,12 +1144,15 @@ class Datastore extends EventEmitter {
 
       const isRemoved = change?.index === null || change?.replaces // It can have been created again since
       const isOnOneField = fileOptions && indexName.includes(',') && hasField(data, indexName)
-      const usesFile = fileOptions && !isRemoved && !isOnOneField
 
       // If a first load left out an index and then failed, the next one tries again
       const isLeftOut = !this.persistence.isLoaded && !this.indexes[indexName] && change?.index
       const current = isLeftOut ? change.index : this.indexes[indexName]
       const currentExpiry = isLeftOut ? change.options.expireAfterSeconds : this.ttlIndexes[indexName]
+
+      // Not if a failed write has already taken the index out of memory
+      const isWaiting = current && change?.index === current
+      const usesFile = fileOptions && !isWaiting && !isRemoved && !isOnOneField
 
       if (usesFile || current) {
         const options = usesFile ? fileOptions : current
@@ -1344,8 +1350,9 @@ class Datastore extends EventEmitter {
    * If the index already exists, its options don't change. Only `expireAfterSeconds` is added if it has none. If it isn't saved
    * yet, this succeeds or fails together with its creation.
    *
-   * Before the database is loaded, nothing is written. The load saves the index, or keeps the one which the datafile already
-   * has. It fails if the index is unique and the documents of the datafile violate it.
+   * Before the database is loaded, nothing is written. The load saves the index. If the datafile already has it with other
+   * options, the ones given here replace them, and options which are left out are off. The load fails if the index is unique and
+   * the documents of the datafile violate it.
    *
    * If `dropDatabase` was called right before, the index is only created when that has ended.
    * @param {object} options
@@ -1392,15 +1399,18 @@ class Datastore extends EventEmitter {
    */
   _ensureIndexInMemory ({ expireAfterSeconds, ...options }) {
     const indexName = options.fieldName
-    let index = this.indexes[indexName]
     const expires = expireAfterSeconds != null
-    const addsExpiry = expires && indexName !== '_id' && this.ttlIndexes[indexName] === undefined
     let change = this._unsavedIndexes.get(indexName)
+    // Before the first load has ended, an index without a change comes from the datafile, and what the app asks for wins over it
+    const isReplaced = !this.persistence.isLoaded && !change && indexName !== '_id'
+    let index = isReplaced ? undefined : this.indexes[indexName]
+    const addsExpiry = expires && indexName !== '_id' && (!index || this.ttlIndexes[indexName] === undefined)
 
     if (!index) {
       index = new Index(options)
       index.insert(this.getAllData())
       this.indexes[indexName] = index
+      delete this.ttlIndexes[indexName]
       change = { index, options, replaces: change?.index === null || change?.replaces, turns: 0, error: null, next: null }
     } else if (change?.index !== index) {
       // After a load which couldn't rewrite the datafile, an index or its expiry can be here without being saved
@@ -1597,13 +1607,13 @@ class Datastore extends EventEmitter {
   _getRawCandidates (query) {
     const indexNames = Object.keys(this.indexes)
 
-    // STEP 1: get candidates list by checking indexes from most to least frequent usecase
+    // STEP 1: get candidates list by checking indexes from most to least frequent usecase. Of several fields, the first one of
+    // the query is used, so an app can choose the index by the order of the fields
     // For a basic match
 
     let usableQuery
     usableQuery = Object.entries(query)
-      .filter(filterIndexNames(indexNames))
-      .pop()
+      .find(filterIndexNames(indexNames))
     if (usableQuery) return this.indexes[usableQuery[0]].getMatching(usableQuery[1])
 
     // For a compound match
@@ -1619,19 +1629,17 @@ class Datastore extends EventEmitter {
 
     // For a $in match
     usableQuery = Object.entries(query)
-      .filter(([k, v]) =>
+      .find(([k, v]) =>
         !!(query[k] && Object.prototype.hasOwnProperty.call(query[k], '$in')) &&
         indexNames.includes(k)
       )
-      .pop()
     if (usableQuery) return this.indexes[usableQuery[0]].getMatching(usableQuery[1].$in)
     // For a comparison match
     usableQuery = Object.entries(query)
-      .filter(([k, v]) =>
+      .find(([k, v]) =>
         !!(query[k] && (Object.prototype.hasOwnProperty.call(query[k], '$lt') || Object.prototype.hasOwnProperty.call(query[k], '$lte') || Object.prototype.hasOwnProperty.call(query[k], '$gt') || Object.prototype.hasOwnProperty.call(query[k], '$gte'))) &&
         indexNames.includes(k)
       )
-      .pop()
     if (usableQuery) return this.indexes[usableQuery[0]].getBetweenBounds(usableQuery[1])
     // By default, return all the DB data
     return this.getAllData()
@@ -1651,37 +1659,36 @@ class Datastore extends EventEmitter {
    * @param {query} query
    * @param {boolean} [dontExpireStaleDocs = false] If true don't remove stale docs. Useful for the remove function
    * which shouldn't be impacted by expirations.
-   * @return {Promise<document[]>} candidates
+   * @return {Promise<document[]>} candidates. Must not be changed, it can be the array which an index holds
    * @private
    */
   async _getCandidatesAsync (query, dontExpireStaleDocs = false) {
-    const validDocs = []
-
     // STEP 1: get candidates list by checking indexes from most to least frequent usecase
     const docs = this._getRawCandidates(query)
-    // STEP 2: remove all expired documents
-    if (!dontExpireStaleDocs) {
-      const expiredDocsIds = []
-      const ttlIndexesFieldNames = Object.keys(this.ttlIndexes)
+    if (dontExpireStaleDocs) return docs
 
-      docs.forEach(doc => {
-        const isExpired = ttlIndexesFieldNames.some(fieldName => {
-          const date = model.getDotValue(doc, fieldName)
-          return isDate(date) && Date.now() > date.getTime() + this.ttlIndexes[fieldName] * 1000
-        })
-        if (isExpired) expiredDocsIds.push(doc._id)
-        else validDocs.push(doc)
+    // STEP 2: remove all expired documents
+    const validDocs = []
+    const expiredDocsIds = []
+    const ttlIndexesFieldNames = Object.keys(this.ttlIndexes)
+
+    docs.forEach(doc => {
+      const isExpired = ttlIndexesFieldNames.some(fieldName => {
+        const date = model.getDotValue(doc, fieldName)
+        return isDate(date) && Date.now() > date.getTime() + this.ttlIndexes[fieldName] * 1000
       })
-      try {
-        for (const _id of expiredDocsIds) {
-          await this._removeAsync({ _id }, {})
-        }
-      } catch (err) {
-        // Every query would fail the same way, so only the first failure is reported, until a removal works again
-        if (!this._expireFailed) this._warnFailure(err, 'expire', 'removing expired documents')
-        this._expireFailed = true
+      if (isExpired) expiredDocsIds.push(doc._id)
+      else validDocs.push(doc)
+    })
+    try {
+      for (const _id of expiredDocsIds) {
+        await this._removeAsync({ _id }, {})
       }
-    } else validDocs.push(...docs)
+    } catch (err) {
+      // Every query would fail the same way, so only the first failure is reported, until a removal works again
+      if (!this._expireFailed) this._warnFailure(err, 'expire', 'removing expired documents')
+      this._expireFailed = true
+    }
     return validDocs
   }
 
@@ -2136,11 +2143,17 @@ module.exports = Datastore
 /***/ },
 
 /***/ 732
-(module) {
+(module, __unused_webpack_exports, __webpack_require__) {
+
+const { giveWayAsync } = __webpack_require__(976)
+
+// After how many milliseconds other events get a turn
+const MAX_RUN_TIME = 10
 
 /**
  * Executes operations one at a time, in the order they were pushed. Operations that need the database to be loaded wait until
- * it is, and let the others pass.
+ * it is, and let the others pass. Between them, other events get a turn from time to time, since operations which don't access
+ * the disk would block them until the last one has ended.
  * @private
  */
 class Executor {
@@ -2173,6 +2186,13 @@ class Executor {
      * @private
      */
     this._running = false
+    /**
+     * When other events had their last turn. It is kept when no task is left, since each call can come from the end of the one
+     * before.
+     * @type {number}
+     * @private
+     */
+    this._lastTurn = Date.now()
   }
 
   /**
@@ -2238,6 +2258,12 @@ class Executor {
         item.resolve(await item.task())
       } catch (err) {
         item.reject(err)
+      }
+
+      // The clock of the system can also be set back
+      if (Math.abs(Date.now() - this._lastTurn) >= MAX_RUN_TIME) {
+        await giveWayAsync()
+        this._lastTurn = Date.now()
       }
     }
     this._running = false
@@ -2627,7 +2653,7 @@ class Index {
     const res = []
 
     this.tree.executeOnEveryNode(node => {
-      res.push(...node.data)
+      for (const doc of node.data) res.push(doc)
     })
 
     return res
@@ -3556,7 +3582,7 @@ const customUtils = __webpack_require__(491)
 const { readLines } = __webpack_require__(910)
 const model = __webpack_require__(488)
 const storage = __webpack_require__(580)
-const { getIndexName, deprecate } = __webpack_require__(976)
+const { getIndexName, isDate, deprecate } = __webpack_require__(976)
 const warn = __webpack_require__(48)
 
 const DEFAULT_DIR_MODE = 0o755
@@ -3575,6 +3601,15 @@ const getCandidates = line => {
   if (line.startsWith('\uFEFF')) candidates.push(...candidates.map(candidate => candidate.slice(1)))
   return candidates
 }
+
+/**
+ * Tell whether NeDB can have written a line which could be read, but isn't a document. A later version can use other keys that
+ * start with `$$`. Everything else belongs to another kind of file, which loading would empty.
+ * @param {*} line What the line contains, except for `null`
+ * @return {boolean}
+ * @private
+ */
+const isOwnLine = line => isDate(line) || Object.keys(line).some(key => key.startsWith('$$')) // `$$date` was made into a date
 
 /**
  * Under the hood, NeDB's persistence uses an append-only format, meaning that all
@@ -3895,7 +3930,7 @@ class Persistence {
           const indexName = getIndexName(doc.$$indexRemoved)
           if (!Array.isArray(indexes.get(indexName)?.fieldName)) indexes.delete(indexName)
           indexes.delete(String(doc.$$indexRemoved))
-        }
+        } else if (!isOwnLine(doc)) corruptItems += 1
       }
     }
 
@@ -4323,13 +4358,42 @@ const getIndexName = fieldName => [].concat(fieldName).sort().join(',')
  * `setImmediate`, timers and other events are handled between the callbacks of a long chain, as in 2.1.0, even if nothing
  * waits for the disk. Browsers don't have it.
  * @param {function} fn
- * @private
+ * @alias module:utils.defer
  */
 const defer = fn => {
   // Looked up every time, so that tools which replace the timers work
   if (typeof setImmediate === 'function') setImmediate(fn)
   else queueMicrotask(fn)
 }
+
+// Not looked up every time: a fake one, which tests can use to control callbacks, would stop all operations
+const originalSetImmediate = typeof setImmediate === 'function' ? setImmediate : null
+
+/**
+ * Let timers, clicks and other events have their turn. Not with `setTimeout`, which browsers slow down to once a second or
+ * less in hidden tabs. Without `setImmediate` and `MessageChannel`, nothing happens.
+ * @return {Promise<void>}
+ * @alias module:utils.giveWayAsync
+ */
+const giveWayAsync = () => new Promise(resolve => {
+  if (originalSetImmediate) originalSetImmediate(resolve)
+  else if (typeof MessageChannel === 'function') {
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = () => {
+      port1.close() // An open port would keep a process running
+      resolve()
+    }
+    port2.postMessage(null)
+  } else resolve()
+})
+
+/**
+ * Get the error to give to a callback. Without a reason, the callback would take the failure for a success.
+ * @param {*} reason What a promise was rejected with
+ * @return {*}
+ * @alias module:utils.toError
+ */
+const toError = reason => reason || Object.assign(new Error('Promise was rejected with a falsy value'), { code: 'ERR_FALSY_VALUE_REJECTION', reason })
 
 /**
  * Give the outcome of a promise to a callback. `util.callbackify` isn't used, since outside of Node.js it needs
@@ -4341,10 +4405,7 @@ const defer = fn => {
 const callBack = (promise, callback) => {
   promise.then(
     result => defer(() => callback(null, result)),
-    reason => defer(() => {
-      // Without a reason, the callback would take the failure for a success
-      callback(reason || Object.assign(new Error('Promise was rejected with a falsy value'), { code: 'ERR_FALSY_VALUE_REJECTION', reason }))
-    })
+    reason => defer(() => callback(toError(reason)))
   )
 }
 
@@ -4370,7 +4431,10 @@ const deprecate = (fn, message, code) => function deprecated (...args) {
   return fn.apply(this, args)
 }
 
+module.exports.defer = defer
+module.exports.toError = toError
 module.exports.callBack = callBack
+module.exports.giveWayAsync = giveWayAsync
 module.exports.deprecate = deprecate
 module.exports.uniq = uniq
 module.exports.isDate = isDate
