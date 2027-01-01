@@ -1710,7 +1710,7 @@ describe('Persistence', function () {
         assert.deepEqual(lines.slice(-3), ['{"_id":"external","a":1}', '{"_id":"later","a":2}', ''])
       })
 
-      it('Nothing of a datafile that was refused as corrupt is cut off', async function () {
+      it('The same if the load was refused because the datafile is corrupt', async function () {
         const contents = 'garbage\n'.repeat(5) + '{"_id":"1"}\n{"_id":"hal'
         fs.writeFileSync(testDb, contents)
         await assertRejects(d.loadDatabaseAsync(), /corrupt/)
@@ -1718,43 +1718,57 @@ describe('Persistence', function () {
         assert.equal(fs.readFileSync(testDb, 'utf8'), contents + '\n{"_id":"later"}\n')
       })
 
-      it('A line which was only partly written is cut off, also within a character', async function () {
+      const docs = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('')
+
+      it('A line which was only partly written stays as it is, also if it ends within a character', async function () {
         const line = Buffer.from('{"_id":"€"}')
         for (const length of [3, 9, 10, 11]) { // 9 and 10 end within the character
-          fs.writeFileSync(testDb, Buffer.concat([Buffer.from('{"_id":"é"}\n'), line.subarray(0, length)]))
+          const contents = Buffer.concat([Buffer.from(docs), line.subarray(0, length)])
+          fs.writeFileSync(testDb, contents)
           failRewrite()
           await assertRejects(d.loadDatabaseAsync(), /EIO/)
           failAppend()
           await assertRejects(d.insertAsync({ _id: 'failed' }), /EIO/)
           await d.insertAsync({ _id: 'later' })
           await d.insertAsync({ _id: 'later2' })
-          assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":"é"}\n{"_id":"later"}\n{"_id":"later2"}\n')
-          assert.deepEqual(ids(await load()), ['later', 'later2', 'é'])
+          const later = Buffer.from('\n{"_id":"later"}\n{"_id":"later2"}\n')
+          assert.equal(fs.readFileSync(testDb, 'latin1'), Buffer.concat([contents, later]).toString('latin1'))
+          assert.deepEqual(ids(await load()), ids(d))
+          assert.equal(d.getAllData().length, 22)
         }
       })
 
-      it('If the storage can not cut it off, like in browsers, what is written next starts a new line', async function () {
-        const { cutUnfinishedLineAsync } = storage
-        const contents = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('') + '{"_id":"hal'
-        fs.writeFileSync(testDb, contents)
-        failRewrite()
-        await assertRejects(d.loadDatabaseAsync(), /EIO/)
-        storage.cutUnfinishedLineAsync = undefined
-        try {
+      for (const [what, change, otherIds] of [
+        ['finishes that line', () => fs.appendFileSync(testDb, 'ternal"}'), ['external']],
+        ['finishes that line and adds another one', () => fs.appendFileSync(testDb, 'ternal"}\n{"_id":"external2"}'), ['external', 'external2']],
+        ['replaces the datafile', () => fs.writeFileSync(testDb, '{"_id":"external"}'), ['external']],
+        ['deletes the datafile', () => fs.unlinkSync(testDb), []]
+      ]) {
+        it(`Nothing is lost if something else ${what} before the next write`, async function () {
+          fs.writeFileSync(testDb, docs + '{"_id":"ex')
+          failRewrite()
+          await assertRejects(d.loadDatabaseAsync(), /EIO/)
+          change()
+          const before = fs.existsSync(testDb) ? fs.readFileSync(testDb, 'utf8') : ''
           await d.insertAsync({ _id: 'later' })
-        } finally {
-          storage.cutUnfinishedLineAsync = cutUnfinishedLineAsync
-        }
-        assert.equal(fs.readFileSync(testDb, 'utf8'), contents + '\n{"_id":"later"}\n')
-        assert.deepEqual(ids(await load()), ids(d))
-      })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), before + '\n{"_id":"later"}\n')
+          assert.includeMembers(ids(await load()), [...otherIds, 'later'])
+        })
+      }
 
-      it('If the whole datafile is one line which was only partly written, it is cut off', async function () {
+      it('A small datafile with such a line is refused, but nothing is erased, and compacting repairs it', async function () {
         fs.writeFileSync(testDb, '{"_id":"ex')
         failRewrite()
         await assertRejects(d.loadDatabaseAsync(), /EIO/)
         await d.insertAsync({ _id: 'later' })
+        const contents = '{"_id":"ex\n{"_id":"later"}\n'
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await assertRejects(load(), /corrupt/)
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+        await d.compactDatafileAsync()
         assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":"later"}\n')
+        assert.deepEqual(ids(await load()), ['later'])
       })
 
       it('Compacting ends this, and a failed read does not', async function () {
@@ -2441,6 +2455,42 @@ describe('Persistence', function () {
           }
           await db.dropDatabaseAsync()
         }
+      })
+
+      for (const [what, change, indexes] of [
+        ['creates the index again', db => db.ensureIndexAsync({ fieldName: 'at' }), ['n', 'at']],
+        ['removes the index', db => db.removeIndexAsync('at'), ['n']],
+        ['creates the index again and removes it', async db => { await db.ensureIndexAsync({ fieldName: 'at' }); await db.removeIndexAsync('at') }, ['n']]
+      ]) {
+        it(`There is no warning if the load could not rewrite the datafile, and the app ${what} before the next rewrite`, async function () {
+          const db = open()
+          await db.loadDatabaseAsync()
+          writeSealdFile('at')
+          storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+          await assertRejects(db.loadDatabaseAsync(), 'EIO')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          const changing = change(db)
+          await db.compactDatafileAsync()
+          await changing
+          await db.compactDatafileAsync()
+          await wait(5)
+          assert.deepEqual(db.warnings, [])
+          assert.deepEqual(indexNames(await load()), indexes)
+        })
+      }
+
+      it('If the datafile does not have the index which the load has dropped, the warning comes with the next rewrite, too', async function () {
+        const db = open()
+        await db.loadDatabaseAsync()
+        await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
+        writeSealdFile('at')
+        fs.writeFileSync(testDb, fs.readFileSync(testDb, 'utf8').split('\n').slice(1).join('\n'))
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await db.removeIndexAsync('n') // Another one
+        await db.compactDatafileAsync()
+        await checkDropped(db, 'at', 3)
       })
 
       it('There is no warning if the load fails, and the index is still in the datafile', async function () {
