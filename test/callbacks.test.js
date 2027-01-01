@@ -98,7 +98,7 @@ const callEverything = `
 `
 
 const expected = [
-  ['autoload', 0], ['loadDatabase', 1], ['insert', 2], ['insert again', 1, 'Can\'t insert key "a", it violates the unique constraint'],
+  ['autoload', 1], ['loadDatabase', 1], ['insert', 2], ['insert again', 1, 'Can\'t insert key "a", it violates the unique constraint'],
   ['find', 2], ['find badly', 1, '$or operator used without an array'], ['findOne', 2], ['count', 2], ['exec', 2], ['update', 4],
   ['remove', 2], ['ensureIndex', 1], ['removeIndex', 1], ['compactDatafile', 1], ['persistence.compactDatafile', 1], ['dropDatabase', 1]
 ].map(([name, length, message = null]) => [name, length, true, message])
@@ -121,6 +121,47 @@ describe('Callbacks', function () {
       assert.include(printed[0], 'DeprecationWarning: ')
     })
   }
+
+  describe('autoload', function () {
+    // What happens around an autoload, in a program which has handlers for both kinds of errors
+    const autoload = (contents, options) => {
+      fs.writeFileSync(workspaceDb, contents)
+      const { stdout, stderr, status } = runInChild(`
+        const events = []
+        for (const type of ['uncaughtException', 'unhandledRejection']) process.on(type, err => events.push(type + ': ' + err.message))
+        const db = new (require(${datastorePath}))({ filename: ${JSON.stringify(workspaceDb)}, autoload: true, ${options} })
+        db.autoloadPromise.then(() => events.push('autoloadPromise resolved'), err => events.push('autoloadPromise rejected: ' + err?.message))
+        setTimeout(() => console.log(JSON.stringify(events)), 50)`)
+      assert.deepEqual([stderr, status], ['', 0])
+      return JSON.parse(stdout)
+    }
+    const damage = '100% of the data file is corrupt, more than given corruptAlertThreshold (10%). Cautiously refusing to start NeDB to prevent dataloss.'
+    const onload = "onload: (...args) => { events.push('onload: ' + args.map(arg => arg && arg.message)) }"
+    const throwing = "onload: (...args) => { events.push('onload: ' + args.length); throw new Error('mine') }"
+
+    it('Without onload, a failure is an uncaught exception, also with a handler for unhandled rejections', function () {
+      assert.deepEqual(autoload('x\ny\n', ''), [`autoloadPromise rejected: ${damage}`, `uncaughtException: ${damage}`])
+      assert.deepEqual(autoload('{"_id":1}\n', ''), ['autoloadPromise resolved'])
+    })
+
+    it('onload gets null or the error, before autoloadPromise is settled for others', function () {
+      assert.deepEqual(autoload('{"_id":1}\n', onload), ['onload: ', 'autoloadPromise resolved'])
+      assert.deepEqual(autoload('{"_id":1}\n', 'onload: (...args) => { events.push(args) }'), [[null], 'autoloadPromise resolved'])
+      assert.deepEqual(autoload('x\ny\n', onload), [`onload: ${damage}`, `autoloadPromise rejected: ${damage}`])
+    })
+
+    it('A failure without a reason is not taken for a success', function () {
+      const hooks = 'beforeDeserialization: line => line, afterSerialization: () => { throw undefined }'
+      const message = 'Promise was rejected with a falsy value'
+      assert.include(autoload('{"_id":1}\n', `${hooks}, ${onload}`), `onload: ${message}`)
+      assert.include(autoload('{"_id":1}\n', hooks), `uncaughtException: ${message}`)
+    })
+
+    it('An error which onload throws is an uncaught exception, and changes nothing else', function () {
+      assert.deepEqual(autoload('{"_id":1}\n', throwing), ['onload: 1', 'autoloadPromise resolved', 'uncaughtException: mine'])
+      assert.deepEqual(autoload('x\ny\n', throwing), ['onload: 1', `autoloadPromise rejected: ${damage}`, 'uncaughtException: mine'])
+    })
+  })
 
   it('Come in the order of the calls', async function () {
     for (const options of [{}, { filename: workspaceDb }]) {

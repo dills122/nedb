@@ -70,15 +70,24 @@ describe('Database async', function () {
 
       await fs.writeFile(autoDb, fileStr, 'utf8')
 
-      const db = new Datastore({ filename: autoDb, autoload: true })
-      await Promise.race([
-        // Check the loadDatabase generated an error
-        assert.rejects(() => db.autoloadPromise, err => {
-          assert.equal(err.errorType, 'uniqueViolated')
-          return true
-        }),
-        db.findAsync({}).finally(() => { throw new Error('Find should not be executed since autoload failed') })
-      ])
+      // Without onload, the error is also thrown. Mocha must not get it
+      const listeners = process.listeners('uncaughtException')
+      process.removeAllListeners('uncaughtException')
+      const thrown = new Promise(resolve => process.once('uncaughtException', resolve))
+      try {
+        const db = new Datastore({ filename: autoDb, autoload: true })
+        await Promise.race([
+          // Check the loadDatabase generated an error
+          assert.rejects(() => db.autoloadPromise, err => {
+            assert.equal(err.errorType, 'uniqueViolated')
+            return true
+          }),
+          db.findAsync({}).finally(() => { throw new Error('Find should not be executed since autoload failed') })
+        ])
+        assert.equal((await thrown).errorType, 'uniqueViolated')
+      } finally {
+        for (const listener of listeners) process.on('uncaughtException', listener)
+      }
     })
   })
 
