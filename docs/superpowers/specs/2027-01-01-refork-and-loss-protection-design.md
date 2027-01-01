@@ -125,6 +125,7 @@ These problems exist in both forks:
 | If `loadDatabase` fails on a datastore that is already open, memory is emptied, and the next compaction erases the datafile. Tested with one failed read: 20 good documents became 0 | A failed load leaves memory as it was |
 | A datafile only its owner can read (mode 600) becomes readable by everyone (644) after loading | Rewriting keeps the file's current permissions, unless `modes` is given |
 | The first document is lost, without an error, if an editor saved the file with a byte order mark, as some Windows editors do | Ignore the mark |
+| Removing a document can hide another one from an index until the next load, if its indexed array holds two equal objects, such as `[{b: 1}, {b: 1}]` | Only take a document out of an index entry it is in |
 | A document is lost, without an error, if the encryption hook returns a line break | The save fails with an error instead |
 
 ### What changes for people upgrading from 2.x
