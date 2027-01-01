@@ -1,3 +1,53 @@
+/*!
+ * Includes sorted-btree:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2018 David Piepgrass
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Includes events:
+ *
+ * MIT
+ *
+ * Copyright Joyent, Inc. and other Node contributors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit
+ * persons to whom the Software is furnished to do so, subject to the
+ * following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+ * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 (function webpackUniversalModuleDefinition(root, factory) {
 	if(typeof exports === 'object' && typeof module === 'object')
 		module.exports = factory();
@@ -1178,7 +1228,7 @@ class Datastore extends EventEmitter {
           const canBeLeftOut = !fileOptions || (fileOptions.unique && fileOptions.sparse)
           if (canBeLeftOut && new Index(options).wasValidInSeald(data)) {
             dropped.push({ indexName, reason: 'several documents have the same date, the same object or no value there, which version 4.1.2 of @seald-io/nedb allowed in a unique sparse index' })
-          } else failure ||= err
+          } else failure = failure || err
         }
       } else if (isOnOneField && !isRemoved) {
         dropped.push({ indexName, reason: 'a document has a field with this name, and a field name with a comma now stands for several fields' })
@@ -1208,7 +1258,7 @@ class Datastore extends EventEmitter {
     for (const [indexName, change] of this._unsavedIndexes) {
       // If a failed write has already taken the index out of memory, the change has to keep its error
       if (!change.index || change.index !== indexes[indexName]) continue
-      Object.assign(change, { options: this._getIndexOptions(indexName), error: null })
+      change.error = null
     }
     return dropped
   }
@@ -1755,7 +1805,7 @@ class Datastore extends EventEmitter {
       const now = new Date()
       if (this.timestampData && preparedDoc.createdAt === undefined) preparedDoc.createdAt = now
       if (this.timestampData && preparedDoc.updatedAt === undefined) preparedDoc.updatedAt = now
-      model.checkObject(preparedDoc)
+      model.checkDocument(preparedDoc)
     }
 
     return preparedDoc
@@ -1983,7 +2033,7 @@ class Datastore extends EventEmitter {
         let toBeInserted
 
         try {
-          model.checkObject(update)
+          model.checkDocument(update)
           // updateQuery is a simple object with no modifier, use it as the document to insert
           toBeInserted = update
         } catch (e) {
@@ -2218,7 +2268,6 @@ class Executor {
    * @param {boolean} [forceQueuing = false] Optional (defaults to false) force executor to queue task even if it is not ready
    * @return {Promise<*>}
    * @async
-   * @see Executor#push
    */
   pushAsync (task, forceQueuing = false) {
     return new Promise((resolve, reject) => {
@@ -2776,6 +2825,7 @@ const checkKey = (k, v) => {
 /**
  * Check a DB object and throw an error if it's not valid
  * Works by applying the above checkKey function to all fields recursively
+ * A whole document has to go through {@link module:model.checkDocument}
  * @param {document|document[]} obj
  * @alias module:model.checkObject
  */
@@ -2794,6 +2844,20 @@ const checkObject = obj => {
       }
     }
   }
+}
+
+/**
+ * Check a whole document and throw an error if it's not valid
+ * At its top level, no key can start with `$`. Loading would take the ones which checkKey lets pass for what NeDB writes
+ * itself, such as the removal of a document
+ * @param {document} doc
+ * @alias module:model.checkDocument
+ */
+const checkDocument = doc => {
+  if (typeof doc === 'object' && doc !== null && Object.keys(doc).some(k => k[0] === '$')) {
+    throw new Error('Field names cannot begin with the $ character')
+  }
+  checkObject(doc)
 }
 
 /**
@@ -3233,7 +3297,7 @@ const modify = (obj, updateQuery) => {
   }
 
   // Check result is valid and return it
-  checkObject(newDoc)
+  checkDocument(newDoc)
 
   if (!isSameId(obj._id, newDoc._id)) throw new Error('You can\'t change a document\'s _id')
   return newDoc
@@ -3583,7 +3647,8 @@ function matchQueryPart (obj, queryKey, queryValue, treatObjAsValue) {
 module.exports.serialize = serialize
 module.exports.deserialize = deserialize
 module.exports.deepCopy = deepCopy
-module.exports.checkObject = checkObject
+__webpack_unused_export__ = checkObject
+module.exports.checkDocument = checkDocument
 __webpack_unused_export__ = isPrimitiveType
 module.exports.modify = modify
 module.exports.getDotValue = getDotValue
@@ -3948,7 +4013,7 @@ class Persistence {
         }
 
         dataLength += 1
-        hasOwnLine ||= doc !== null && isOwnLine(doc)
+        hasOwnLine = hasOwnLine || (doc !== null && isOwnLine(doc))
         if (doc === null) corruptItems += 1
         else if (doc._id !== undefined) {
           const id = model.serialize({ _id: doc._id }) // Different _ids can be the same once converted to strings, e.g. 1 and '1'
@@ -4002,7 +4067,7 @@ class Persistence {
         const uniques = [other, options].filter(({ unique }) => unique)
         options.unique = uniques.length > 0
         options.sparse = (options.unique ? uniques : [other, options]).every(({ sparse }) => sparse)
-        options.expireAfterSeconds ??= other.expireAfterSeconds
+        options.expireAfterSeconds = options.expireAfterSeconds ?? other.expireAfterSeconds
       }
       indexesByName.set(options.fieldName, options)
     }
@@ -4130,8 +4195,6 @@ class Persistence {
     await this.db.executor.pushAsync(async () => {
       this.waitingDrops -= 1
       this.isLoaded = this.inMemoryOnly
-      this._hasUnfinishedLine = false
-      this._droppedIndexes = []
       this.db._clear()
 
       if (this.inMemoryOnly) return
@@ -4148,7 +4211,7 @@ class Persistence {
   /**
    * Check if a directory stat and create it on the fly if it is not the case.
    * @param {string} dir
-   * @param {number} [mode=0o777]
+   * @param {number} [mode=0o755]
    * @return {Promise<void>}
    * @private
    */
