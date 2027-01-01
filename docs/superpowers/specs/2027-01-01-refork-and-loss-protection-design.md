@@ -117,6 +117,7 @@ Not carried over:
 | The callbacks of `loadDatabase`, `ensureIndex` and `removeIndex` get an extra `undefined`, which breaks helpers that count arguments, such as `async.waterfall` | Pass only `null`, as in 2.x |
 | An error while reading the datafile crashes the process, even if `loadDatabase` has a callback | Report it like any other loading error |
 | An index over several fields that is removed by giving its fields as a list comes back after a reload, and isn't removed at all if they are in another order | Accept the same forms as `ensureIndex` |
+| Calls made before the datafile is loaded run at the same time as calls made after it. Of 200 confirmed inserts followed by a compaction, 193 were in the file | Run operations one at a time, in the order they were called |
 
 These problems exist in both forks:
 
@@ -127,6 +128,10 @@ These problems exist in both forks:
 | The first document is lost, without an error, if an editor saved the file with a byte order mark, as some Windows editors do | Ignore the mark |
 | Removing a document can hide another one from an index until the next load, if its indexed array holds two equal objects, such as `[{b: 1}, {b: 1}]` | Only take a document out of an index entry it is in |
 | A document is lost, without an error, if the encryption hook returns a line break | The save fails with an error instead |
+| Inserting a duplicate and then removing the unique index, without waiting in between, leaves a file that can't be opened if the process stops between the two writes | A removed index keeps refusing documents until its removal is saved |
+| `NaN` counts as equal to every number in an index, so a document can go missing from it. And since `NaN` is saved as `null`, a unique index can accept both, and the file can't be opened afterwards | `NaN` and invalid dates count as equal to `null` |
+
+Left for later: `Infinity`, and `undefined` inside an array, are also saved as `null`, with the same effect on unique indexes.
 
 ### The search tree
 
