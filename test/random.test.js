@@ -79,6 +79,13 @@ describe('Random programs', function () {
     indexes: Object.keys(db.indexes).sort().map(name => [db._getIndexOptions(name), db.indexes[name].getAll().map(doc => doc._id).sort()])
   })
 
+  const loadCopyAsync = async () => {
+    fs.copyFileSync(testDb, copyDb)
+    const db = new Datastore({ filename: copyDb })
+    await db.loadDatabaseAsync()
+    return db
+  }
+
   const runProgramAsync = async (seed, waits) => {
     const random = createRandom(seed)
     const oneOf = values => values[random(values.length)]
@@ -151,13 +158,45 @@ describe('Random programs', function () {
     const waitAsync = () => d.executor.pushAsync(async () => {}, true)
 
     let canFail = random(3) > 0
-    useDisk(() => canFail && random(6) === 0, () => {
-      if (waits) return
+    let isReplacing = false
+    useDisk(() => canFail && !isReplacing && random(6) === 0, () => {
+      if (waits || isReplacing) return
       while (program.length > 0 && random(3) === 0) call(program.shift())
     })
+
+    // Something else puts an older copy of the datafile back. Loading it again keeps the indexes which it doesn't have
+    let older = null
+    const replaceDatafileAsync = async () => {
+      const contents = fs.readFileSync(testDb)
+      if (!older) {
+        older = { contents, docs: new Map(docs) }
+        return
+      }
+      const before = stateOf(d)
+      fs.writeFileSync(testDb, older.contents)
+      const expected = new Map([...before.indexes, ...stateOf(await loadCopyAsync()).indexes].map(([options]) => [options.fieldName, options]))
+      const err = await d.loadDatabaseAsync().then(() => null, err => err)
+      if (err) {
+        assert.equal(err.errorType, 'uniqueViolated')
+        assert.deepEqual(stateOf(d), before)
+        fs.writeFileSync(testDb, contents)
+        return
+      }
+      assert.sameDeepMembers(stateOf(d).indexes.map(([options]) => options), [...expected.values()])
+      docs.clear()
+      for (const [id, doc] of older.docs) docs.set(id, doc)
+      for (const name of indexNames) indexes.set(name, { call: nbCalls, exists: expected.has(name) })
+    }
+
     while (program.length > 0) {
       for (let i = waits ? 1 : 1 + random(8); i > 0 && program.length > 0; i -= 1) call(program.shift())
       await waitAsync()
+      if (random(8) === 0) {
+        isReplacing = true
+        await waitAsync() // No calls come from now on, but some can still be waiting
+        if (d.persistence.isLoaded) await replaceDatafileAsync()
+        isReplacing = false
+      }
     }
     await waitAsync()
 
@@ -174,9 +213,7 @@ describe('Random programs', function () {
     }
 
     if (problems.length > 0) throw problems[0]
-    fs.copyFileSync(testDb, copyDb)
-    const second = new Datastore({ filename: copyDb })
-    await second.loadDatabaseAsync()
+    const second = await loadCopyAsync()
     assert.deepEqual(stateOf(second), stateOf(d))
     assert.deepEqual(stateOf(second).docs, [...docs.values()].sort(byId))
     for (const [name, { exists }] of indexes) assert.equal(name in second.indexes, exists, `index ${name}`)

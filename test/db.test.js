@@ -2918,7 +2918,6 @@ describe('Database', function () {
       })
 
       it('ensureIndex can be called before a loadDatabase and still be initialized and filled correctly', function (done) {
-        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', hello: 'world' }) + '\n' +
@@ -2952,7 +2951,6 @@ describe('Database', function () {
       })
 
       it('Can initialize multiple indexes on a database load', function (done) {
-        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', a: 'world' }) + '\n' +
@@ -2991,7 +2989,6 @@ describe('Database', function () {
       })
 
       it('If a unique constraint is not respected, database loading will not work and no data will be inserted', function (done) {
-        d = new Datastore({ filename: testDb }) // The other one is already loaded
         const now = new Date()
         const rawData = model.serialize({ _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12] }) + '\n' +
           model.serialize({ _id: 'bbb', z: '2', a: 'world' }) + '\n' +
@@ -3060,6 +3057,30 @@ describe('Database', function () {
         const reloaded = new Datastore({ filename: testDb })
         await reloaded.loadDatabaseAsync()
         assert.deepEqual(Object.keys(reloaded.indexes), ['_id'])
+      })
+
+      it('removeIndex refuses the index of _id, before and after loading, and changes nothing', async () => {
+        const message = 'The index of _id cannot be removed'
+        await d.insertAsync({ _id: '1' })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const db = new Datastore({ filename: testDb })
+        for (const isLoaded of [false, true]) {
+          if (isLoaded) await db.loadDatabaseAsync()
+          for (const fieldName of ['_id', ['_id']]) {
+            await assertRejects(db.removeIndexAsync(fieldName), message)
+            const err = await new Promise(resolve => { db.removeIndex(fieldName, resolve) })
+            assert.equal(err.message, message)
+          }
+          assert.deepEqual(Object.keys(db.indexes), ['_id'])
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        }
+        await assertRejects(db.insertAsync({ _id: '1' }), /unique/)
+        await db.insertAsync({ _id: '2' })
+
+        // Other indexes can include it
+        await db.ensureIndexAsync({ fieldName: ['_id', 'a'] })
+        await db.removeIndexAsync(['_id', 'a'])
+        assert.deepEqual(Object.keys(db.indexes), ['_id'])
       })
 
       it('expireAfterSeconds is refused on an index over several fields', async () => {

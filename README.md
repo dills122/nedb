@@ -134,9 +134,8 @@ wait.
 - With `autoload` and no `onload`, a failed load throws an uncaught exception.
   Catching `db.autoloadPromise` doesn't prevent that.
 - You can load again at any time, to read a datafile which was changed by
-  something else. Indexes which the file doesn't have anymore are gone then. If
-  the file can't be read, is damaged, or violates a unique index, your datastore
-  stays as it was.
+  something else. If the file can't be read, is damaged, or violates a unique
+  index, your datastore stays as it was.
 
 If you need several collections, create one datastore for each of them:
 
@@ -905,8 +904,6 @@ to matter to you. If you use an older version, also see
 - **They take effect in the order of your calls.** Before, they changed the index
   right away. So a removed index can still refuse an insert which you called right
   before `removeIndex`, without waiting for it.
-- **Loading again only keeps the indexes which are in the datafile.** Before, it
-  also kept the other ones, and saved them again.
 
 #### Documents
 

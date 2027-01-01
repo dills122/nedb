@@ -7,10 +7,12 @@
 - `ensureIndex` and `removeIndex` take effect in the order of your calls, like all other operations. Before, they changed the
   index right away, so a new unique index could refuse an insert which you had called before it. Before loading, they still
   don't wait.
-- Loading again takes the indexes from the datafile. Before, it kept the ones which something else had removed from the
-  datafile, and saved them again.
 - If loading again can't rewrite the datafile, the warning `index-dropped` comes when that load has ended, and not with the
   next rewrite.
+
+### Fixed
+
+- `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 
 ## [3.0.0]
 
