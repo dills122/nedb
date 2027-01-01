@@ -274,6 +274,23 @@ describe('Callbacks', function () {
       .map(name => ['uncaughtException', name, true]))
   })
 
+  it('An error thrown by a listener of compaction.done is an uncaught exception, and the load or compaction succeeds', function () {
+    const child = runInChild(`
+      const db = new (require(${datastorePath}))({ filename: ${JSON.stringify(workspaceDb)} })
+      const events = []
+      const outcome = (name, promise) => promise.then(() => events.push(name), err => events.push(name + ' failed: ' + err.message))
+      for (const type of ['uncaughtException', 'unhandledRejection']) process.on(type, err => events.push(type + ': ' + err.message))
+      process.on('exit', () => console.log(JSON.stringify(events)))
+      let count = 0
+      db.on('compaction.done', () => { count += 1; throw new Error('listener ' + count) })
+      outcome('insert', db.insertAsync({ _id: '1' })) // It waits for the load
+      outcome('load', db.loadDatabaseAsync())
+      outcome('compaction', db.compactDatafileAsync())
+    `)
+    assert.equal(child.status, 0, child.stderr)
+    assert.sameMembers(JSON.parse(child.stdout), ['uncaughtException: listener 1', 'load', 'insert', 'uncaughtException: listener 2', 'compaction'])
+  })
+
   it('Deprecated calls warn once each, with the same text and no code', function () {
     const script = `
       const Datastore = require(${datastorePath})

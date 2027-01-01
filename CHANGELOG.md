@@ -38,6 +38,8 @@
   `toJSON`. Before, memory and the datafile could hold different values.
 - A list with holes, such as `new Array(2)`, can be in an indexed field.
 - `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
+- An error which a listener of `compaction.done` throws is an uncaught exception, as for callbacks. Before, loading or compacting
+  failed with it, although the datafile was already rewritten.
 
 ### Security
 

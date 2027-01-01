@@ -2682,26 +2682,19 @@ describe('Persistence', function () {
         await crashSafeWriteFileLinesAsync(...args)
         throw Object.assign(new Error('last flush'), { datafileReplaced: true })
       }
-      const failures = [
-        () => { storage.crashSafeWriteFileLinesAsync = replaceThenFail },
-        () => { d.once('compaction.done', () => { throw new Error('listener') }) }
-      ]
-      for (const fail of failures) {
-        fs.writeFileSync(testDb, '{"_id":"1","b":1}\n')
-        fail()
-        const loading = d.loadDatabaseAsync()
-        const creation = d.ensureIndexAsync({ fieldName: 'b', unique: true })
-        await assertRejects(loading, /last flush|listener/)
-        Object.assign(storage, { crashSafeWriteFileLinesAsync })
-        await creation
+      fs.writeFileSync(testDb, '{"_id":"1","b":1}\n')
+      storage.crashSafeWriteFileLinesAsync = replaceThenFail
+      const loading = d.loadDatabaseAsync()
+      const creation = d.ensureIndexAsync({ fieldName: 'b', unique: true })
+      await assertRejects(loading, /last flush/)
+      Object.assign(storage, { crashSafeWriteFileLinesAsync })
+      await creation
 
-        storage.appendFileAsync = async () => { throw diskError }
-        await assertRejects(d.removeIndexAsync('b'), /EIO/)
-        storage.appendFileAsync = appendFileAsync
-        await assertRejects(d.insertAsync({ _id: '2', b: 1 }), /unique/)
-        assert.deepEqual(stateOf(await load()), stateOf(d))
-        await d.removeIndexAsync('b')
-      }
+      storage.appendFileAsync = async () => { throw diskError }
+      await assertRejects(d.removeIndexAsync('b'), /EIO/)
+      storage.appendFileAsync = appendFileAsync
+      await assertRejects(d.insertAsync({ _id: '2', b: 1 }), /unique/)
+      assert.deepEqual(stateOf(await load()), stateOf(d))
     })
 
     it('A first load which can not rewrite the datafile keeps what it has read, but the calls which wait for a load still wait', async function () {
@@ -3463,26 +3456,18 @@ describe('Persistence', function () {
       })
 
       it('If the first load only fails after it has replaced the datafile, the warning comes, since the index is gone', async function () {
-        const fail = {
-          'last flush': () => {
-            storage.crashSafeWriteFileLinesAsync = async (...args) => {
-              await crashSafeWriteFileLinesAsync(...args)
-              throw Object.assign(new Error('last flush'), { datafileReplaced: true })
-            }
-          },
-          listener: db => db.once('compaction.done', () => { throw new Error('listener') })
-        }
-        for (const message of Object.keys(fail)) {
-          for (const isRequested of [true, false]) {
-            writeSealdFile('at')
-            const db = open()
-            if (isRequested) await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
-            fail[message](db)
-            await assertRejects(db.loadDatabaseAsync(), message)
-            storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-            await db.loadDatabaseAsync()
-            await checkDropped(db, 'at', 3, ['n'])
+        for (const isRequested of [true, false]) {
+          writeSealdFile('at')
+          const db = open()
+          if (isRequested) await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
+          storage.crashSafeWriteFileLinesAsync = async (...args) => {
+            await crashSafeWriteFileLinesAsync(...args)
+            throw Object.assign(new Error('last flush'), { datafileReplaced: true })
           }
+          await assertRejects(db.loadDatabaseAsync(), 'last flush')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          await db.loadDatabaseAsync()
+          await checkDropped(db, 'at', 3, ['n'])
         }
       })
 
