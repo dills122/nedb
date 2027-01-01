@@ -2977,6 +2977,28 @@ describe('Persistence', function () {
         await checkDropped(db2, 'at', 3, ['n'])
       })
 
+      it('If the datafile has the index with other options, the load fails instead and leaves it as it is, until the documents allow it', async function () {
+        const options = { fieldName: 'at', unique: true, sparse: true }
+        for (const at of [new Date(1e12), {}]) {
+          for (const inFile of [{}, { sparse: true }, { expireAfterSeconds: 1e10 }, { sparse: true, unique: false, expireAfterSeconds: 1e10 }]) {
+            for (const changes of [db => [db.ensureIndexAsync(options)], db => [db.removeIndexAsync('at'), db.ensureIndexAsync(options)]]) {
+              writeLines({ _id: 1, at }, { _id: 2, at }, { $$indexCreated: { fieldName: 'at', ...inFile } })
+              const contents = fs.readFileSync(testDb, 'utf8')
+              const db = open()
+              await Promise.all(changes(db))
+              for (let i = 0; i < 2; i++) assert.equal((await db.loadDatabaseAsync().catch(e => e)).errorType, 'uniqueViolated')
+              await wait(1)
+              assert.deepEqual(db.warnings, [])
+              assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+
+              writeLines({ _id: 1, at }, { $$indexCreated: { fieldName: 'at', ...inFile } })
+              await db.loadDatabaseAsync()
+              for (const loaded of [db, await load()]) assert.deepEqual(loaded._getIndexOptions('at'), options)
+            }
+          }
+        }
+      })
+
       it('With ensureIndex before every load, such a datafile of @seald-io/nedb can be opened every time', async function () {
         const options = { fieldName: 'at', unique: true, sparse: true }
         writeSealdFile('at')

@@ -742,8 +742,9 @@ Good to know:
   remove it and create it again.
 - **You can create and remove indexes before loading.** Loading then saves the
   changes. If the datafile already has the index, your options replace all of its
-  options. If the documents violate a new unique index, loading fails, or leaves
-  out the index with a [warning](#warnings).
+  options. If the documents violate a new unique index, loading fails, and the
+  datafile stays as it is. Only a `sparse` one can be left out instead, with a
+  [warning](#warnings).
 
 #### Documents which expire
 

@@ -125,8 +125,8 @@ Against their version 4.1.2, these have changed:
   the `_id`s `1` and `'1'` are different.
 - `expireAfterSeconds` is saved with the index, works for fields of nested objects, and can be added to an existing index. It
   is refused for an index over several fields, where it never had an effect.
-- A sparse index contains dates and empty objects. If documents violate a unique one because of that, loading leaves it out
-  and reports it with the warning `index-dropped`.
+- A sparse index contains dates and empty objects. If documents violate a unique one in the datafile because of that,
+  loading leaves it out and reports it with the warning `index-dropped`.
 - All operations run in the order they were called, also the ones from before loading. Many waiting calls let other events
   through in between.
 - `remove` works in datastores with more than about 125,000 documents.
