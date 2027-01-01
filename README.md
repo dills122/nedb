@@ -824,8 +824,9 @@ Each tab still works with its own copy of the documents:
 
 #### Bundling it yourself
 
-webpack, Vite and esbuild use the `browser` field of `package.json` to replace the
-two files which need Node.js. You don't need any settings or polyfills for NeDB.
+webpack, Vite, esbuild and Browserify use the `browser` field of `package.json` to
+replace the two files which need Node.js. You don't need any settings or polyfills
+for NeDB. webpack has to be version 5 or newer.
 
 ### React Native
 
@@ -923,6 +924,7 @@ to matter to you. If you use an older version, also see
 
 - The files for browsers need [newer browsers](#runtime-compatibility), from 2020
   or later.
+- If you bundle NeDB with webpack, you need version 5 or newer.
 - `Datastore` is a class now. You can't call it without `new` anymore, also not
   as `Datastore.call(this)` in your own constructor. Use `class MyDatastore
   extends Datastore`.

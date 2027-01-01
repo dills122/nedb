@@ -53,6 +53,7 @@ Files:
 Code which goes deeper:
 
 - The files for browsers need Chrome or Edge 85, Firefox 79, Safari 14, or newer.
+- webpack 4 can't read the code. Use webpack 5 or newer.
 - `Datastore` is a class, so `Datastore.call(this)` doesn't work anymore. Use `class MyDatastore extends Datastore`.
 - Cursors can be awaited. So if an `async` function returns one, its caller gets the documents.
 - Internal functions, such as `db.getCandidates`, have other names.
