@@ -178,6 +178,8 @@ describe('Reading check lines', function () {
     assert.deepEqual(readHiding([batch(a), a, d]), [1, [3]])
     assert.deepEqual(readHiding([batch(a), a, batch(d), d]), [1, [3]])
     assert.deepEqual(readHiding([batch(a, b), d, b]), [1, [2]])
+    // The check line itself, and the one which it lists is missing
+    assert.deepEqual(readHiding([a, batch(d), batch(c), c]), [2, [2]])
   })
 
   it('A save whose last line is there, but can\'t be read, is not unfinished', function () {
