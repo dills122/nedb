@@ -2,7 +2,7 @@
 const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
-const { apply, waterfall } = require('./utils.test.js')
+const { apply, assertRejects, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
@@ -269,6 +269,18 @@ describe('Persistence', function () {
     treatedData.length.should.equal(2)
     assert.deepStrictEqual(treatedData[0], { _id: '1', a: 2, ages: [1, 5, 12] })
     assert.deepStrictEqual(treatedData[1], { _id: '3', today: now })
+  })
+
+  it('An index can also be removed by a list of its fields in any order, as written by @seald-io/nedb 4.1.2', async function () {
+    const lines = [
+      { $$indexCreated: { fieldName: 'a,b', unique: true } },
+      { $$indexCreated: { fieldName: 'c' } },
+      { $$indexCreated: { fieldName: 'd' } },
+      { $$indexRemoved: ['b', 'a'] },
+      { $$indexRemoved: ['c'] }
+    ]
+    const { indexes } = await d.persistence.treatRawData(lines.map(line => model.serialize(line) + '\n').join(''))
+    assert.deepEqual(indexes, { d: { fieldName: 'd' } })
   })
 
   it('If a doc contains $$indexCreated, no error is thrown during treatRawData and we can get the index options (with stream)', function (done) {
@@ -1285,6 +1297,16 @@ describe('Persistence', function () {
       await checkReloadedIds([])
     })
 
+    it('Undoing a failed index write does not affect documents inserted at the same time', async function () {
+      failNextAppendAfter(8)
+      const creation = d.ensureIndexAsync({ fieldName: 'a' })
+      const insertion = d.insertAsync({ _id: 'next' })
+      await failsWith(creation, diskFull)
+      await insertion
+      assert.deepEqual(Object.keys(d.indexes), ['_id'])
+      await checkReloadedIds(['next'])
+    })
+
     it('A failed append leaves the file at its previous size in bytes, or empty if it did not exist', async function () {
       failNextAppendAfter(3)
       await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
@@ -1313,6 +1335,144 @@ describe('Persistence', function () {
       assert.equal(fs.readFileSync(newDb, 'utf8'), 'line\n')
     })
   }) // ==== End of 'Partial writes' ====
+
+  describe('TTL indexes', function () {
+    const { appendFileAsync } = storage
+    const hour = 3600 * 1000
+
+    afterEach(function () { storage.appendFileAsync = appendFileAsync })
+
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    const checkIds = async (db, expected) => {
+      const docs = await db.findAsync({})
+      assert.deepEqual(docs.map(doc => doc._id).sort(), expected)
+    }
+
+    const writeDatafile = (indexOptions, oldDate = new Date(Date.now() - 2 * hour)) => {
+      fs.writeFileSync(testDb, [
+        { _id: 'old', at: oldDate },
+        { _id: 'recent', at: new Date() },
+        { $$indexCreated: indexOptions }
+      ].map(line => model.serialize(line) + '\n').join(''), 'utf8')
+    }
+
+    it('Documents still expire after a reload', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await d.insertAsync([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'recent', at: new Date() }])
+      await checkIds(await load(), ['recent'])
+    })
+
+    it('Documents still expire after the datafile was compacted, even with a TTL of 0', async function () {
+      await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 0 })
+      await d.insertAsync([{ _id: 'old', at: new Date(Date.now() - 2 * hour) }, { _id: 'future', at: new Date(Date.now() + hour) }])
+      // Loading compacts the datafile, so the second load only sees what compaction wrote
+      await load()
+      await checkIds(await load(), ['future'])
+    })
+
+    it('A datafile whose index lost its TTL loads, and ensureIndex brings the TTL back without changing the index', async function () {
+      writeDatafile({ fieldName: 'at', unique: true, sparse: false })
+
+      const db = await load()
+      await checkIds(db, ['old', 'recent'])
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await checkIds(db, ['recent'])
+
+      const reloaded = await load()
+      assert.equal(reloaded.ttlIndexes.at, 3600)
+      assert.equal(reloaded.indexes.at.unique, true)
+    })
+
+    it('ensureIndex does not change the TTL of an index that already has one', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3 * 3600 })
+
+      const db = await load()
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+      await checkIds(db, ['old', 'recent'])
+    })
+
+    it('If the TTL added to an existing index can not be persisted, it is not applied', async function () {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false })
+
+      const db = await load()
+      storage.appendFileAsync = async () => { throw new Error('ENOSPC') }
+      await assertRejects(db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 }), 'ENOSPC')
+      assert.deepEqual(Object.keys(db.indexes), ['_id', 'at'])
+      await checkIds(db, ['old', 'recent'])
+    })
+
+    it('A TTL that JSON can not represent, such as Infinity, does not become an immediate expiry', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: Infinity })
+      assert.include(fs.readFileSync(testDb, 'utf8'), '"expireAfterSeconds":null')
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('Removing a TTL index removes its TTL, which is not persisted if the index is created again without one', async function () {
+      writeDatafile({ fieldName: 'at', expireAfterSeconds: 3600 })
+
+      const db = await load()
+      await db.removeIndexAsync('at')
+      await db.ensureIndexAsync({ fieldName: 'at' })
+      await checkIds(db, ['old', 'recent'])
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('An index that could not be created does not leave its TTL behind', async function () {
+      const date = new Date(Date.now() - 2 * hour)
+      await d.insertAsync([{ _id: '1', at: date }, { _id: '2', at: date }])
+      const err = await d.ensureIndexAsync({ fieldName: 'at', unique: true, expireAfterSeconds: 3600 }).catch(e => e)
+      assert.equal(err.errorType, 'uniqueViolated')
+      await checkIds(d, ['1', '2'])
+    })
+
+    it('Calling ensureIndex with a null expireAfterSeconds does not add a TTL', async function () {
+      writeDatafile({ fieldName: 'at', unique: false, sparse: false })
+
+      const db = await load()
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      await checkIds(db, ['old', 'recent'])
+
+      await db.removeIndexAsync('at')
+      await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
+      await checkIds(db, ['old', 'recent'])
+      await checkIds(await load(), ['old', 'recent'])
+    })
+
+    it('Documents expire if the TTL index is on a nested field', async function () {
+      await d.ensureIndexAsync({ fieldName: 'nested.at', expireAfterSeconds: 3600 })
+      await d.insertAsync([
+        { _id: 'old', nested: { at: new Date(Date.now() - 2 * hour) } },
+        { _id: 'recent', nested: { at: new Date() } },
+        { _id: 'array', nested: [{ at: new Date(Date.now() - 2 * hour) }] },
+        { _id: 'null', nested: null },
+        { _id: 'none' }
+      ])
+      await checkIds(d, ['array', 'none', 'null', 'recent'])
+    })
+
+    it('The _id index can not be given a TTL', async function () {
+      await d.insertAsync({ _id: new Date(0) })
+      await d.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 3600 })
+      await checkIds(d, [new Date(0)])
+    })
+
+    it('A datafile with expireAfterSeconds on several fields loads, and nothing expires', async function () {
+      writeDatafile({ fieldName: 'at,b', unique: false, sparse: false, expireAfterSeconds: 3600 })
+      fs.appendFileSync(testDb, model.serialize({ _id: 'both', at: new Date(0), b: new Date(0), 'at,b': new Date(0) }) + '\n')
+
+      for (let i = 0; i < 2; i += 1) {
+        const db = await load()
+        assert.deepEqual(Object.keys(db.indexes), ['_id', 'at,b'])
+        assert.deepEqual(db.ttlIndexes, {})
+        await checkIds(db, ['both', 'old', 'recent'])
+      }
+    })
+  }) // ==== End of 'TTL indexes' ====
 
   describe('dropDatabase', function () {
     it('deletes data in memory', done => {
@@ -1448,6 +1608,15 @@ describe('Persistence', function () {
           })
         })
       })
+    })
+
+    it('Check that an index created meanwhile is not kept', async () => {
+      const drop = d.dropDatabaseAsync()
+      await Promise.all([drop, d.ensureIndexAsync({ fieldName: 'a' })])
+      assert.deepEqual(Object.keys(d.indexes), ['_id'])
+      assert.equal(fs.existsSync(testDb), false)
+      await d.loadDatabaseAsync()
+      assert.deepEqual(Object.keys(d.indexes), ['_id'])
     })
 
     it('Check that the buffer is reset', done => {

@@ -1,3 +1,4 @@
+const { rejects } = require('assert')
 const { callbackify, promisify } = require('util')
 const { promises: fs, constants: fsConstants } = require('fs')
 
@@ -36,6 +37,10 @@ const exists = path => fs.access(path, fsConstants.FS_OK).then(() => true, () =>
 // eslint-disable-next-line n/no-callback-literal
 const existsCallback = (path, callback) => fs.access(path, fsConstants.FS_OK).then(() => callback(true), () => callback(false))
 
+// The message has to be equal to a string, or match a regular expression
+const assertRejects = (promise, message) => rejects(promise, typeof message === 'string' ? { message } : message)
+
+module.exports.assertRejects = assertRejects
 module.exports.whilst = whilst
 module.exports.apply = apply
 module.exports.waterfall = waterfall
