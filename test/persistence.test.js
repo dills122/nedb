@@ -2,7 +2,8 @@
 const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
-const { apply, assertRejects, waterfall } = require('./utils.test.js')
+const zlib = require('zlib')
+const { apply, assertRejects, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -396,8 +397,8 @@ describe('Persistence', function () {
     d.insert({ a: 2 }, function () {
       d.insert({ a: 4 }, function () {
         d.remove({ a: 2 }, {}, function () {
-          // Here, the underlying file is 3 lines long for only one document
-          const data = fs.readFileSync(d.filename, 'utf8').split('\n')
+          // Here, the underlying file is 3 lines long for only one document, without the check lines
+          const data = withoutCheckLines(fs.readFileSync(d.filename, 'utf8')).split('\n')
           let filledCount = 0
 
           data.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
@@ -407,7 +408,7 @@ describe('Persistence', function () {
             assert.isNull(err)
 
             // Now, the file has been compacted and is only 1 line long
-            const data = fs.readFileSync(d.filename, 'utf8').split('\n')
+            const data = withoutCheckLines(fs.readFileSync(d.filename, 'utf8')).split('\n')
             let filledCount = 0
 
             data.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
@@ -586,13 +587,13 @@ describe('Persistence', function () {
     it('A half-written last line does not prevent loading', async function () {
       const db = await load(toLines(makeDocs(5)) + '{"_id":6,"v', { corruptAlertThreshold: 0 })
       assert.sameDeepMembers(db.getAllData(), makeDocs(5))
-      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+      assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), toLines(db.getAllData()))
     })
 
     it('A last line without a line break is kept if it is complete', async function () {
       const db = await load(toLines(makeDocs(5)).slice(0, -1), { corruptAlertThreshold: 0 })
       assert.sameDeepMembers(db.getAllData(), makeDocs(5))
-      assert.equal(fs.readFileSync(testDb, 'utf8'), toLines(db.getAllData()))
+      assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), toLines(db.getAllData()))
     })
 
     for (const [name, read] of Object.entries(readers)) {
@@ -658,7 +659,7 @@ describe('Persistence', function () {
         const lines = '{}\n[]\n"x"\n42\n[1]\n{"a":1}\n'
         for (const text of [lines + '{"_id":1}\n', '{"_id":1}\n' + lines, '{"_id":1}\n' + lines + '{"a":1}', lines + '{"_id":1}']) {
           assert.deepEqual((await loadText(text, options)).getAllData(), [{ _id: 1 }])
-          assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":1}\n')
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), '{"_id":1}\n')
         }
         // 2.1.0 also wrote the second one, for insert({ _id: 1, $$date: 5 }). It becomes a date when it is read
         for (const text of ['{"_id":1,"$$deleted":true}\n' + lines, '{"_id":1,"$$date":5}\n' + lines, lines + '{"$$indexRemoved":"a"}\n', '{}', '[]', '{}\n{}\n[]\n', '{}\n{"_id":1,"b']) {
@@ -941,7 +942,7 @@ describe('Persistence', function () {
         d.insert({ hello: 'world' }, function () {
           d.update({ hello: 'world' }, { $set: { hello: 'earth' } }, {}, function () {
             d.ensureIndex({ fieldName: 'idefix' }, function () {
-              const _data = fs.readFileSync(hookTestFilename, 'utf8')
+              const _data = withoutCheckLines(fs.readFileSync(hookTestFilename, 'utf8'), bd)
               const data = _data.split('\n')
               let doc0 = bd(data[0])
               let doc1 = bd(data[1])
@@ -964,7 +965,7 @@ describe('Persistence', function () {
               assert.deepStrictEqual(idx, { $$indexCreated: { fieldName: 'idefix' } })
 
               callbackify(() => d.persistence.persistCachedDatabaseAsync())(function () {
-                const _data = fs.readFileSync(hookTestFilename, 'utf8')
+                const _data = withoutCheckLines(fs.readFileSync(hookTestFilename, 'utf8'), bd)
                 const data = _data.split('\n')
                 let doc0 = bd(data[0])
                 let idx = bd(data[1])
@@ -1005,7 +1006,7 @@ describe('Persistence', function () {
             d.update({ hello: 'world' }, { $set: { hello: 'earth' } }, {}, function () {
               d.remove({ yo: 'ya' }, {}, function () {
                 d.ensureIndex({ fieldName: 'idefix' }, function () {
-                  const _data = fs.readFileSync(hookTestFilename, 'utf8')
+                  const _data = withoutCheckLines(fs.readFileSync(hookTestFilename, 'utf8'), bd)
                   const data = _data.split('\n')
 
                   data.length.should.equal(6)
@@ -1109,7 +1110,7 @@ describe('Persistence', function () {
       key = 'right'
       await db.loadDatabaseAsync()
       await insert
-      assert.equal(fs.readFileSync(hooksDb, 'utf8'), as(model.serialize({ _id: '1' })) + '\n')
+      assert.equal(withoutCheckLines(fs.readFileSync(hooksDb, 'utf8'), bd), as(model.serialize({ _id: '1' })) + '\n')
     })
 
     it('testSerializationHooks: false skips the check', async function () {
@@ -1132,7 +1133,7 @@ describe('Persistence', function () {
       await db.loadDatabaseAsync()
       assert.deepEqual(hooks.calls, { after: 29, before: 29 })
       await db.insertAsync({ a: 1 })
-      assert.deepEqual(hooks.calls, { after: 30, before: 29 })
+      assert.deepEqual(hooks.calls, { after: 31, before: 29 }) // The document and the check line
     })
 
     it('A save fails if the hook returns a line break', async function () {
@@ -1148,7 +1149,7 @@ describe('Persistence', function () {
       assert.equal(fs.readFileSync(hooksDb, 'utf8'), text)
     })
 
-    it('A compaction fails before writing anything if the hook returns a line break', async function () {
+    it('A compaction fails and changes nothing if the hook returns a line break', async function () {
       let broken = false
       const db = new Datastore({
         filename: hooksDb,
@@ -1310,7 +1311,7 @@ describe('Persistence', function () {
           fs.existsSync(testDb + '~').should.equal(true)
 
           callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
-            const contents = fs.readFileSync(testDb, 'utf8')
+            const contents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
             assert.isNull(err)
             fs.existsSync(testDb).should.equal(true)
             fs.existsSync(testDb + '~').should.equal(false)
@@ -1338,7 +1339,7 @@ describe('Persistence', function () {
           fs.existsSync(testDb + '~').should.equal(true)
 
           callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
-            const contents = fs.readFileSync(testDb, 'utf8')
+            const contents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
             assert.isNull(err)
             fs.existsSync(testDb).should.equal(true)
             fs.existsSync(testDb + '~').should.equal(false)
@@ -1363,7 +1364,7 @@ describe('Persistence', function () {
           fs.existsSync(testDb + '~').should.equal(true)
 
           callbackify(() => d.persistence.persistCachedDatabaseAsync())(function (err) {
-            const contents = fs.readFileSync(testDb, 'utf8')
+            const contents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
             assert.isNull(err)
             fs.existsSync(testDb).should.equal(true)
             fs.existsSync(testDb + '~').should.equal(false)
@@ -1510,7 +1511,7 @@ describe('Persistence', function () {
 
           fs.existsSync('workspace/lac.db').should.equal(true)
           fs.existsSync('workspace/lac.db~').should.equal(false)
-          fs.readFileSync('workspace/lac.db', 'utf8').length.should.equal(datafileLength)
+          withoutCheckLines(fs.readFileSync('workspace/lac.db', 'utf8')).length.should.equal(datafileLength)
 
           // eslint-disable-next-line n/handle-callback-err
           db.find({}, function (err, docs) {
@@ -1542,6 +1543,207 @@ describe('Persistence', function () {
       })
     })
   }) // ==== End of 'Prevent dataloss when persisting data' ====
+
+  describe('Writing check lines', function () {
+    const { appendFileAsync, crashSafeWriteFileLinesAsync } = storage
+    const base64 = {
+      afterSerialization: line => Buffer.from(line).toString('base64'),
+      beforeDeserialization: line => Buffer.from(line, 'base64').toString()
+    }
+
+    afterEach(function () { Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync }) })
+
+    const read = () => fs.readFileSync(testDb, 'utf8')
+    const checksumOf = line => zlib.crc32(line).toString(16).padStart(8, '0')
+    const withCheckLine = (kind, lines) => [JSON.stringify({ [kind]: lines.map(checksumOf) }), ...lines, ''].join('\n')
+    const makeDocs = count => Array.from({ length: count }, (_, i) => ({ _id: `id${i}` }))
+    const open = async options => {
+      const db = new Datastore({ filename: testDb, ...options })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    it('Every save starts with a check line, and is written at once', async function () {
+      const appended = []
+      storage.appendFileAsync = (filename, data, options) => {
+        appended.push(data)
+        return appendFileAsync(filename, data, options)
+      }
+      await d.insertAsync([{ _id: '1', a: 1 }, { _id: '2', a: 1 }])
+      await d.updateAsync({ a: 1 }, { $set: { a: 2 } }, { multi: true })
+      await d.removeAsync({ _id: '1' })
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.removeIndexAsync('a')
+      await d.updateAsync({ _id: 'unknown' }, { $set: { a: 2 } })
+
+      const saves = [
+        ['{"_id":"1","a":1}', '{"_id":"2","a":1}'],
+        ['{"_id":"1","a":2}', '{"_id":"2","a":2}'],
+        ['{"$$deleted":true,"_id":"1"}'],
+        ['{"$$indexCreated":{"fieldName":"a"}}'],
+        ['{"$$indexRemoved":"a"}']
+      ].map(lines => withCheckLine('$$batch', lines))
+      assert.deepEqual(appended, saves)
+      assert.equal(read(), saves.join(''))
+      assert.deepEqual((await open({ corruptAlertThreshold: 0 })).getAllData(), [{ _id: '2', a: 2 }])
+    })
+
+    it('A rewrite has a check line for every 1,000 lines', async function () {
+      const expected = () => {
+        const indexLines = Object.keys(d.indexes).slice(1).map(name => model.serialize({ $$indexCreated: d._getIndexOptions(name) }))
+        const lines = [...d.getAllData().map(doc => model.serialize(doc)), ...indexLines]
+        const blocks = []
+        for (let i = 0; i < lines.length; i += 1000) blocks.push(lines.slice(i, i + 1000))
+        return { sizes: blocks.map(block => block.length), contents: blocks.map(block => withCheckLine('$$block', block)).join('') }
+      }
+
+      await d.insertAsync(makeDocs(1000))
+      await d.compactDatafileAsync()
+      assert.deepEqual(expected().sizes, [1000])
+      assert.equal(read(), expected().contents)
+
+      await d.insertAsync(Array.from({ length: 1500 }, (_, i) => ({ _id: `é${i}` })))
+      await d.ensureIndexAsync({ fieldName: 'a' })
+      await d.compactDatafileAsync()
+      assert.deepEqual(expected().sizes, [1000, 1000, 501])
+      assert.equal(read(), expected().contents)
+
+      d = await open({ corruptAlertThreshold: 0 })
+      assert.lengthOf(d.getAllData(), 2500)
+      assert.equal(read(), expected().contents)
+    })
+
+    // The longest string has about 500 million characters, which 1,000 documents can exceed
+    it('Large documents make blocks of fewer lines', async function () {
+      const text = 'x'.repeat(6 * 1024 * 1024)
+      for (let i = 0; i < 4; i += 1) await d.insertAsync({ _id: `${i}`, text })
+      const pieces = []
+      storage.crashSafeWriteFileLinesAsync = async (filename, lines) => {
+        for await (const piece of lines) pieces.push(piece)
+      }
+      await d.compactDatafileAsync()
+      const lines = d.getAllData().map(doc => model.serialize(doc))
+      assert.deepEqual(pieces.map(piece => piece.split('\n').length), [4, 2])
+      assert.isTrue(`${pieces.join('\n')}\n` === withCheckLine('$$block', lines.slice(0, 3)) + withCheckLine('$$block', lines.slice(3)))
+    })
+
+    it('An empty datastore is an empty file', async function () {
+      await d.insertAsync({ _id: '1' })
+      await d.removeAsync({ _id: '1' })
+      await d.compactDatafileAsync()
+      assert.equal(read(), '')
+    })
+
+    for (const [kind, wrap] of [['sync', hook => hook], ['async', hook => async line => hook(line)]]) {
+      it(`Check lines go through the hooks, after the lines they are for, ${kind}`, async function () {
+        const given = []
+        const hooks = {
+          afterSerialization: wrap(line => { given.push(line); return base64.afterSerialization(line) }),
+          beforeDeserialization: wrap(base64.beforeDeserialization)
+        }
+        const db = await open(hooks)
+        given.length = 0
+        const lines = ['{"_id":"1"}', '{"_id":"2"}'].map(base64.afterSerialization)
+
+        for (const [kind, run] of [['$$batch', () => db.insertAsync([{ _id: '1' }, { _id: '2' }])], ['$$block', () => db.compactDatafileAsync()]]) {
+          await run()
+          const checkLine = JSON.stringify({ [kind]: lines.map(checksumOf) })
+          assert.deepEqual(given, ['{"_id":"1"}', '{"_id":"2"}', checkLine])
+          assert.equal(read(), [base64.afterSerialization(checkLine), ...lines, ''].join('\n'))
+          given.length = 0
+        }
+        assert.notInclude(read(), '$$')
+        assert.lengthOf((await open({ ...hooks, corruptAlertThreshold: 0 })).getAllData(), 2)
+      })
+    }
+
+    it('A save or compaction fails and changes nothing if the hook fails for the check line', async function () {
+      let problem = null
+      const db = await open({
+        afterSerialization: line => {
+          if (!problem || !line.startsWith('{"$$b')) return line
+          if (problem instanceof Error) throw problem
+          return problem
+        },
+        beforeDeserialization: line => line
+      })
+      await db.insertAsync({ _id: '1' })
+      const contents = read()
+      for (const [value, message] of [[new Error('No key'), 'No key'], ['two\nlines', /must not return a line break/]]) {
+        problem = value
+        await assertRejects(db.insertAsync({ _id: '2' }), message)
+        await assertRejects(db.compactDatafileAsync(), message)
+        assert.equal(read(), contents)
+        assert.isFalse(fs.existsSync(testDb + '~'))
+        assert.deepEqual(db.getAllData(), [{ _id: '1' }])
+      }
+    })
+
+    it('A compaction reports an error if the hook fails without a reason', async function () {
+      let fail = null
+      const db = await open({ afterSerialization: line => fail ? fail() : line, beforeDeserialization: line => line })
+      await db.insertAsync({ _id: '1' })
+      let reason
+      fail = () => Promise.reject(reason)
+      const error = await new Promise(resolve => { db.compactDatafile(resolve) })
+      assert.equal(error.code, 'ERR_FALSY_VALUE_REJECTION')
+    })
+
+    it('A rewrite does not hold the whole file in memory', async function () {
+      let serialized = 0
+      const db = await open({ afterSerialization: line => { serialized += 1; return line }, beforeDeserialization: line => line })
+      await db.insertAsync(makeDocs(5000))
+
+      serialized = 0
+      storage.crashSafeWriteFileLinesAsync = async (filename, lines) => {
+        const pieces = lines[Symbol.asyncIterator]()
+        for (const expected of [1001, 2002]) {
+          await pieces.next()
+          await new Promise(resolve => setImmediate(resolve)) // The disk needs time for it
+          assert.equal(serialized, expected)
+        }
+      }
+      await db.compactDatafileAsync()
+    })
+
+    it('If the hook fails during a rewrite, the datafile stays', async function () {
+      let calls = -Infinity
+      const db = await open({
+        afterSerialization: async line => {
+          calls += 1
+          if (calls === 1500) throw new Error('No key')
+          return line
+        },
+        beforeDeserialization: line => line
+      })
+      await db.insertAsync(makeDocs(2500))
+      const contents = read()
+      for (const run of [() => db.compactDatafileAsync(), () => db.loadDatabaseAsync()]) {
+        calls = 0
+        await assertRejects(run(), 'No key')
+        assert.equal(read(), contents)
+        assert.isFalse(fs.existsSync(testDb + '~'))
+        assert.lengthOf(db.getAllData(), 2500)
+      }
+      await db.compactDatafileAsync()
+      assert.lengthOf(withoutCheckLines(read()).split('\n'), 2501)
+    })
+
+    it('crashSafeWriteFileLinesAsync ends each item with a line feed, also those of an async iterable', async function () {
+      const lines = async function * () {
+        yield 'a\nb'
+        yield 'é\ud800'
+      }
+      await storage.crashSafeWriteFileLinesAsync(testDb, lines())
+      assert.equal(read(), 'a\nb\né\uFFFD\n')
+      await storage.crashSafeWriteFileLinesAsync(testDb, ['c', 'd'])
+      assert.equal(read(), 'c\nd\n')
+      for (const nothing of [[], (async function * () {})()]) {
+        await storage.crashSafeWriteFileLinesAsync(testDb, nothing)
+        assert.equal(read(), '')
+      }
+    })
+  })
 
   describe('Flushing to storage', function () {
     const { open } = fs.promises
@@ -1661,28 +1863,28 @@ describe('Persistence', function () {
     })
 
     it('The disk is full during a rewrite: the datafile stays as it is, and the next save works', async function () {
-      const { write, writev } = fs
+      const { writeFile } = fs.promises
       const diskFull = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
       const db = await load()
       await db.insertAsync([{ _id: '1' }, { _id: '2' }, { _id: '3' }])
       await db.removeAsync({ _id: '2' })
       await db.insertAsync({ _id: '4' })
       const contents = fs.readFileSync(file, 'utf8')
-      const failAfterAPart = (fd, ...args) => {
-        fs.writeSync(fd, '{"_id"')
-        setImmediate(args.pop(), diskFull)
+      fs.promises.writeFile = async (name, pieces, options) => {
+        const { value } = await pieces.next()
+        await writeFile(name, value.slice(0, 50), options)
+        throw diskFull
       }
-      Object.assign(fs, { write: failAfterAPart, writev: failAfterAPart }) // What the stream calls
       try {
         assert.strictEqual(await db.compactDatafileAsync().catch(err => err), diskFull)
       } finally {
-        Object.assign(fs, { write, writev })
+        fs.promises.writeFile = writeFile
       }
       assert.equal(fs.readFileSync(file, 'utf8'), contents)
       assert.isFalse(fs.existsSync(file + '~'))
 
       await db.insertAsync({ _id: '5' })
-      assert.equal(fs.readFileSync(file, 'utf8'), contents + '{"_id":"5"}\n')
+      assert.equal(withoutCheckLines(fs.readFileSync(file, 'utf8')), withoutCheckLines(contents) + '{"_id":"5"}\n')
       await db.compactDatafileAsync()
       assert.deepEqual((await load()).getAllData().map(({ _id }) => _id).sort(), ['1', '3', '4', '5'])
     })
@@ -1815,7 +2017,7 @@ describe('Persistence', function () {
       await db.insertAsync({ _id: '1' })
       failAccessOnce(file)
       await assertRejects(db.dropDatabaseAsync(), 'EIO: lookup failed')
-      assert.equal(read(file), contents)
+      assert.equal(withoutCheckLines(read(file)), contents)
     })
 
     it('A missing datafile is still created, also in a folder which does not exist yet', async function () {
@@ -1872,7 +2074,7 @@ describe('Persistence', function () {
     })
 
     it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', async function () {
-      failNextAppendAfter(20) // First line and part of the second one
+      failNextAppendAfter('{"$$batch":["01234567","01234567"]}\n{"_id":"failed1"}\n{"_id"'.length)
       await failsWith(d.insertAsync([{ _id: 'failed1' }, { _id: 'failed2' }]), diskFull)
       await checkReloadedIds([])
     })
@@ -2037,7 +2239,7 @@ describe('Persistence', function () {
 
     it('An expiry of null is not written', async function () {
       await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: null })
-      assert.equal(fs.readFileSync(testDb, 'utf8'), '{"$$indexCreated":{"fieldName":"at"}}\n')
+      assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), '{"$$indexCreated":{"fieldName":"at"}}\n')
     })
 
     it('ensureIndex without a TTL before the load has ended turns off the one which the datafile has', async function () {
@@ -2182,7 +2384,7 @@ describe('Persistence', function () {
           await assertRejects(d.insertAsync({ _id: 'failed' }), /EIO/) // The line is still unfinished
           await d.insertAsync({ _id: 'later' })
           await d.insertAsync({ _id: 'later2' })
-          assert.equal(fs.readFileSync(testDb, 'utf8').split('\n').length, count + 4)
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')).split('\n').length, count + 4)
           const reloaded = await load()
           assert.deepEqual(ids(reloaded), ids(d))
           assert.equal(reloaded.getAllData().length, count + 3)
@@ -2203,7 +2405,7 @@ describe('Persistence', function () {
         fs.appendFileSync(testDb, '{"_id":"external","a":1}')
         await assertRejects(d.loadDatabaseAsync(), /unique/)
         await d.insertAsync({ _id: 'later', a: 2 })
-        const lines = fs.readFileSync(testDb, 'utf8').split('\n')
+        const lines = withoutCheckLines(fs.readFileSync(testDb, 'utf8')).split('\n')
         assert.deepEqual(lines.slice(-3), ['{"_id":"external","a":1}', '{"_id":"later","a":2}', ''])
       })
 
@@ -2212,7 +2414,7 @@ describe('Persistence', function () {
         fs.writeFileSync(testDb, contents)
         await assertRejects(d.loadDatabaseAsync(), /corrupt/)
         await d.insertAsync({ _id: 'later' })
-        assert.equal(fs.readFileSync(testDb, 'utf8'), contents + '\n{"_id":"later"}\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), contents + '\n{"_id":"later"}\n')
       })
 
       const docs = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('')
@@ -2229,7 +2431,7 @@ describe('Persistence', function () {
           await d.insertAsync({ _id: 'later' })
           await d.insertAsync({ _id: 'later2' })
           const later = Buffer.from('\n{"_id":"later"}\n{"_id":"later2"}\n')
-          assert.equal(fs.readFileSync(testDb, 'latin1'), Buffer.concat([contents, later]).toString('latin1'))
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'latin1')), Buffer.concat([contents, later]).toString('latin1'))
           assert.deepEqual(ids(await load()), ids(d))
           assert.equal(d.getAllData().length, 22)
         }
@@ -2248,7 +2450,7 @@ describe('Persistence', function () {
           change()
           const before = fs.existsSync(testDb) ? fs.readFileSync(testDb, 'utf8') : ''
           await d.insertAsync({ _id: 'later' })
-          assert.equal(fs.readFileSync(testDb, 'utf8'), before + '\n{"_id":"later"}\n')
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), before + '\n{"_id":"later"}\n')
           assert.includeMembers(ids(await load()), [...otherIds, 'later'])
         })
       }
@@ -2258,13 +2460,13 @@ describe('Persistence', function () {
         failRewrite()
         await assertRejects(d.loadDatabaseAsync(), /EIO/)
         await d.insertAsync({ _id: 'later' })
-        const contents = '{"_id":"ex\n{"_id":"later"}\n'
-        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        const contents = fs.readFileSync(testDb, 'utf8')
+        assert.equal(withoutCheckLines(contents), '{"_id":"ex\n{"_id":"later"}\n')
         await assertRejects(load(), /corrupt/)
         assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
 
         await d.compactDatafileAsync()
-        assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":"later"}\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), '{"_id":"later"}\n')
         assert.deepEqual(ids(await load()), ['later'])
       })
 
@@ -2275,14 +2477,14 @@ describe('Persistence', function () {
         failures['the datafile can not be read'].prepare()
         await assertRejects(d.loadDatabaseAsync(), /EIO/)
         await d.insertAsync({ _id: '1' })
-        assert.equal(fs.readFileSync(testDb, 'utf8'), external + '\n{"_id":"1"}\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), external + '\n{"_id":"1"}\n')
 
         fs.writeFileSync(testDb, external)
         failRewrite()
         await assertRejects(d.loadDatabaseAsync(), /EIO/)
         await d.compactDatafileAsync()
         await d.insertAsync({ _id: '1' })
-        assert.equal(fs.readFileSync(testDb, 'utf8'), external + '\n{"_id":"1"}\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), external + '\n{"_id":"1"}\n')
       })
     })
 
@@ -2897,7 +3099,7 @@ describe('Persistence', function () {
       await db.ensureIndexAsync({ fieldName: '_id', expireAfterSeconds: 0 })
       await db.loadDatabaseAsync()
       await assertRejects(db.insertAsync(duplicates[0]), /unique/)
-      assert.equal(fs.readFileSync(testDb, 'utf8'), model.serialize(duplicates[0]) + '\n')
+      assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), model.serialize(duplicates[0]) + '\n')
     })
 
     it('Once loaded, ensureIndex does not change the options of an index', async function () {
@@ -3006,7 +3208,7 @@ describe('Persistence', function () {
       assert.deepEqual(results.map(({ reason }) => reason?.errorType), [undefined, 'uniqueViolated'])
       assert.deepEqual(indexNames(d), [])
       assert.equal(d.getAllData().length, 2)
-      assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+      assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), contents)
     })
 
     it('After dropDatabase, index changes write nothing until the next load, which saves them', async function () {

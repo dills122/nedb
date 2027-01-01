@@ -3,7 +3,7 @@ const { assert } = require('chai')
 const fs = require('fs')
 const Datastore = require('../lib/datastore')
 const storage = require('../lib/storage')
-const { createRandom } = require('./utils.test.js')
+const { createRandom, withoutCheckLines } = require('./utils.test.js')
 
 const testDb = 'workspace/random.db'
 const copyDb = 'workspace/random-copy.db'
@@ -11,7 +11,7 @@ const copyDb = 'workspace/random-copy.db'
 const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
 
 describe('Random programs', function () {
-  const { appendFile, open, rename } = fs.promises
+  const { appendFile, open, rename, writeFile } = fs.promises
   const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
 
   const removeFiles = () => {
@@ -24,7 +24,7 @@ describe('Random programs', function () {
   })
 
   afterEach(function () {
-    Object.assign(fs.promises, { appendFile, open, rename })
+    Object.assign(fs.promises, { appendFile, open, rename, writeFile })
     Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
     removeFiles()
   })
@@ -37,6 +37,12 @@ describe('Random programs', function () {
       appendFile: async (filename, data, options) => {
         if (!fails()) return appendFile(filename, data, options)
         await appendFile(filename, data.slice(0, data.length / 2), options)
+        throw diskError()
+      },
+      writeFile: async (filename, pieces, options) => {
+        if (!fails()) return writeFile(filename, pieces, options)
+        const { value = '' } = await pieces.next()
+        await writeFile(filename, value.slice(0, value.length / 2), options)
         throw diskError()
       },
       rename: async (...args) => {
@@ -221,6 +227,7 @@ describe('Random programs', function () {
     await new Promise(resolve => setImmediate(resolve)) // The last callers still have to hear of their result
     if (problems.length > 0) throw problems[0]
     assert.deepEqual([...unanswered.keys()], [], 'calls without an answer')
+    withoutCheckLines(fs.readFileSync(testDb, 'utf8')) // Also makes sure that they fit
     const second = await loadCopyAsync()
     assert.deepEqual(stateOf(second), stateOf(d))
     assert.deepEqual(stateOf(second).docs, [...docs.values()].sort(byId))

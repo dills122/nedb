@@ -6,7 +6,7 @@
 const Module = require('module')
 const { assert } = require('chai')
 const Datastore = require('../lib/datastore')
-const { assertRejects, replaceStorage } = require('./utils.test.js')
+const { assertRejects, replaceStorage, withoutCheckLines } = require('./utils.test.js')
 
 const asyncStorageName = '@react-native-async-storage/async-storage'
 const reactNativeStoragePath = require.resolve('../browser-version/lib/storage.react-native.js')
@@ -15,7 +15,7 @@ describe('React Native storage', function () {
   const resolveFilename = Module._resolveFilename
   const failure = new Error('database or disk is full')
   const isFailure = err => err === failure
-  const rows = () => stored.get('d').split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+  const rows = () => withoutCheckLines(stored.get('d')).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
   let storage, stored, fail, restoreStorage
 
   // fail[method] is the reason given when the next call to method is rejected
@@ -151,6 +151,19 @@ describe('React Native storage', function () {
   it('withLockAsync only runs the task, and gives its result', async function () {
     assert.equal(await storage.withLockAsync('d', async () => 1), 1)
     await assertRejects(storage.withLockAsync('d', async () => { throw failure }), isFailure)
+  })
+
+  it('A rewrite joins all pieces into one value, and changes nothing if one of them is missing', async function () {
+    const pieces = async function * (fails) {
+      yield 'a\nb'
+      if (fails) throw failure
+      yield 'c'
+    }
+    await storage.crashSafeWriteFileLinesAsync('d', pieces(false))
+    await assertRejects(storage.crashSafeWriteFileLinesAsync('d', pieces(true)), isFailure)
+    assert.deepEqual([...stored], [['d', 'a\nb\nc\n']])
+    await storage.crashSafeWriteFileLinesAsync('d', (async function * () {})())
+    assert.deepEqual([...stored], [['d', '']])
   })
 
   it('Does not change the lines and options it is given', async function () {

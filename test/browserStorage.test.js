@@ -6,7 +6,7 @@
  */
 const { assert } = require('chai')
 const Datastore = require('../lib/datastore')
-const { assertRejects, replaceStorage } = require('./utils.test.js')
+const { assertRejects, replaceStorage, withoutCheckLines } = require('./utils.test.js')
 
 const localforagePath = require.resolve('localforage')
 const browserStoragePath = require.resolve('../browser-version/lib/storage.browser.js')
@@ -64,7 +64,7 @@ const createLocks = () => {
   return locks
 }
 
-const rows = contents => contents.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+const rows = contents => withoutCheckLines(contents).split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
 
 describe('Browser storage', function () {
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
@@ -294,6 +294,37 @@ describe('Browser storage', function () {
       assert.deepEqual(driver.stored, { f: 'c\n', g: 'd\ne\n', h: '' })
       await storage.unlinkAsync('f')
       assert.deepEqual(driver.stored, { g: 'd\ne\n', h: '' })
+    })
+
+    it('A rewrite joins all pieces into one value, and changes nothing if one of them is missing', async function () {
+      const pieces = async function * (fails) {
+        yield 'a\nb'
+        if (fails) throw failure
+        yield 'c'
+      }
+      await storage.crashSafeWriteFileLinesAsync('d', pieces(false))
+      assert.deepEqual(driver.stored, { d: 'a\nb\nc\n' })
+      await assertRejects(storage.crashSafeWriteFileLinesAsync('d', pieces(true)), isFailure)
+      assert.deepEqual(driver.stored, { d: 'a\nb\nc\n' })
+      await storage.crashSafeWriteFileLinesAsync('d', (async function * () {})())
+      assert.deepEqual(driver.stored, { d: '' })
+    })
+
+    it('Saves and rewrites have check lines, and are written at once', async function () {
+      const db = await openAsync()
+      await db.insertAsync(Array.from({ length: 1500 }, (_, i) => ({ _id: `é${i}` })))
+      const sizes = () => driver.stored.d.split('\n').filter(line => line.startsWith('{"$$')).map(line => Object.entries(JSON.parse(line)).map(([kind, list]) => [kind, list.length]))
+      assert.deepEqual(sizes(), [[['$$batch', 1500]]])
+      assert.lengthOf(rows(driver.stored.d), 1500)
+
+      const values = []
+      const { setItem } = store
+      store.setItem = (key, value) => { values.push(value); return setItem.call(store, key, value) }
+      await db.compactDatafileAsync()
+      assert.deepEqual(values, [driver.stored.d])
+      assert.deepEqual(sizes(), [[['$$block', 1000]], [['$$block', 500]]])
+      assert.lengthOf(rows(driver.stored.d), 1500)
+      assert.lengthOf((await openAsync()).getAllData(), 1500)
     })
 
     it('Uses the same names as 2.1.0, or its data would not be found', async function () {

@@ -4,7 +4,7 @@ const { promises: fs } = require('fs')
 const path = require('path')
 const assert = require('assert').strict
 const sinon = require('sinon')
-const { exists } = require('./utils.test.js')
+const { exists, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
@@ -264,8 +264,8 @@ describe('Persistence async', function () {
     await d.insertAsync({ a: 2 })
     await d.insertAsync({ a: 4 })
     await d.removeAsync({ a: 2 }, {})
-    // Here, the underlying file is 3 lines long for only one document
-    const data = (await fs.readFile(d.filename, 'utf8')).split('\n')
+    // Here, the underlying file is 3 lines long for only one document, without the check lines
+    const data = withoutCheckLines(await fs.readFile(d.filename, 'utf8')).split('\n')
     let filledCount = 0
 
     data.forEach(item => { if (item.length > 0) { filledCount += 1 } })
@@ -274,7 +274,7 @@ describe('Persistence async', function () {
     await d.loadDatabaseAsync()
 
     // Now, the file has been compacted and is only 1 line long
-    const data2 = (await fs.readFile(d.filename, 'utf8')).split('\n')
+    const data2 = withoutCheckLines(await fs.readFile(d.filename, 'utf8')).split('\n')
     filledCount = 0
 
     data2.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
@@ -478,7 +478,7 @@ describe('Persistence async', function () {
       })
 
       await d.insertAsync({ hello: 'world' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       let doc0 = bd(data[0])
 
       assert.equal(data.length, 2)
@@ -491,7 +491,7 @@ describe('Persistence async', function () {
       assert.equal(doc0.hello, 'world')
 
       await d.insertAsync({ p: 'Mars' })
-      const data2 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data2 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data2[0])
       let doc1 = bd(data2[1])
 
@@ -511,7 +511,7 @@ describe('Persistence async', function () {
       assert.equal(doc1.p, 'Mars')
 
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data3 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data3 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data3[0])
       doc1 = bd(data3[1])
       let idx = bd(data3[2])
@@ -548,7 +548,7 @@ describe('Persistence async', function () {
       await d.insertAsync({ hello: 'world' })
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       let doc0 = bd(data[0])
       let doc1 = bd(data[1])
       let idx = bd(data[2])
@@ -570,7 +570,7 @@ describe('Persistence async', function () {
       assert.deepEqual(idx, { $$indexCreated: { fieldName: 'idefix' } })
 
       await d.persistence.persistCachedDatabaseAsync()
-      const data2 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data2 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data2[0])
       idx = bd(data2[1])
 
@@ -602,7 +602,7 @@ describe('Persistence async', function () {
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.removeAsync({ yo: 'ya' }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
 
       assert.equal(data.length, 6)
 
@@ -655,7 +655,7 @@ describe('Persistence async', function () {
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.removeAsync({ yo: 'ya' }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
 
       assert.equal(data.length, 6)
 
@@ -778,7 +778,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -800,7 +800,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -819,7 +819,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -921,7 +921,7 @@ describe('Persistence async', function () {
       await db.loadDatabaseAsync()
       assert.equal(await exists('workspace/lac.db'), true)
       assert.equal(await exists('workspace/lac.db~'), false)
-      assert.equal((await fs.readFile('workspace/lac.db', 'utf8')).length, datafileLength)
+      assert.equal(withoutCheckLines(await fs.readFile('workspace/lac.db', 'utf8')).length, datafileLength)
 
       const docs = await db.findAsync({})
       assert.equal(docs.length, N)

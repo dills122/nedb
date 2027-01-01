@@ -2,6 +2,7 @@
 const { rejects } = require('assert')
 const fs = require('fs/promises')
 const vm = require('vm')
+const zlib = require('zlib')
 const { assert } = require('chai')
 const { callbackify, promisify } = require('util')
 const { constants: fsConstants } = require('fs')
@@ -67,9 +68,29 @@ const replaceStorage = replacement => {
   return () => use(original)
 }
 
+// The contents of a datafile without its check lines, after making sure that each of them fits the lines after it. `read` undoes
+// the hook
+const withoutCheckLines = (contents, read = line => line) => {
+  let checksums = [] // Of the lines which have to come next
+  const otherLines = contents.split('\n').filter(line => {
+    const [, list] = /^\{"\$\$(?:batch|block)":(\[.*\])\}$/.exec(read(line)) ?? []
+    if (list) {
+      assert.lengthOf(checksums, 0, 'lines are missing before this check line')
+      checksums = JSON.parse(list)
+      assert.isNotEmpty(checksums)
+      return false
+    }
+    if (checksums.length > 0) assert.equal(zlib.crc32(line).toString(16).padStart(8, '0'), checksums.shift(), line)
+    return true
+  })
+  assert.lengthOf(checksums, 0, 'lines are missing at the end')
+  return otherLines.join('\n')
+}
+
 module.exports.assertRejects = assertRejects
 module.exports.createRandom = createRandom
 module.exports.replaceStorage = replaceStorage
+module.exports.withoutCheckLines = withoutCheckLines
 module.exports.whilst = whilst
 module.exports.apply = apply
 module.exports.waterfall = waterfall

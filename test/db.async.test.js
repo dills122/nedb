@@ -7,7 +7,7 @@ const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const { wait } = require('./utils.test')
-const { exists } = require('./utils.test.js')
+const { exists, withoutCheckLines } = require('./utils.test.js')
 const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 describe('Database async', function () {
@@ -183,7 +183,7 @@ describe('Database async', function () {
       assert.equal(docs.find(doc => doc.a === 5).b, 'hello')
       assert.equal(docs.find(doc => doc.a === 42).b, 'world')
       assert.equal(docs.length, 2)
-      const data = (await fs.readFile(testDb, 'utf8'))
+      const data = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
         .split('\n')
         .filter(line => line.length > 0)
       assert.equal(data.length, 2)
@@ -203,7 +203,7 @@ describe('Database async', function () {
       })
       const docs = await d.findAsync({})
       // Datafile only contains index definition
-      const datafileContents = model.deserialize(await fs.readFile(testDb, 'utf8'))
+      const datafileContents = model.deserialize(withoutCheckLines(await fs.readFile(testDb, 'utf8')))
       assert.deepEqual(datafileContents, { $$indexCreated: { fieldName: 'a', unique: true } })
       assert.equal(docs.length, 0)
     })
@@ -402,7 +402,7 @@ describe('Database async', function () {
       assert.equal(doc2, null)
       await d.compactDatafileAsync()
       // After compaction, no more mention of the document, correctly removed
-      const datafileContents = await fs.readFile(testDb, 'utf8')
+      const datafileContents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(datafileContents.split('\n').length, 2)
       assert.doesNotMatch(datafileContents, /world/)
 

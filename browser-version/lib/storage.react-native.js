@@ -131,12 +131,15 @@ const ensureDatafileIntegrityAsync = (filename) => Promise.resolve()
 /**
  * Fully write or rewrite the datafile, immune to crashes during the write operation (data will not be lost)
  * @param {string} filename
- * @param {string[]} lines
+ * @param {Iterable<string>|AsyncIterable<string>} lines A line feed is added to each item, which can be several lines. If it
+ * throws, the datafile stays as it was
  * @return {Promise<void>}
  * @alias module:storageReactNative.crashSafeWriteFileLinesAsync
  */
 const crashSafeWriteFileLinesAsync = async (filename, lines) => {
-  await writeFileAsync(filename, [...lines, ''].join('\n')) // With a final new line
+  let contents = ''
+  for await (const line of lines) contents += line + '\n'
+  await writeFileAsync(filename, contents)
 }
 
 /**

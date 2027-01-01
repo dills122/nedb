@@ -35,11 +35,17 @@ const open = async (Datastore, filename, hooks) => {
 const byId = docs => [...docs].sort((a, b) => String(a._id).localeCompare(String(b._id)))
 const allDocs = async db => byId(await call(db, 'find', {}))
 
-// Loading rewrites the datafile, so right after it this is what the datastore knows about its indexes
-const savedIndexes = (filename, hooks) => fs.readFileSync(filename, 'utf8')
+const readLines = (filename, hooks) => fs.readFileSync(filename, 'utf8')
   .split('\n')
   .filter(line => line !== '')
-  .map(line => JSON.parse(hooks ? hooks.beforeDeserialization(line) : line).$$indexCreated)
+  .map(line => JSON.parse(hooks ? hooks.beforeDeserialization(line) : line))
+
+const isCheckLine = line => Boolean(line.$$batch || line.$$block)
+const checkLineKinds = (filename, hooks) => [...new Set(readLines(filename, hooks).filter(isCheckLine).flatMap(Object.keys))]
+
+// Loading rewrites the datafile, so right after it this is what the datastore knows about its indexes
+const savedIndexes = (filename, hooks) => readLines(filename, hooks)
+  .map(line => line.$$indexCreated)
   .filter(Boolean)
   .map(({ fieldName, unique, sparse, expireAfterSeconds }) =>
     ({ fieldName, unique: Boolean(unique), sparse: Boolean(sparse), expireAfterSeconds }))
@@ -75,20 +81,21 @@ const documents = readable => {
 }
 
 // 20 documents, some changed and one removed, and the indexes. Returns what the datafile holds then
-const write = async (Datastore, filename, hooks, readable, { compact = false } = {}) => {
+const write = async (Datastore, filename, hooks, readable, compaction = 'never compacted') => {
   const db = await open(Datastore, filename, hooks)
   for (const options of indexes) await call(db, 'ensureIndex', options)
   await call(db, 'ensureIndex', { fieldName: 'removed' })
   await call(db, 'removeIndex', 'removed')
   for (const doc of documents(readable)) await call(db, 'insert', doc)
+  if (compaction === 'compacted halfway') await call(db, 'compactDatafile')
   await call(db, 'update', { _id: 'doc01' }, { $set: { 'nested.when': new Date(-1000), extra: 'changed' }, $push: { tags: 'new' } }, {})
   await call(db, 'update', { _id: 'doc04' }, { $unset: { profile: true } }, {})
   await call(db, 'remove', { _id: 'doc19' }, {})
   const docs = await allDocs(db)
   assert.lengthOf(docs, 19)
-  if (compact) {
+  if (compaction === 'compacted at the end') {
     await call(db, 'compactDatafile')
-    assert.lengthOf(fs.readFileSync(filename, 'utf8').trimEnd().split('\n'), docs.length + indexes.length)
+    assert.lengthOf(readLines(filename, hooks).filter(line => !isCheckLine(line)), docs.length + indexes.length)
   }
   return docs
 }
@@ -141,12 +148,14 @@ describe('Integration - Moving between versions', function () {
         await assertIndexesWork(db, { expiry: keepsExpiry })
       })
 
-      for (const [compacted, compact] of [['', false], [' and compacted', true]]) {
-        it(`${name} opens a datafile written${compacted} by 3.0.0${withHooks}`, async () => {
-          const written = await write(Current, filename, hooks, reads(hooks), { compact })
+      for (const [compaction, kinds] of [['never compacted', ['$$batch']], ['compacted halfway', ['$$block', '$$batch']], ['compacted at the end', ['$$block']]]) {
+        it(`${name} opens a datafile written by this version${withHooks}, ${compaction}`, async () => {
+          const written = await write(Current, filename, hooks, reads(hooks), compaction)
+          assert.deepEqual(checkLineKinds(filename, hooks), kinds)
 
           const db = await open(Old, filename, hooks)
           assert.deepEqual(await allDocs(db), written)
+          assert.deepEqual(checkLineKinds(filename, hooks), []) // It doesn't know them, and leaves them out when it rewrites the file
           assert.deepEqual(savedIndexes(filename, hooks), expectedIndexes({ expiry: keepsExpiry }))
           await assertIndexesWork(db, { expiry: keepsExpiry })
         })
@@ -154,7 +163,7 @@ describe('Integration - Moving between versions', function () {
     }
   }
 
-  it('Keeps everything when a datafile goes back and forth between 2.1.0 and 3.0.0', async () => {
+  it('Keeps everything when a datafile goes back and forth between 2.1.0 and this version', async () => {
     let expected = await write(Ours, filename, undefined, { unicodeLineBreaks: true, falsyIds: true })
 
     for (const [step, Datastore] of [Current, Ours, Current].entries()) {

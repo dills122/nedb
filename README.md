@@ -203,6 +203,11 @@ compaction at loading. An interval keeps a Node.js program running until you sto
 it. After every compaction, also the one at loading, the datastore emits the
 event `compaction.done`.
 
+So that damage can be found, the datafile also contains checksums. Each save starts
+with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum for each
+of its other lines. After a compaction, there is a line `{"$$block":[...]}` before
+every 1,000 lines, or earlier if they are long.
+
 A compaction writes a new file, has it flushed to the disk, and only then
 replaces the datafile. If it is interrupted, the previous datafile is still
 there.
@@ -267,6 +272,8 @@ const db = new Datastore({
 
 - You always need both, and each has to undo the other. They can return a
   promise.
+- They get every line of the datafile, also those with indexes and
+  [checksums](#persistence).
 - `afterSerialization` must not return a line break (`\n`), or the save fails.
 - The first load tests them with random strings, before it touches the datafile.
   If the same string doesn't come back, loading fails.
@@ -968,9 +975,12 @@ to matter to you. If you use an older version, also see
 
 ### Going back
 
-Version 2.1.0 opens the datafiles of version 3. But before you go back, remove your
-indexes over several fields with `removeIndex`. It would take each of them for an
-index on one field, and if that is unique, loading can fail.
+Versions 2.1.0 and 3.0.0 open the datafiles of version 3.1.0. They ignore the lines
+with [checksums](#persistence), and leave them out when they rewrite the file.
+
+But before you go back to 2.1.0, remove your indexes over several fields with
+`removeIndex`. It would take each of them for an index on one field, and if that is
+unique, loading can fail.
 
 @seald-io/nedb 4.1.2 opens them as well, but deletes some documents when it loads,
 without an error:

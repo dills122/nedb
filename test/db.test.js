@@ -3,7 +3,7 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const sinon = require('sinon')
-const { apply, assertRejects, createRandom, each, wait, waterfall } = require('./utils.test.js')
+const { apply, assertRejects, createRandom, each, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -259,7 +259,7 @@ describe('Database', function () {
         fs.writeFileSync(testDb, lines.join('\n') + '\n')
         await d.loadDatabaseAsync()
         assert.deepEqual(d.getAllData(), [{ _id: 'id1', $$indexCreated: 1 }, { _id: 'id2', $$indexRemoved: 'a' }])
-        assert.equal(fs.readFileSync(testDb, 'utf8'), lines.slice(0, 2).join('\n') + '\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), lines.slice(0, 2).join('\n') + '\n')
       })
 
       it('Searching with a projection still works if a document in the datafile has one', async function () {
@@ -311,7 +311,7 @@ describe('Database', function () {
           docs.find(function (doc) { return doc.a === 42 }).b.should.equal('world')
 
           // The data has been persisted correctly
-          const data = fs.readFileSync(testDb, 'utf8').split('\n').filter(function (line) { return line.length > 0 })
+          const data = withoutCheckLines(fs.readFileSync(testDb, 'utf8')).split('\n').filter(function (line) { return line.length > 0 })
           data.length.should.equal(2)
           model.deserialize(data[0]).a.should.equal(5)
           model.deserialize(data[0]).b.should.equal('hello')
@@ -333,7 +333,7 @@ describe('Database', function () {
           // eslint-disable-next-line n/handle-callback-err
           d.find({}, function (err, docs) {
             // Datafile only contains index definition
-            const datafileContents = model.deserialize(fs.readFileSync(testDb, 'utf8'))
+            const datafileContents = model.deserialize(withoutCheckLines(fs.readFileSync(testDb, 'utf8')))
             assert.deepStrictEqual(datafileContents, { $$indexCreated: { fieldName: 'a', unique: true } })
 
             docs.length.should.equal(0)
@@ -694,7 +694,7 @@ describe('Database', function () {
 
                   d.on('compaction.done', function () {
                     // After compaction, no more mention of the document, correctly removed
-                    const datafileContents = fs.readFileSync(testDb, 'utf8')
+                    const datafileContents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
                     datafileContents.split('\n').length.should.equal(2)
                     assert.isNull(datafileContents.match(/world/))
 
@@ -3062,7 +3062,7 @@ describe('Database', function () {
       it('removeIndex refuses the index of _id, before and after loading, and changes nothing', async () => {
         const message = 'The index of _id cannot be removed'
         await d.insertAsync({ _id: '1' })
-        const contents = fs.readFileSync(testDb, 'utf8')
+        const contents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
         const db = new Datastore({ filename: testDb })
         for (const isLoaded of [false, true]) {
           if (isLoaded) await db.loadDatabaseAsync()
@@ -3072,7 +3072,7 @@ describe('Database', function () {
             assert.equal(err.message, message)
           }
           assert.deepEqual(Object.keys(db.indexes), ['_id'])
-          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), contents)
         }
         await assertRejects(db.insertAsync({ _id: '1' }), /unique/)
         await db.insertAsync({ _id: '2' })

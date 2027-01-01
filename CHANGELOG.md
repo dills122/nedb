@@ -22,6 +22,10 @@
     through `null`.
   - Modifiers with a name in an array which isn't a position, such as `list.-1` or `list.length`, or with a position more than
     1,500,000 beyond its end.
+- The datafile contains checksums. Each save starts with a line such as `{"$$batch":["9a3f01c2"]}`, with one checksum for each of
+  its other lines. When the datafile is rewritten, there is a line `{"$$block":[...]}` before every 1,000 lines, or earlier if they
+  are long. This takes 25 bytes for saving one document, and about 11 bytes per document in a rewritten file. Serialization hooks
+  get these lines, too. Older versions ignore them.
 
 ### Fixed
 
@@ -47,6 +51,8 @@
 - The sorted tree of the indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
   With 100,000 documents, inserting, updating and removing take less than half the time, and `findOne` about a third less.
   Searching for ranges takes as long as before. `nedb.min.js` is about 5 KB larger when compressed with gzip.
+- Loading and compacting write the datafile in pieces, so they need less memory. Compacting a datafile of 200 MB needed
+  about 35 MB, instead of 300 MB. In browsers and React Native, the whole file still has to be in memory.
 
 ## [3.0.0]
 
