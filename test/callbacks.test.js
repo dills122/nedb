@@ -1,59 +1,68 @@
 /* eslint-env mocha */
 /**
- * Tests for the callback versions of the functions. Browsers and React Native don't have all of Node.js, so some run in a
- * child process which has its `process` taken apart
+ * Tests for the callback versions of the functions. Browsers and React Native don't have all of Node.js, so some run the
+ * package in a VM context which doesn't have it either
  */
+const { AsyncLocalStorage } = require('async_hooks')
 const { spawnSync } = require('child_process')
+const fs = require('fs')
+const Module = require('module')
+const path = require('path')
+const vm = require('vm')
 const { assert } = require('chai')
 const Datastore = require('../lib/datastore')
 
+const workspaceDb = path.resolve('workspace/callbacks.db')
+
 const runInChild = (script, args = []) => spawnSync(process.execPath, [...args, '-e', script], { encoding: 'utf8', timeout: 8000 })
 
-const paths = Object.fromEntries(Object.entries({
-  datastore: '../lib/datastore',
-  storage: '../lib/storage',
-  reactNativeStorage: '../browser-version/lib/storage.react-native.js',
-  browserStorage: '../browser-version/lib/storage.browser.js',
-  localforage: 'localforage'
-}).map(([name, request]) => [name, JSON.stringify(require.resolve(request))]))
+const datastorePath = JSON.stringify(require.resolve('../lib/datastore'))
 
-// A Map in place of what the platform's storage library keeps
-const standIns = {
-  'React Native': `
-    const Module = require('module')
-    const resolveFilename = Module._resolveFilename
-    const name = '@react-native-async-storage/async-storage'
-    Module._resolveFilename = (request, ...args) => request === name ? request : resolveFilename(request, ...args)
-    require.cache[name] = { id: name, loaded: true, exports: { default: store } }
-    const platformStorage = require(${paths.reactNativeStorage})
-  `,
-  browser: `
-    require.cache[${paths.localforage}] = { id: ${paths.localforage}, loaded: true, exports: { createInstance: () => store } }
-    const platformStorage = require(${paths.browserStorage})
-  `
+// The storage module of a platform, and the library it keeps the data with
+const platforms = {
+  'React Native': { storage: 'storage.react-native.js', library: '@react-native-async-storage/async-storage', exports: store => ({ default: store }) },
+  browser: { storage: 'storage.browser.js', library: 'localforage', exports: store => ({ createInstance: () => store }) }
 }
 
-// Calls every function which takes a callback, one after the other. Prints how many arguments each callback got, whether
-// it was called only after the function had returned, and the message of the error
-const callEverything = platform => `
+// Load the package as a bundler would build it, in a context without `process`, `Buffer`, `util` and `setImmediate`, so
+// that any use of them fails
+const loadWithoutNode = ({ storage, library, exports }) => {
   const stored = new Map()
   const store = {
     getItem: async key => stored.has(key) ? stored.get(key) : null,
     setItem: async (key, value) => { stored.set(key, value) },
     removeItem: async key => { stored.delete(key) }
   }
-  ${standIns[platform]}
-  const storage = require(${paths.storage})
-  for (const name of Object.keys(storage)) delete storage[name]
-  Object.assign(storage, platformStorage)
-  const Datastore = require(${paths.datastore})
+  const printed = []
+  const context = vm.createContext({ console: { warn: line => printed.push(line) }, setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask })
+  const replaced = Object.fromEntries(Object.entries({ 'storage.js': storage, 'customUtils.js': 'customUtils.js' })
+    .map(([name, replacement]) => [require.resolve(`../lib/${name}`), require.resolve(`../browser-version/lib/${replacement}`)]))
+  const cache = new Map()
 
-  const { nextTick, emitWarning } = process
-  delete process.nextTick
-  process.emitWarning = undefined
-  const warnings = []
-  console.warn = message => warnings.push(message)
+  const load = filename => {
+    if (!cache.has(filename)) {
+      const module = { exports: {} }
+      cache.set(filename, module)
+      const requireFrom = request => {
+        if (request === library) return exports(store)
+        // With the slash, `events` is the package and not the module of Node.js
+        const resolved = Module.createRequire(filename).resolve(request === 'events' ? 'events/' : request)
+        assert.isTrue(path.isAbsolute(resolved), `${filename} requires ${request}, which only Node.js has`)
+        return load(replaced[resolved] || resolved)
+      }
+      const wrapper = vm.runInContext(`(function (module, exports, require) {${fs.readFileSync(filename, 'utf8')}\n})`, context, { filename })
+      wrapper(module, module.exports, requireFrom)
+    }
+    return cache.get(filename).exports
+  }
 
+  context.Nedb = load(require.resolve('../lib/datastore'))
+  return { context, printed }
+}
+
+// Calls every function which takes a callback, one after the other. Prints how many arguments each callback got, whether
+// it was called only after the function had returned, and the message of the error
+const callEverything = `
   const seen = []
   const call = (name, run) => new Promise(resolve => {
     let returned = false
@@ -66,6 +75,7 @@ const callEverything = platform => `
 
   const main = async () => {
     let db
+    const Datastore = Nedb
     await call('autoload', done => { db = new Datastore({ filename: 'd', autoload: true, onload: done }) })
     await call('loadDatabase', done => db.loadDatabase(done))
     await call('insert', done => db.insert({ _id: 'a' }, done))
@@ -82,10 +92,7 @@ const callEverything = platform => `
     await call('compactDatafile', done => db.compactDatafile(done))
     await call('persistence.compactDatafile', done => db.persistence.compactDatafile(done))
     await call('dropDatabase', done => db.dropDatabase(done))
-
-    process.nextTick = nextTick
-    process.emitWarning = emitWarning
-    console.log(JSON.stringify({ seen, warnings: warnings.length }))
+    return JSON.stringify(seen)
   }
   main()
 `
@@ -97,13 +104,91 @@ const expected = [
 ].map(([name, length, message = null]) => [name, length, true, message])
 
 describe('Callbacks', function () {
-  for (const platform of Object.keys(standIns)) {
-    it(`All call back without process.nextTick, with the ${platform} storage`, function () {
-      const child = runInChild(callEverything(platform))
-      assert.equal(child.status, 0, child.stderr)
-      assert.deepEqual(JSON.parse(child.stdout), { seen: expected, warnings: 1 })
+  beforeEach(function () {
+    fs.rmSync(workspaceDb, { force: true })
+  })
+
+  after(function () {
+    fs.rmSync(workspaceDb, { force: true })
+  })
+
+  for (const [name, platform] of Object.entries(platforms)) {
+    it(`All call back without process, Buffer, util and setImmediate, with the ${name} storage`, async function () {
+      const { context, printed } = loadWithoutNode(platform)
+      assert.deepEqual(vm.runInContext('[typeof process, typeof Buffer, typeof util, typeof setImmediate]', context).join(), 'undefined,undefined,undefined,undefined')
+      assert.deepEqual(JSON.parse(await vm.runInContext(callEverything, context)), expected)
+      assert.lengthOf(printed, 1)
+      assert.include(printed[0], 'DeprecationWarning: ')
     })
   }
+
+  it('Come in the order of the calls', async function () {
+    for (const options of [{}, { filename: workspaceDb }]) {
+      const db = new Datastore(options)
+      // dropDatabase discards the calls which still wait for the first load
+      await db.loadDatabaseAsync()
+      const order = []
+      const calls = [
+        done => db.loadDatabase(done),
+        done => db.insert({ a: 1 }, done),
+        done => db.find({}, done),
+        done => db.ensureIndex({ fieldName: 'a' }, done),
+        done => db.insert({ a: 1 }, done),
+        done => db.count({}, done),
+        done => db.update({}, { $set: { b: 1 } }, {}, done),
+        done => db.removeIndex('a', done),
+        done => db.findOne({}, done),
+        done => db.compactDatafile(done),
+        done => db.find({ $or: 1 }, done),
+        done => db.find({}).exec(done),
+        done => db.remove({}, {}, done),
+        done => db.dropDatabase(done),
+        done => db.loadDatabase(done),
+        done => db.count({}, done)
+      ]
+      await Promise.all(calls.map((call, i) => new Promise(resolve => call(() => {
+        order.push(i)
+        resolve()
+      }))))
+      assert.deepEqual(order, [...calls.keys()])
+    }
+  })
+
+  it('Let timers run during a long chain of callbacks', async function () {
+    const db = new Datastore()
+    await db.insertAsync({ a: 1 })
+    let calls = 0
+    let callsBeforeTimer
+    setTimeout(() => { callsBeforeTimer = calls }, 1)
+    await new Promise(resolve => {
+      const next = () => db.findOne({ a: 1 }, () => {
+        calls += 1
+        if (calls < 10000) next()
+        else resolve()
+      })
+      next()
+    })
+    assert.isBelow(callsBeforeTimer, 10000)
+  })
+
+  it('Keep the context of AsyncLocalStorage, also for a call which waited for a load', async function () {
+    const context = new AsyncLocalStorage()
+    const db = new Datastore({ filename: workspaceDb })
+    const seen = []
+    const call = (name, run) => context.run(name, () => new Promise(resolve => run(err => {
+      seen.push([name, context.getStore(), err ? err.errorType : null])
+      resolve()
+    })))
+    const waiting = [
+      call('insert', done => db.insert({ _id: 'a' }, done)),
+      call('refused insert', done => db.insert({ _id: 'a' }, done)),
+      call('find', done => db.find({}, done))
+    ]
+    await context.run('load', () => db.loadDatabaseAsync())
+    await Promise.all(waiting)
+    await call('count', done => db.count({}, done))
+    assert.deepEqual(seen, [['insert', 'insert', null], ['refused insert', 'refused insert', 'uniqueViolated'], ['find', 'find', null], ['count', 'count', null]])
+  })
 
   it('Are never called before the function has returned, also in memory only', async function () {
     const db = new Datastore()
@@ -130,7 +215,7 @@ describe('Callbacks', function () {
 
   it('An error thrown by a callback is an uncaught exception, with its own stack', function () {
     const child = runInChild(`
-      const Datastore = require(${paths.datastore})
+      const Datastore = require(${datastorePath})
       const seen = []
       process.on('uncaughtException', (err, origin) => {
         seen.push([origin, err.message, err.stack.includes('thrower')])
@@ -150,7 +235,7 @@ describe('Callbacks', function () {
 
   it('Deprecated calls warn once each, with the same text and no code', function () {
     const script = `
-      const Datastore = require(${paths.datastore})
+      const Datastore = require(${datastorePath})
       const seen = []
       process.on('warning', w => seen.push([w.name, w.code === undefined, w.message]))
       process.on('exit', () => console.log(JSON.stringify(seen)))

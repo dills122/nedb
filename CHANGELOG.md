@@ -17,11 +17,13 @@ Calls:
 - After a successful `update`, the callback always gets four arguments, with `null` and `false` for what doesn't apply.
   Before, these were left out.
 - `new Datastore('path/to/datafile')`, and `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
-  `db.persistence` are deprecated. They still work, but print a warning. Use `{ filename: 'path/to/datafile' }`, and the
+  `db.persistence` are deprecated. They still work, but print a warning, once. Use `{ filename: 'path/to/datafile' }`, and the
   functions of the datastore itself.
 - `setAutocompactionInterval` throws an error if the interval isn't a number. Before, it took 5 seconds.
 - The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
 - Some error messages have other words. `errorType` is the same.
+- In browsers, a chain of callbacks which only reads, or uses a datastore in memory only, doesn't let the page have a turn
+  until it ends.
 
 Indexes:
 
@@ -110,6 +112,7 @@ Against their version 4.1.2, these have changed:
 
 - Callbacks are also called without `process.nextTick`, which React Native and many bundlers don't have. Their version
   needs it there, and calls nothing without it.
+- A deprecated call warns the first time only, not every time.
 - Changes which can't be saved are undone in memory and in the datafile. In browsers and React Native, storage errors reach
   the caller.
 - Several browser tabs can use the same datastore. They take turns when they load, save and drop, if the browser has the Web

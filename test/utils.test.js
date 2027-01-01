@@ -94,8 +94,26 @@ describe('Utilities', function () {
       assert.lengthOf(args, 1)
       assert.instanceOf(args[0], Error)
       assert.equal(args[0].message, 'Promise was rejected with a falsy value')
+      assert.equal(args[0].code, 'ERR_FALSY_VALUE_REJECTION')
       assert.strictEqual(args[0].reason, reason)
     }
+  })
+
+  it('callBack uses the setImmediate there is at the time of the call, and queueMicrotask without one', async function () {
+    const original = globalThis.setImmediate
+    const used = []
+    try {
+      globalThis.setImmediate = fn => {
+        used.push('setImmediate')
+        original(fn)
+      }
+      assert.deepEqual(await calledWith(Promise.resolve(1)), [null, 1])
+      globalThis.setImmediate = undefined
+      assert.deepEqual(await calledWith(Promise.resolve(2)), [null, 2])
+    } finally {
+      globalThis.setImmediate = original
+    }
+    assert.deepEqual(used, ['setImmediate'])
   })
 
   it('deprecate passes on this, the arguments and the result', function () {
