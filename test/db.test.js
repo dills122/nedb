@@ -260,6 +260,14 @@ describe('Database', function () {
         assert.deepEqual(d.getAllData(), [{ _id: 'id1', $$indexCreated: 1 }, { _id: 'id2', $$indexRemoved: 'a' }])
         assert.equal(fs.readFileSync(testDb, 'utf8'), lines.slice(0, 2).join('\n') + '\n')
       })
+
+      it('Searching with a projection still works if a document in the datafile has one', async function () {
+        fs.writeFileSync(testDb, '{"$$indexCreated":1,"a":2,"_id":"id1"}\n')
+        await d.loadDatabaseAsync()
+        assert.deepEqual(await d.findAsync({}, { a: 0 }), [{ _id: 'id1', $$indexCreated: 1 }])
+        assert.deepEqual(await d.findAsync({}, { $$indexCreated: 1 }), [{ _id: 'id1', $$indexCreated: 1 }])
+        assert.deepEqual(await d.findAsync({}, { a: 1 }), [{ _id: 'id1', a: 2 }])
+      })
     })
 
     it('If an _id is already given when we insert a document, use that instead of generating a random one', function (done) {

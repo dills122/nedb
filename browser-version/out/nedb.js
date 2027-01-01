@@ -2059,6 +2059,7 @@ class Datastore extends EventEmitter {
         numReplaced += 1
         if (this.timestampData) { createdAt = candidate.createdAt }
         modifiedDoc = model.modify(candidate, update)
+        model.checkDocument(modifiedDoc) // Not in `modify`, which projections use, too
         if (this.timestampData) {
           modifiedDoc.createdAt = createdAt
           modifiedDoc.updatedAt = new Date()
@@ -3297,7 +3298,7 @@ const modify = (obj, updateQuery) => {
   }
 
   // Check result is valid and return it
-  checkDocument(newDoc)
+  checkObject(newDoc)
 
   if (!isSameId(obj._id, newDoc._id)) throw new Error('You can\'t change a document\'s _id')
   return newDoc
