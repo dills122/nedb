@@ -3,7 +3,7 @@
  * Modified my arantes555 on 19.10.2021.
  */
 
-import Datastore from './'
+import Datastore, { Document } from './'
 import { mkdirSync } from 'fs'
 
 mkdirSync('./workspace/typings/', { recursive: true })
@@ -440,3 +440,86 @@ db2.findOne({ _id: 'id1' }, (err, doc) => {
   // @ts-expect-error
   doc.notExistingKey; // should fail
 });
+
+// Each type is what the function really gives. `$ExpectType` above isn't checked by tsc, this is
+type Same<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2) ? true : false
+const is = <A, B>(same: Same<A, B>) => {}
+type Doc = Document<Schema>
+
+async function testResults () {
+  // Cursors: `await` and `exec` give the same
+  const found = await db2.find({})
+  is<typeof found, Doc[]>(true)
+  const foundChained = await db2.find({}, { hello: 1 }).sort({ n: 1 }).skip(1).limit(2)
+  is<typeof foundChained, Doc[]>(true)
+  const foundAsync = await db2.findAsync({}).projection({ hello: 1 }).execAsync()
+  is<typeof foundAsync, Doc[]>(true)
+  const one = await db2.findOne({}, { hello: 1 })
+  is<typeof one, Doc | null>(true)
+  const oneAsync = await db2.findOneAsync({})
+  is<typeof oneAsync, Doc>(true)
+  const counts = await Promise.all([db2.count({}), db2.count().limit(3), db2.countAsync({}), db2.countAsync()])
+  is<typeof counts, [number, number, number, number]>(true)
+  const length = await db2.find({}).then(docs => docs.length)
+  is<typeof length, number>(true)
+
+  db2.find({}).exec((err, docs) => { is<typeof docs, Doc[]>(true) })
+  db2.findAsync({}).exec((err, docs) => { is<typeof docs, Doc[]>(true) })
+  db2.findOne({}).projection({ hello: 1 }).exec((err, doc) => { is<typeof doc, Doc | null>(true) })
+  db2.findOneAsync({}).exec((err, doc) => { is<typeof doc, Doc>(true) })
+  db2.count({}).exec((err, n) => { is<typeof n, number>(true) })
+  db2.countAsync({}).exec((err, n) => { is<typeof n, number>(true) })
+  db2.find({}).exec()
+  // @ts-expect-error
+  db2.findOne({}).exec((err, docs: Doc[]) => {}) // should fail
+
+  // Callbacks get their types without writing them
+  db2.find({}, (err, docs) => { is<typeof docs, Doc[]>(true) })
+  db2.find({}, { hello: 1 }, (err, docs) => { is<typeof docs, Doc[]>(true) })
+  db2.update({}, { $set: { n: 1 } }, (err, n, docs, upsert) => { is<[typeof n, typeof docs, typeof upsert], [number, null, boolean]>(true) })
+
+  // An upsert gives the new document, also without `returnUpdatedDocs`
+  const upserted = await db2.updateAsync({}, doc, { upsert: true })
+  is<typeof upserted.affectedDocuments, Doc | null>(true)
+  const updated = await db2.updateAsync({}, doc, { multi: true, returnUpdatedDocs: true })
+  is<typeof updated.affectedDocuments, Doc[] | null>(true)
+
+  const removed = await db2.removeAsync({})
+  is<typeof removed, number>(true)
+
+  // Without a schema, a list of documents isn't taken for one document
+  const inserted = await db.insertAsync([{ a: 1 }, { a: 2 }])
+  is<typeof inserted, Document<{ a: number }>[]>(true)
+  db.insert([{ a: 1 }], (err, docs) => { is<typeof docs, Document<{ a: number }>[]>(true) })
+  const insertedOne = await db.insertAsync({ a: 1 })
+  is<typeof insertedOne, Document<{ a: number }>>(true)
+  const insertedAny = await db.insertAsync(JSON.parse('{}'))
+  is<typeof insertedAny, any>(true)
+
+  db2.persistence.compactDatafile(err => {})
+  // @ts-expect-error
+  db2.persistence.compactDatafileAsync() // doesn't exist
+}
+
+// Cursors can be assigned to the types which they had before
+async function testNamedCursors () {
+  let cursor: Datastore.Cursor<Schema> = db2.find<Schema>({})
+  cursor = cursor.sort({ n: 1 }).limit(3)
+  cursor.exec((err, docs) => { is<typeof docs, Doc[]>(true) })
+  const all: Datastore.Cursor<Schema[]> = db2.findAsync<Schema>({})
+  const docs: Schema[] = await all
+  const one: Datastore.Cursor<Schema> = db2.findOneAsync<Schema>({})
+  const doc: Schema = await one
+  const counted: Datastore.Cursor<number> = db2.countAsync({})
+  const n: number = await counted
+  const count: Datastore.CursorCount = db2.count({})
+  count.exec((err, n) => { is<typeof n, number>(true) })
+}
+
+class Repository<T extends Record<string, any>> {
+  db = new Datastore<T>()
+  page (n: number): Datastore.Cursor<T> { return this.db.find<T>({}).skip(n * 10).limit(10) }
+  one (): Datastore.Cursor<T> { return this.db.findOneAsync<T>({}) }
+  async all (): Promise<T[]> { return this.db.findAsync<T>({}) }
+  async add (doc: T): Promise<Document<T>> { return this.db.insertAsync(doc) }
+}
