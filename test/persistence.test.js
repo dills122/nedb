@@ -1643,6 +1643,88 @@ describe('Persistence', function () {
     })
   })
 
+  describe('Looking for the datafile fails', function () {
+    const { access } = fs.promises
+    const directory = 'workspace/lookup'
+    const file = directory + '/data.db'
+    const contents = '{"_id":"1"}\n'
+    const old = '{"_id":"old"}\n'
+
+    beforeEach(() => {
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.mkdirSync(directory, { recursive: true })
+    })
+
+    afterEach(() => {
+      fs.promises.access = access
+      fs.rmSync(directory, { recursive: true, force: true })
+    })
+
+    const failAccessOnce = (failing, code = 'EIO') => {
+      fs.promises.access = async (name, ...args) => {
+        if (name !== failing) return access(name, ...args)
+        fs.promises.access = access
+        throw Object.assign(new Error(`${code}: lookup failed`), { code })
+      }
+    }
+    const read = name => fs.readFileSync(name, 'utf8')
+
+    it('A load fails and leaves the datafile and a temporary file next to it alone', async function () {
+      fs.writeFileSync(file, contents)
+      fs.writeFileSync(file + '~', old)
+      const db = new Datastore({ filename: file })
+      failAccessOnce(file)
+      await assertRejects(db.loadDatabaseAsync(), 'EIO: lookup failed')
+      assert.equal(read(file), contents)
+      assert.equal(read(file + '~'), old)
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [{ _id: '1' }])
+    })
+
+    it('A load fails and keeps the temporary file if that can not be looked for', async function () {
+      fs.writeFileSync(file + '~', contents)
+      const db = new Datastore({ filename: file })
+      failAccessOnce(file + '~')
+      await assertRejects(db.loadDatabaseAsync(), 'EIO: lookup failed')
+      assert.isFalse(fs.existsSync(file))
+      assert.equal(read(file + '~'), contents)
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData(), [{ _id: '1' }])
+    })
+
+    it('A datafile which exists after all is not emptied', async function () {
+      fs.writeFileSync(file, contents)
+      failAccessOnce(file, 'ENOENT')
+      await storage.ensureDatafileIntegrityAsync(file)
+      assert.equal(read(file), contents)
+    })
+
+    it('dropDatabase fails instead of reporting success', async function () {
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      failAccessOnce(file)
+      await assertRejects(db.dropDatabaseAsync(), 'EIO: lookup failed')
+      assert.equal(read(file), contents)
+    })
+
+    it('A missing datafile is still created, also in a folder which does not exist yet', async function () {
+      for (const filename of [file, directory + '/new/folder/data.db']) {
+        await new Datastore({ filename }).loadDatabaseAsync()
+        assert.equal(read(filename), '')
+      }
+    })
+
+    it('A link whose target does not exist yet still works', async function () {
+      if (process.platform === 'win32') this.skip()
+      fs.symlinkSync('target.db', file)
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      await db.insertAsync({ _id: '1' })
+      assert.include(read(file), '"_id":"1"')
+    })
+  })
+
   describe('Partial writes', function () {
     const { appendFile, stat, truncate } = fs.promises
     const diskFull = new Error('ENOSPC: no space left on device')

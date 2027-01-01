@@ -14,6 +14,9 @@ Based on @seald-io/nedb 4.1.2 (84b6fc9). Their history is in CHANGELOG-seald.md.
   instead of failing with a `TypeError`.
 - Documents don't come back after `dropDatabase` because of a `<datafile>~` left by a failed or stopped rewrite: it is
   removed too, and a failed rewrite removes it.
+- A datafile which can't be looked for, e.g. because of an I/O error or a network drive which is gone for a moment, is no
+  longer taken for missing: before, loading could put an empty file or an old `<datafile>~` in its place, and
+  `dropDatabase` reported success although the file was still there. Loading and `dropDatabase` fail now.
 - In browsers and React Native, storage errors reach the caller, and the failed change is undone in memory. Before, they
   were only printed: a failed save looked like a success, and a datastore which couldn't be read opened empty, which
   then replaced the saved data.
