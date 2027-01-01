@@ -777,9 +777,9 @@ class Datastore extends EventEmitter {
    * addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
    * deserialization hook corresponding to the serialization hook used before.
    * @param {number} [options.corruptAlertThreshold = 0.1] Between 0 and 1, defaults to 10%. NeDB will refuse to start
-   * if more than this percentage of the datafile is corrupt, or isn't from NeDB. 0 means you don't tolerate any corruption,
-   * 1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written, because of a
-   * crash, is ignored and doesn't count.
+   * if more than this percentage of the datafile is corrupt, or if none of it is from NeDB. 0 means you don't tolerate any
+   * corruption, 1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written,
+   * because of a crash, is ignored and doesn't count.
    * @param {compareStrings} [options.compareStrings] If specified, it overrides default string comparison which is not
    * well adapted to non-US characters in particular accented letters. Native `localeCompare` will most of the time be
    * the right choice.
@@ -1111,7 +1111,8 @@ class Datastore extends EventEmitter {
    * Put what was read from the datafile in place of all documents and indexes. Indexes which are only in memory are kept, and
    * those whose removal still waits to be saved are left out. If both have an index, its options are the ones of the datafile,
    * except for an expiry set in memory. But if the one in memory still waits to be saved, it is what the app asked for, and all
-   * its options win. Nothing changes if an index refuses the documents.
+   * its options win. Nothing changes if an index refuses the documents. Only one which version 4.1.2 of @seald-io/nedb accepted is
+   * left out instead, unless the datafile has it with other options.
    * @param {{data: document[], indexes: Object.<string, rawIndex>}} contents
    * @return {Array.<{indexName: string, reason: string}>} The indexes which were left out because they can't be used anymore
    * @private
@@ -1163,7 +1164,9 @@ class Datastore extends EventEmitter {
           if (expireAfterSeconds !== undefined) ttlIndexes[indexName] = expireAfterSeconds
         } catch (err) {
           if (change) change.error = err // If it was saved now, the datafile couldn't be loaded anymore
-          if (new Index(options).wasValidInSeald(data)) {
+          // Only if the datafile can't be opened with its own index either, or has none. Otherwise, it would lose that one
+          const canBeLeftOut = !fileOptions || (fileOptions.unique && fileOptions.sparse)
+          if (canBeLeftOut && new Index(options).wasValidInSeald(data)) {
             dropped.push({ indexName, reason: 'several documents have the same date, the same object or no value there, which version 4.1.2 of @seald-io/nedb allowed in a unique sparse index' })
           } else failure ||= err
         }
@@ -1172,7 +1175,9 @@ class Datastore extends EventEmitter {
       }
 
       if (!fileOptions) continue
-      let index = usesFile ? indexes[indexName] : undefined
+      // Usually, the app asks for the index which the datafile has. Filling a second one would take as long again
+      const isSame = isWaiting && fileExpiry === ttlIndexes[indexName] && ['unique', 'sparse'].every(option => !fileOptions[option] === !current[option])
+      let index = usesFile || isSame ? indexes[indexName] : undefined
       if (!index) {
         // It isn't used, but stays in the datafile until its removal or a rewrite is saved
         try {
@@ -2255,17 +2260,21 @@ class Executor {
     await null // A task never starts before the call that pushed it has returned
 
     for (let item = this._takeNext(); item; item = this._takeNext()) {
+      let settle
       try {
-        item.resolve(await item.task())
+        const result = await item.task()
+        settle = () => item.resolve(result)
       } catch (err) {
-        item.reject(err)
+        settle = () => item.reject(err)
       }
 
-      // The clock of the system can also be set back
-      if (Math.abs(Date.now() - this._lastTurn) >= MAX_RUN_TIME) {
+      // Before settling the task, and not after it, so that the next one starts before the caller continues. The caller finds the
+      // change of the next one in memory then, such as an insert from before loading. This must not depend on a slow disk
+      if (Math.abs(Date.now() - this._lastTurn) >= MAX_RUN_TIME) { // The clock of the system can also be set back
         await giveWayAsync()
         this._lastTurn = Date.now()
       }
+      settle()
     }
     this._running = false
   }
@@ -3604,13 +3613,21 @@ const getCandidates = line => {
 }
 
 /**
- * Tell whether NeDB can have written a line which could be read, but isn't a document. A later version can use other keys that
- * start with `$$`. Everything else belongs to another kind of file, which loading would empty.
+ * Tell whether a line which could be read shows that NeDB has written the file. A later version can use other keys that start
+ * with `$$`.
  * @param {*} line What the line contains, except for `null`
  * @return {boolean}
  * @private
  */
-const isOwnLine = line => isDate(line) || Object.keys(line).some(key => key.startsWith('$$')) // `$$date` was made into a date
+const isOwnLine = line => isDate(line) || Object.keys(line).some(key => key === '_id' || key.startsWith('$$')) // `$$date` was made into a date
+
+/**
+ * Tell whether a line is `{}` or `[]`, so nothing is lost without it.
+ * @param {*} line What the line contains, except for `null`
+ * @return {boolean}
+ * @private
+ */
+const isEmpty = line => typeof line === 'object' && Object.keys(line).length === 0
 
 /**
  * Under the hood, NeDB's persistence uses an append-only format, meaning that all
@@ -3897,6 +3914,8 @@ class Persistence {
     const indexes = new Map()
     let corruptItems = 0
     let dataLength = 0
+    let hasOwnLine = false
+    let foreignItems = 0 // Lines which can be read, but contain nothing NeDB knows
     let hasUnfinishedLine = false
 
     for await (const { lines, unfinished } of readLines(chunks)) {
@@ -3913,12 +3932,13 @@ class Persistence {
           // a first line starts with `{`, or with NUL after a power cut. And JSON escapes `\r`, so a line which contains it
           // is several lines of another system
           const line = getCandidates(lines[0]).pop()
-          const canBeDatafile = dataLength > 0 || this._hasHooks || (['{', '\0'].includes(line[0]) && !line.includes('\r'))
+          const canBeDatafile = hasOwnLine || this._hasHooks || (['{', '\0'].includes(line[0]) && !line.includes('\r'))
           // The process stopped while writing this line, so its save was never confirmed
           if (canBeDatafile) continue
         }
 
         dataLength += 1
+        hasOwnLine ||= doc !== null && isOwnLine(doc)
         if (doc === null) corruptItems += 1
         else if (doc._id !== undefined) {
           const id = model.serialize({ _id: doc._id }) // Different _ids can be the same once converted to strings, e.g. 1 and '1'
@@ -3931,12 +3951,19 @@ class Persistence {
           const indexName = getIndexName(doc.$$indexRemoved)
           if (!Array.isArray(indexes.get(indexName)?.fieldName)) indexes.delete(indexName)
           indexes.delete(String(doc.$$indexRemoved))
-        } else if (!isOwnLine(doc)) corruptItems += 1
+        } else if (!isOwnLine(doc) && !isEmpty(doc)) foreignItems += 1
       }
     }
 
     // Also if this is refused, now or later. If only reading fails, what was known before is still right
     this._hasUnfinishedLine = hasUnfinishedLine
+
+    // Our 2.1.0 and version 4.1.2 of @seald-io/nedb also wrote such lines, e.g. `"a"` for `insert('a')`. But without any other
+    // line, it's more likely another kind of file, which loading would empty
+    if (!hasOwnLine && foreignItems > 0) {
+      corruptItems += foreignItems
+      dataLength = corruptItems
+    }
 
     // A bit lenient on corruption
     if (dataLength > 0) {
