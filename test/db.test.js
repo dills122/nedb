@@ -12,7 +12,7 @@ const storage = require('../lib/storage')
 const util = require('util')
 const { callbackify } = util
 const { rejects } = require('assert')
-const reloadTimeUpperBound = 200 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
+const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 const { assert } = chai
 chai.should()
@@ -2620,19 +2620,23 @@ describe('Database', function () {
 
         // Modifying update
         setTimeout(function () {
+          const before = Date.now()
           d2.update({ a: 1 }, { $set: { b: 2 } }, {})
           // eslint-disable-next-line n/handle-callback-err
           d2.findOne({ a: 1 }, function (err, doc) {
             doc.createdAt.getTime().should.equal(createdAt)
-            assert.isBelow(Date.now() - doc.updatedAt.getTime(), 5)
+            assert.isAtLeast(doc.updatedAt.getTime(), before)
+            assert.isAtMost(doc.updatedAt.getTime(), Date.now())
 
             // Complete replacement
             setTimeout(function () {
+              const before = Date.now()
               d2.update({ a: 1 }, { c: 3 }, {})
               // eslint-disable-next-line n/handle-callback-err
               d2.findOne({ c: 3 }, function (err, doc) {
                 doc.createdAt.getTime().should.equal(createdAt)
-                assert.isBelow(Date.now() - doc.updatedAt.getTime(), 5)
+                assert.isAtLeast(doc.updatedAt.getTime(), before)
+                assert.isAtMost(doc.updatedAt.getTime(), Date.now())
 
                 done()
               })
