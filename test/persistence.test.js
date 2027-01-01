@@ -4798,6 +4798,48 @@ describe('Persistence', function () {
         assert.deepEqual(await readIdsAsync(), ['failed€', 'old', 'é€😀'])
       })
 
+      it('And so it is if it comes later, but before the next save of ours', async function () {
+        b = await openAsync()
+        await a.loadDatabaseAsync()
+        failAppend(0)
+        await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+        await b.insertAsync({ _id: 'failed€' })
+        await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+        assert.deepEqual(await readIdsAsync(), ['failed€', 'old', 'é€😀'])
+      })
+
+      it('If another load has removed what was left, this is not a change, and the file is not gone', async function () {
+        const contents = fs.readFileSync(testDb, 'utf8')
+        for (const [before, ids] of [['', []], [contents, ['old', 'é€😀']]]) {
+          fs.writeFileSync(testDb, before)
+          await a.loadDatabaseAsync()
+          const loaded = fs.readFileSync(testDb, 'utf8')
+          failAppend(10)
+          await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+          await openAsync({ corruptAlertThreshold: 1 })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), loaded)
+          await a.insertAsync({ _id: 'a1' })
+          assert.deepEqual(await readIdsAsync(), ['a1', ...ids])
+        }
+        assert.deepEqual(await typesOf(a), [])
+      })
+
+      it('If nothing can tell how much is left, any part of it can be ours', async function () {
+        for (const nbBytes of [0, 10, Buffer.byteLength(failed)]) {
+          failAppend(nbBytes)
+          fs.promises.open = async () => {
+            fs.promises.open = open
+            throw new Error('EIO')
+          }
+          await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+          assert.strictEqual(fs.promises.open, open) // It has looked
+          await a.insertAsync({ _id: 'a1' })
+          await a.removeAsync({ _id: 'a1' })
+        }
+        assert.deepEqual(await typesOf(a), [])
+        assert.deepEqual(await readIdsAsync(), ['old', 'é€😀'])
+      })
+
       it('But what something else has written after that is one, however long it is', async function () {
         for (const nbBytes of [0, 10, Buffer.byteLength(failed)]) {
           failAppend(nbBytes)
