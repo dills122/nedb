@@ -715,6 +715,52 @@ describe('Indexes', function () {
     })
   }) // ==== End of 'Get matching documents' ==== //
 
+  describe('Sparse indexes', function () {
+    it('Indexes dates, empty objects and other falsy values', function () {
+      for (const value of [new Date(0), {}, null, 0, '', false]) {
+        const idx = new Index({ fieldName: 'tf', sparse: true })
+        const doc = { tf: value }
+
+        idx.insert(doc)
+        idx.getMatching(value).should.deep.equal([doc])
+
+        idx.remove(doc)
+        idx.getAll().should.deep.equal([])
+      }
+    })
+
+    it('Enforces a unique constraint on dates and empty objects', function () {
+      for (const value of [new Date(0), {}]) {
+        const idx = new Index({ fieldName: 'tf', unique: true, sparse: true })
+        idx.insert({ tf: value })
+
+        assert.throws(() => idx.insert({ tf: value }), /unique constraint/)
+      }
+    })
+
+    it('Removing a document without the field leaves the other documents in the index', function () {
+      const idx = new Index({ fieldName: 'tf,tg', sparse: true })
+      const doc = { tf: new Date(0) }
+
+      idx.insert([doc, {}])
+      idx.remove({})
+
+      idx.getAll().should.deep.equal([doc])
+    })
+
+    it('With two fields, only leaves out documents missing both of them', function () {
+      const idx = new Index({ fieldName: 'tf,tg', sparse: true })
+      const onlyFirst = { tf: new Date(0) }
+      const onlySecond = { tg: {} }
+
+      idx.insert([onlyFirst, onlySecond, { other: 1 }, { other: 2 }])
+      idx.getAll().should.have.members([onlyFirst, onlySecond])
+
+      idx.remove([onlyFirst, onlySecond])
+      idx.getAll().should.deep.equal([])
+    })
+  })
+
   describe('Resetting', function () {
     it('Can reset an index without any new data, the index will be empty afterwards', function () {
       const idx = new Index({ fieldName: 'tf' })

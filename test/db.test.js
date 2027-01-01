@@ -7,6 +7,7 @@ const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const { callbackify } = require('util')
+const { rejects } = require('assert')
 const reloadTimeUpperBound = 200 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 const { assert } = chai
@@ -2970,6 +2971,46 @@ describe('Database', function () {
         })
       })
     }) // ==== End of 'Updating indexes upon document remove' ==== //
+
+    describe('Sparse indexes on dates', function () {
+      const ids = docs => docs.map(doc => doc._id).sort()
+
+      it('Finds documents by exact date, by date range and with an empty query', async function () {
+        await d.ensureIndexAsync({ fieldName: 'at', sparse: true })
+        await d.insertAsync([{ _id: 'x', at: new Date(0) }, { _id: 'y', at: {} }, { _id: 'z' }])
+
+        ids(await d.findAsync({ at: new Date(0) })).should.deep.equal(['x'])
+        ids(await d.findAsync({ at: { $lte: new Date(1) } })).should.deep.equal(['x'])
+        ids(await d.findAsync({ at: {} })).should.deep.equal(['y'])
+        ids(await d.findAsync({})).should.deep.equal(['x', 'y', 'z'])
+        ids(d.indexes.at.getAll()).should.deep.equal(['x', 'y'])
+      })
+
+      it('A unique one refuses a second document with the same date, also after reloading', async function () {
+        await d.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
+        await d.insertAsync([{ _id: 'x', at: new Date(0) }, { _id: 'y' }, { _id: 'z' }])
+
+        await rejects(d.insertAsync({ at: new Date(0) }), { errorType: 'uniqueViolated' })
+        await d.loadDatabaseAsync()
+        await rejects(d.insertAsync({ at: new Date(0) }), { errorType: 'uniqueViolated' })
+      })
+
+      it('No longer finds a document under its old date once updated or removed', async function () {
+        await d.ensureIndexAsync({ fieldName: 'at', sparse: true })
+        await d.insertAsync([{ _id: 'x', at: new Date(0) }, { _id: 'y', at: new Date(0) }])
+
+        await d.updateAsync({ _id: 'x' }, { $set: { at: new Date(5) } })
+        ids(await d.findAsync({ at: new Date(0) })).should.deep.equal(['y'])
+        ids(await d.findAsync({ at: new Date(5) })).should.deep.equal(['x'])
+
+        await d.updateAsync({ _id: 'x' }, { $unset: { at: true } })
+        ids(await d.findAsync({ at: new Date(5) })).should.deep.equal([])
+
+        await d.removeAsync({ _id: 'y' })
+        ids(await d.findAsync({ at: new Date(0) })).should.deep.equal([])
+        d.indexes.at.getAll().should.deep.equal([])
+      })
+    })
 
     describe('Persisting indexes', function () {
       it('Indexes are persisted to a separate file and recreated upon reload', function (done) {
