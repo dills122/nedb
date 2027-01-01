@@ -8,7 +8,8 @@ const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
 const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
-const { callbackify } = require('util')
+const util = require('util')
+const { callbackify } = util
 const { rejects } = require('assert')
 const reloadTimeUpperBound = 200 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
@@ -3558,4 +3559,56 @@ describe('Database', function () {
       })
     })
   }) // ==== End of 'Using indexes' ==== //
+
+  describe('NaN and invalid dates, which are saved as null', function () {
+    const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')]]
+
+    for (const fieldName of ['n', '_id']) {
+      for (const [name, odd] of oddValues) {
+        for (const [order, first, second] of [['after null', null, odd], ['before null', odd, null]]) {
+          it(`A unique index on ${fieldName} refuses ${name} ${order}, and the file loads afterwards`, async function () {
+            await d.ensureIndexAsync({ fieldName, unique: true })
+            await d.insertAsync({ [fieldName]: 1 })
+            await d.insertAsync({ [fieldName]: first })
+
+            await rejects(d.insertAsync({ [fieldName]: second }), { errorType: 'uniqueViolated' })
+
+            const reloaded = new Datastore({ filename: testDb })
+            await reloaded.loadDatabaseAsync()
+            assert.sameMembers(reloaded.getAllData().map(doc => doc[fieldName]), [1, null])
+          })
+        }
+      }
+    }
+
+    it('An array with several of them and null does not conflict with itself in a unique index', async function () {
+      await d.ensureIndexAsync({ fieldName: 'n', unique: true })
+      await d.insertAsync({ _id: 'a', n: [null, NaN, new Date('nope'), 1] })
+      await d.updateAsync({ _id: 'a' }, { $set: { seen: true } })
+
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      assert.deepEqual(await reloaded.findAsync({ n: 1 }), [{ _id: 'a', n: [null, null, null, 1], seen: true }])
+      assert.strictEqual(await reloaded.removeAsync({ n: 1 }), 1)
+      assert.strictEqual(reloaded.indexes.n.tree.getNumberOfKeys(), 0)
+    })
+
+    it('A find through an index returns the same documents as one without', async function () {
+      // No valid dates: queries compare them with null, which indexes don't
+      const values = [undefined, null, NaN, new Date('nope'), -Infinity, 0, 1, Infinity, '']
+      const indexed = new Datastore()
+      const plain = new Datastore()
+      await indexed.ensureIndexAsync({ fieldName: 'n' })
+      for (const db of [indexed, plain]) await db.insertAsync(values.map((n, i) => ({ _id: `${i}`, n })))
+
+      const bounds = [null, NaN, new Date('nope'), -Infinity, 0, 1, Infinity]
+      const queries = [null, NaN, { $in: [null] }, { $in: [NaN, 1] }]
+      for (const bound of bounds) {
+        queries.push(bound, { $gt: bound }, { $gte: bound }, { $lt: bound }, { $lte: bound })
+      }
+      const idsOf = async (db, n) => (await db.findAsync({ n })).map(doc => doc._id).sort()
+
+      for (const n of queries) assert.deepEqual(await idsOf(indexed, n), await idsOf(plain, n), util.inspect(n))
+    })
+  })
 })

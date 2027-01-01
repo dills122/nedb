@@ -969,37 +969,30 @@ describe('Model', function () {
       model.compareThings({ a: 42, b: 312, c: 54 }, { b: 313, a: 42 }).should.equal(-1)
     })
 
-    it('NaN equals NaN and is smaller than all other numbers', function () {
-      model.compareThings(NaN, NaN).should.equal(0)
+    it('NaN and invalid dates equal null, as that is what they are saved as', function () {
+      const savedAsNull = [null, NaN, new Date('nope')]
 
-      for (const number of [-Infinity, -12, 0, 5.3, Infinity]) {
-        model.compareThings(NaN, number).should.equal(-1)
-        model.compareThings(number, NaN).should.equal(1)
+      for (const a of savedAsNull) {
+        for (const b of savedAsNull) {
+          model.compareThings(a, b).should.equal(0)
+          model.compareThings([a], [b]).should.equal(0)
+          model.compareThings({ x: a }, { x: b }).should.equal(0)
+        }
+
+        model.compareThings(a, undefined).should.equal(1)
+        for (const other of [-Infinity, 0, Infinity, '', false, new Date(-8.64e15), [], {}]) {
+          model.compareThings(a, other).should.equal(-1)
+          model.compareThings(other, a).should.equal(1)
+          model.compareThings([a], [other]).should.equal(-1)
+        }
       }
-
-      // It stays a number in the order of types
-      model.compareThings(NaN, null).should.equal(1)
-      model.compareThings(NaN, '').should.equal(-1)
-      model.compareThings([NaN], [1]).should.equal(-1)
-      model.compareThings([NaN, 2], [NaN, 1]).should.equal(1)
-      model.compareThings({ a: 1 }, { a: NaN }).should.equal(1)
     })
 
-    it('An invalid date equals an invalid date and is smaller than all other dates', function () {
-      const invalid = new Date('nope')
-
-      model.compareThings(invalid, new Date(NaN)).should.equal(0)
-
-      for (const date of [new Date(-8.64e15), new Date(0), new Date(12345)]) {
-        model.compareThings(invalid, date).should.equal(-1)
-        model.compareThings(date, invalid).should.equal(1)
+    it('$addToSet counts NaN and invalid dates as null', function () {
+      for (const value of [NaN, new Date('nope')]) {
+        assert.strictEqual(model.modify({ a: [1] }, { $addToSet: { a: value } }).a.length, 2)
+        assert.deepEqual(model.modify({ a: [null] }, { $addToSet: { a: value } }).a, [null])
       }
-
-      // It stays a date in the order of types
-      model.compareThings(invalid, true).should.equal(1)
-      model.compareThings(invalid, []).should.equal(-1)
-      model.compareThings([invalid], [new Date(0)]).should.equal(-1)
-      model.compareThings({ a: new Date(0) }, { a: invalid }).should.equal(1)
     })
 
     it('Can specify custom string comparison function', function () {

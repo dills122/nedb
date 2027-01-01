@@ -111,7 +111,8 @@ describe('Tree', function () {
         assert.strictEqual(content.length, list.entries.length, `entries at step ${step}`)
         content.forEach(({ key, docs }, i) => {
           // The very key it was stored under, not a later one which compares as equal
-          assert.isTrue(Object.is(key, list.entries[i].key), `key ${i} at step ${step}`)
+          const first = list.entries[i].key
+          assert.isTrue(Object.is(key, Number.isNaN(first) ? null : first), `key ${i} at step ${step}`)
           assert.sameOrderedMembers(docs, list.entries[i].docs, `documents ${i} at step ${step}`)
         })
       }
@@ -231,15 +232,15 @@ describe('Tree', function () {
     assert.deepEqual(contentOf(tree), [{ key: 1, docs: ['one'] }])
   })
 
-  it('Holds NaN as a key like any other', function () {
+  it('Holds NaN and null under one key, and deletes from it', function () {
     const tree = createTree()
     tree.insert(NaN, 'first')
     tree.insert(1, 'one')
-    tree.insert(NaN, 'second')
+    tree.insert(null, 'second')
 
     assert.deepEqual(tree.betweenBounds({ $gte: NaN }), ['first', 'second', 'one'])
-    assert.deepEqual(tree.betweenBounds({ $gt: NaN }), ['one'])
-    assert.deepEqual(contentOf(tree), [{ key: NaN, docs: ['first', 'second'] }, { key: 1, docs: ['one'] }])
+    assert.deepEqual(tree.betweenBounds({ $gt: null }), ['one'])
+    assert.deepEqual(contentOf(tree), [{ key: null, docs: ['first', 'second'] }, { key: 1, docs: ['one'] }])
 
     tree.delete(NaN, 'first')
     assert.deepEqual(tree.search(NaN), ['second'])
