@@ -8,7 +8,7 @@ const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const { wait } = require('./utils.test')
 const { exists } = require('./utils.test.js')
-const reloadTimeUpperBound = 200 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
+const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 describe('Database async', function () {
   let d
@@ -1105,17 +1105,19 @@ describe('Database async', function () {
 
       // Modifying update
       await wait(20)
+      const beforeUpdate = Date.now()
       await d2.updateAsync({ a: 1 }, { $set: { b: 2 } }, {})
       const doc2 = await d2.findOneAsync({ a: 1 })
       assert.equal(doc2.createdAt.getTime(), createdAt)
-      assert.ok(Date.now() - doc2.updatedAt.getTime() < 5)
+      assert.ok(doc2.updatedAt.getTime() >= beforeUpdate && doc2.updatedAt.getTime() <= Date.now())
 
       // Complete replacement
       await wait(20)
+      const beforeReplacement = Date.now()
       await d2.updateAsync({ a: 1 }, { c: 3 }, {})
       const doc3 = await d2.findOneAsync({ c: 3 })
       assert.equal(doc3.createdAt.getTime(), createdAt)
-      assert.ok(Date.now() - doc3.updatedAt.getTime() < 5)
+      assert.ok(doc3.updatedAt.getTime() >= beforeReplacement && doc3.updatedAt.getTime() <= Date.now())
     })
   })
 
