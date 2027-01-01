@@ -1,6 +1,6 @@
 # Re-fork from seald and strengthen loss protection
 
-Status: waiting for Dylan's approval. Nothing here is built yet.
+Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). Nothing here is built yet.
 
 ## What and why
 
@@ -18,15 +18,13 @@ The work is three releases, each useful by itself:
 | 3.1.0 | Loss protection in the datafile: whole batches or nothing, damage noticed, no silent overwrites |
 | 3.2.0 | Faster saving, and a choice of how hard saves are pushed to disk |
 
-## Three decisions for Dylan
+## Three decisions
 
-Approving this document approves the pick in each row.
-
-| Decision | Pick | Why, and the alternative |
+| Decision | Outcome | Why, and the alternative |
 |---|---|---|
-| Add check lines to the datafile (3.1.0)? | Yes | AGENTS.md requires your explicit agreement. 2.0.0, 2.1.0 and seald 4.1.2 all opened test files containing them, with and without encryption hooks. Without them, a cut-short batch can't be told apart from a complete one. |
-| How often are saves pushed to disk by default (3.2.0)? | Every second, in the background | Today it is left to the operating system, about 30 seconds according to our README. It cost nothing measurable in a test. The alternative is to keep today's behavior and make this an option. |
-| How does their history get into `master`? | A real merge commit | It keeps every seald author on their own lines. `master` only accepts squash merges and signed commits, and their 271 commits include unsigned ones, so **you would have to relax both rules for this one merge, then restore them**. The alternative is a squash merge: no settings change and the license is still respected, but git would show their code as ours. In that case, also keep their history on a permanent `upstream/seald` branch. |
+| Add check lines to the datafile (3.1.0)? | **Agreed** | AGENTS.md requires your explicit agreement. 2.0.0, 2.1.0 and seald 4.1.2 all opened test files containing them, with and without encryption hooks. Without them, a cut-short batch can't be told apart from a complete one. |
+| How often are saves pushed to disk by default (3.2.0)? | **Open** | Every second was proposed. Dylan wants it looked into further, during or after the other work, and to be free to change direction. Until then the default stays as it is today. |
+| How does their history get into `master`? | **Agreed: a real merge commit** | It keeps every seald author on their own lines. `master` only accepts squash merges and signed commits, and their 271 commits include unsigned ones, so **Dylan has to relax both rules for this one merge, then restore them**. |
 
 ## Goals
 
@@ -115,8 +113,17 @@ Not carried over:
 | On systems where a folder can't be opened for flushing, which is meant to be ignored, every rewrite fails with a `TypeError`. An error while closing the file is replaced by the same `TypeError` | Fix the error handling in `flushToStorageAsync` |
 | A failed `ensureIndex` leaves its expiry active, so documents get deleted although the call reported an error | Set the expiry only once the index is built, as in ours |
 | An index from 2.x on a field whose name contains a comma is read as an index over several fields. If unique, the file can't be opened | If a document has a field with that exact name, open without the index and warn with `index-dropped` |
+| An error while reading the datafile crashes the process, even if `loadDatabase` has a callback | Report it like any other loading error |
+| An index over several fields that is removed by giving its fields as a list comes back after a reload, and isn't removed at all if they are in another order | Accept the same forms as `ensureIndex` |
 
-One problem exists in both forks: a datafile only its owner can read (mode 600) becomes readable by everyone (644) after loading. Rewriting must keep the file's current permissions, unless `modes` is given.
+These problems exist in both forks:
+
+| Problem | Fix |
+|---|---|
+| If `loadDatabase` fails on a datastore that is already open, memory is emptied, and the next compaction erases the datafile. Tested with one failed read: 20 good documents became 0 | A failed load leaves memory as it was |
+| A datafile only its owner can read (mode 600) becomes readable by everyone (644) after loading | Rewriting keeps the file's current permissions, unless `modes` is given |
+| The first document is lost, without an error, if an editor saved the file with a byte order mark, as some Windows editors do | Ignore the mark |
+| A document is lost, without an error, if the encryption hook returns a line break | The save fails with an error instead |
 
 ### What changes for people upgrading from 2.x
 
@@ -124,6 +131,7 @@ To list in the README and changelog:
 - The `nodeWebkitAppName` option is gone. It was already deprecated.
 - Indexed field names can't contain a comma. Existing indexes on such fields are dropped with a warning; the documents are not affected.
 - `ensureIndex` and `removeIndex` called before loading call back before anything is written. Loading writes them.
+- Mismatched encryption hooks are reported when loading, no longer by the constructor.
 - `update` passes `null` instead of `undefined` for missing results, and `false` instead of `undefined` for `upsert`.
 - Passing a filename string to the constructor, and `persistence.compactDatafile` and its relatives, still work but print a deprecation warning.
 - Some error messages are worded differently; `errorType` is unchanged.
@@ -236,8 +244,8 @@ New option `flush`, modelled on Redis's [`appendfsync`](https://redis.io/docs/la
 
 | Value | What a power cut can lose | Measured per save, one at a time |
 |---|---|---|
-| `'os'` (today) | Whatever the system hasn't written yet, about 30 seconds according to our README | 88 µs |
-| `'everySecond'` (new default) | About the last second | 88 µs |
+| `'os'` (today, and the default for now) | Whatever the system hasn't written yet, about 30 seconds according to our README | 88 µs |
+| `'everySecond'` | About the last second | 88 µs |
 | `'always'` | Nothing that was confirmed | 187 µs |
 
 These come from a bare test on a cloud machine. I expect `'always'` to be much slower on ordinary disks, which is why grouping comes in the same release. A crash of the program alone, without a power cut, loses nothing confirmed with any of the three.
@@ -246,6 +254,16 @@ These come from a bare test on a cloud machine. I expect `'always'` to be much s
 - If a flush fails, don't simply try again: the system may have dropped the data and report success the second time, as [PostgreSQL found out](https://wiki.postgresql.org/wiki/Fsync_Errors). Rewrite the whole file from memory, as for an unknown state.
 - With `'always'`, a failed flush is a failed save: undone and reported. With `'everySecond'` the save was already confirmed, so warn with `flush-failed`.
 - The option has no effect in the browser and React Native.
+
+### Still open: the default for `flush`
+
+Nothing in 3.0.0 or 3.1.0 depends on this, so it can be settled while they are built. What to find out before 3.2.0:
+- **Cost on real machines:** a laptop SSD, a hard disk, a Raspberry Pi with an SD card, and Windows. My only numbers come from a cloud machine.
+- **Side effects:** a background flush can hold up saves made at the same moment, wakes a sleeping laptop disk, and wears SD cards.
+- **What others do:** Redis flushes every second by default, and SQLite flushes each transaction. Check what embedded stores similar to this one chose, and why.
+- **Whether the three levels are the right ones**, or whether an explicit "flush now" call would serve people better.
+
+The result goes into this document as a recommendation, and Dylan decides. Every second, today's behavior and a different design are all possible outcomes.
 
 ---
 
@@ -266,7 +284,7 @@ db.on('warning', function (w) {
 
 ## How we'll know it works
 
-- **3.0.0:** our tests and theirs pass on Node 22.12, 24 and 26. Each row in the two fix tables has a test that fails on seald's code. Browser data and datafiles move from 2.1.0 to 3.0.0 and back.
+- **3.0.0:** our tests and theirs pass on Node 22.12, 24 and 26. Each row in the fix tables has a test that fails on seald's code. Browser data and datafiles move from 2.1.0 to 3.0.0 and back.
 - **3.1.0, cutting:** take a small datafile and cut it at every possible byte. It always opens, never with part of a batch, and what was left out is in the copy.
 - **3.1.0, damage:** change each byte in turn. It never crashes, every change is either reported or harmless, and no other document is lost.
 - **3.1.0, crash:** kill the process at random moments while it saves, on Linux and Windows. No partial batch, ever.
