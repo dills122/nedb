@@ -980,12 +980,12 @@ We only test this with a small replacement for AsyncStorage, not in a real app.
 NeDB is made for small datasets, and not for speed. But it is fast enough for
 most of them. On a cloud machine with Node.js 22 and small documents, we measured:
 
-* loading 100,000 documents: 0.7 seconds
+* loading 100,000 documents: 0.3 seconds
 * inserting one document: 0.15 milliseconds
 * finding one of 10,000 documents by its `_id`: 0.003 milliseconds
 * updating one of 10,000 documents by its `_id`: 0.15 milliseconds
 
-All documents are kept in memory. 10,000 documents of 2 KB need about 20 MB, and
+All documents are kept in memory. 10,000 documents of 2 KB need about 25 MB, and
 so do 100,000 documents of 90 bytes.
 
 ## Upgrading from 2.x
