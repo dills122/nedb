@@ -1,0 +1,14 @@
+{
+  "name": "btree-experiments",
+  "private": true,
+  "description": "Sorted tree experiments. Not part of the published package",
+  "scripts": {
+    "build": "node native/build.js",
+    "test": "node check.js",
+    "bench": "node bench/run.js"
+  },
+  "dependencies": {
+    "@seald-io/binary-search-tree": "1.0.3",
+    "sorted-btree": "2.2.1"
+  }
+}
