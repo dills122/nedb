@@ -188,7 +188,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 declare namespace Nedb {
   /** A problem that has no callback or promise to go to */
   interface Warning {
-    type: "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged";
+    type: "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged" | "changed-elsewhere";
     message: string;
     filename: string | null;
     /** The method which failed */

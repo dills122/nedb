@@ -6,8 +6,10 @@
 const Module = require('module')
 const { assert } = require('chai')
 const Datastore = require('../lib/datastore')
-const { assertRejects, replaceStorage, withoutCheckLines } = require('./utils.test.js')
+const usedStorage = require('../lib/storage') // Gets the functions of the other one during these tests
+const { assertRejects, replaceStorage, wait, withoutCheckLines } = require('./utils.test.js')
 
+const nodeFunctions = Object.keys(usedStorage)
 const asyncStorageName = '@react-native-async-storage/async-storage'
 const reactNativeStoragePath = require.resolve('../browser-version/lib/storage.react-native.js')
 
@@ -168,6 +170,57 @@ describe('React Native storage', function () {
       await db.dropDatabaseAsync()
       assert.equal(stored.size, 0)
     }
+  })
+
+  it('What another datastore saves is kept, and dropping the data is not undone', async function () {
+    const assertRefusedAsync = async promise => assert.equal((await promise.then(() => null, err => err))?.errorType, 'datafileChanged')
+    const db = await openAsync()
+    const warnings = []
+    db.on('warning', ({ type }) => warnings.push(type))
+    await db.insertAsync({ _id: 'é€😀' })
+    const other = await openAsync()
+    await other.insertAsync({ _id: '1' })
+    await assertRefusedAsync(db.compactDatafileAsync())
+    await db.insertAsync({ _id: '2' })
+    assert.deepEqual(rows(), [{ _id: 'é€😀' }, { _id: '1' }, { _id: '2' }])
+    await wait(5)
+    assert.deepEqual(warnings, [])
+
+    await other.dropDatabaseAsync()
+    await assertRefusedAsync(db.compactDatafileAsync())
+    assert.equal(stored.size, 0)
+    for (const _id of ['3', '4']) await db.insertAsync({ _id })
+    assert.deepEqual(rows(), [{ _id: '3' }, { _id: '4' }])
+    await wait(5)
+    assert.deepEqual(warnings, ['changed-elsewhere'])
+
+    await db.loadDatabaseAsync()
+    await db.insertAsync({ _id: '5' })
+    await db.compactDatafileAsync()
+    assert.deepEqual(rows(), [{ _id: '3' }, { _id: '4' }, { _id: '5' }])
+  })
+
+  it('A load reads the data again if they change before it rewrites them, up to 5 times', async function () {
+    for (const nbChanges of [5, 6]) {
+      stored.set('d', '{"_id":"old"}\n{"_id":"old"}\n')
+      let count = 0
+      const { crashSafeWriteFileLinesAsync } = usedStorage
+      usedStorage.crashSafeWriteFileLinesAsync = (...args) => {
+        count += 1
+        if (count <= nbChanges) stored.set('d', `${stored.get('d')}{"_id":"other${count}"}\n`)
+        return crashSafeWriteFileLinesAsync(...args)
+      }
+      const err = await openAsync().then(() => null, err => err)
+      usedStorage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+      assert.equal(err?.errorType, nbChanges > 5 ? 'datafileChanged' : undefined)
+      assert.equal(count, 6)
+      assert.lengthOf((await openAsync()).getAllData(), 1 + nbChanges)
+    }
+  })
+
+  it('Has the same functions as the one of Node.js, except for what only that one needs', function () {
+    const onlyInNode = ['ensureFileDoesntExistAsync', 'flushToStorageAsync', 'readFileStream', 'writeFileLinesAsync']
+    assert.sameMembers([...Object.keys(storage), ...onlyInNode], nodeFunctions)
   })
 
   it('Has only functions which return promises', function () {

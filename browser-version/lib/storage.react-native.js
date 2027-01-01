@@ -9,6 +9,8 @@
  */
 
 const AsyncStorage = require('@react-native-async-storage/async-storage').default
+const { crc32 } = require('./customUtils.js')
+const { createChangedError } = require('../../lib/utils.js')
 
 /**
  * Wait for an operation of AsyncStorage. If it fails without giving a reason, the caller still needs an error.
@@ -68,19 +70,49 @@ const writeFileAsync = async (file, data, options) => {
 }
 
 /**
- * Append to the item at given path.
+ * Get the size of the item at given path. Nothing tells which one it is, so there is no `id`.
+ * @param {string} filename
+ * @return {Promise<?{size: number, id: null}>} `null` if the item is missing or empty
+ * @alias module:storageReactNative.getStateAsync
+ * @async
+ */
+const getStateAsync = async filename => {
+  const { length } = await readFileAsync(filename)
+  return length > 0 ? { size: length, id: null } : null
+}
+
+/**
+ * Tell whether the item at given path is as it was left.
+ * @param {string} filename
+ * @param {{size: number, crc: number}} expected
+ * @return {Promise<boolean>}
+ * @alias module:storageReactNative.isUnchangedAsync
+ * @async
+ */
+const isUnchangedAsync = async (filename, { size, crc }) => {
+  const contents = await readFileAsync(filename)
+  return contents.length === size && crc32(contents) === crc
+}
+
+/**
+ * Append to the item at given path. Unlike in Node.js, it is also written if the rest is gone. If the item has another size than
+ * expected, the data start a new line.
  * @function
  * @param {string} filename
  * @param {string} toAppend
- * @param {object} [options]
- * @return {Promise<void>}
+ * @param {object} [options] Only `expected` matters in react-native setup
+ * @param {{size: number, crc: number}} [options.expected] How the item was left
+ * @return {Promise<{size: number, id: null, crc: number, isChanged: boolean, isGone: boolean}>} See {@link module:storage.appendFileAsync}
  * @alias module:storageReactNative.appendFileAsync
  * @async
  */
-const appendFileAsync = async (filename, toAppend, options) => {
-  // Options do not matter in react-native setup
+const appendFileAsync = async (filename, toAppend, { expected } = {}) => {
   const contents = await readFileAsync(filename)
-  await writeFileAsync(filename, contents + toAppend)
+  const isChanged = expected !== undefined && contents.length !== expected.size
+  const startsLine = isChanged && contents !== '' && !contents.endsWith('\n') && !toAppend.startsWith('\n')
+  const end = startsLine ? '\n' + toAppend : toAppend
+  await writeFileAsync(filename, contents + end)
+  return { size: contents.length + end.length, id: null, crc: crc32(end, expected?.crc), isChanged, isGone: isChanged && contents === '' }
 }
 
 /**
@@ -148,13 +180,19 @@ const ensureDatafileIntegrityAsync = (filename) => Promise.resolve()
  * @param {string} filename
  * @param {Iterable<string>|AsyncIterable<string>} lines A line feed is added to each item, which can be several lines. If it
  * throws, the datafile stays as it was
- * @return {Promise<void>}
+ * @param {object} [modes]
+ * @param {function(): Promise<boolean>} [isOursAsync] See {@link module:storage.crashSafeWriteFileLinesAsync}
+ * @return {Promise<{size: number, id: null, crc: number}>}
  * @alias module:storageReactNative.crashSafeWriteFileLinesAsync
  */
-const crashSafeWriteFileLinesAsync = async (filename, lines) => {
+const crashSafeWriteFileLinesAsync = async (filename, lines, modes, isOursAsync = async () => true) => {
+  // The modes do not matter in react-native setup
   let contents = ''
   for await (const line of lines) contents += line + '\n'
+  // Once is enough, since nothing is written before. Each time, all of the item is read
+  if (!await isOursAsync()) throw createChangedError(filename)
   await writeFileAsync(filename, contents)
+  return { size: contents.length, id: null, crc: crc32(contents) }
 }
 
 /**
@@ -181,6 +219,10 @@ const withLockAsync = async (filename, task) => task()
 
 // Interface
 module.exports.existsAsync = existsAsync
+
+module.exports.getStateAsync = getStateAsync
+
+module.exports.isUnchangedAsync = isUnchangedAsync
 
 module.exports.renameAsync = renameAsync
 

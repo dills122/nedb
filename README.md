@@ -72,6 +72,7 @@ order you made them.
 * [Persistence](#persistence)
   * [If a save fails](#if-a-save-fails)
   * [If the datafile is damaged](#if-the-datafile-is-damaged)
+  * [If something else changes the datafile](#if-something-else-changes-the-datafile)
   * [What can still be lost](#what-can-still-be-lost)
   * [Permissions of the datafile](#permissions-of-the-datafile)
   * [Serialization hooks](#serialization-hooks)
@@ -127,8 +128,9 @@ to load:** until that has succeeded, all calls which search or change documents
 wait.
 
 - **Only use one datastore for each `filename` at a time.** Every datastore has its
-  own copy of the documents, so two of them, also in two programs, can delete what
-  the other one saved. Only in browsers,
+  own copy of the documents, so two of them, also in two programs, don't see what
+  the other one saved. NeDB [notices that](#if-something-else-changes-the-datafile)
+  and doesn't overwrite it, but this isn't a lock. Only in browsers,
   [several tabs](#using-the-same-datastore-in-several-tabs) can share one.
 - If loading fails, these calls keep waiting, and run after the next load which
   succeeds.
@@ -253,12 +255,50 @@ can still look at what was left out. The [warning](#warnings) has this name as
   is, no copy is left, and the `copy` of the warning is `null`. Every save tries
   again, and fails until both work. If you move the datafile away yourself, the
   next save writes a new one, with all documents which were loaded, and with the
-  [permissions](#permissions-of-the-datafile) of a new datafile.
+  [permissions](#permissions-of-the-datafile) of a new datafile. Only if something
+  else has changed the datafile after it was copied, the copy stays, and the warning
+  has its name.
 - A copy which such a save has made also lies next to the datafile, but no warning
   tells you its name.
 - In browsers and React Native, the copy is saved in the same place as the
   documents, under this name. To delete it there, call
   `await new Datastore({ filename: copy }).dropDatabaseAsync()`.
+
+#### If something else changes the datafile
+
+A datastore remembers how it left its datafile. If something else has changed the
+file since, such as another program, or a second datastore with the same
+`filename`, NeDB doesn't overwrite these changes:
+
+- **Saves** are added to the end of the file. The first one emits the
+  [warning](#warnings) `changed-elsewhere`.
+- **`compactDatafileAsync`** fails, and the `errorType` of the error is
+  `datafileChanged`. Automatic compactions are skipped, with the same warning.
+- If a save has to rewrite the datafile, since an earlier one
+  [failed](#if-a-save-fails) or a [damaged file](#if-the-datafile-is-damaged)
+  couldn't be repaired, it fails with this error, too, and nothing is changed.
+- **Loading** reads the file again if it changes before the compaction at the end,
+  up to 5 times. Then it fails with this error.
+
+This goes on until you choose what you want to keep:
+
+- To continue with what is in the file, call `loadDatabaseAsync`. It has both your
+  saves and the other changes. If both have saved the same document, the last one
+  counts.
+- To keep what is in memory, move the file away. The next save writes all of it to a
+  new file.
+
+If the datafile is missing or empty, the next save or compaction also writes
+everything from memory again, with the warning. From then on, everything is as
+always.
+
+If something replaces the file by one with the same contents, for example by putting
+back a backup, this isn't a change.
+
+In browsers and React Native, some of this is different, since there
+[other tabs](#using-the-same-datastore-in-several-tabs) may save, too. That gives no
+warning. And if the datastore is gone, only the next save is written, with the
+warning, since another tab can have dropped it.
 
 #### What can still be lost
 
@@ -279,9 +319,14 @@ can still look at what was left out. The [warning](#warnings) has this name as
   there are, and makes no copy.
 - **Files which aren't datafiles.** Loading can rewrite the file, so make sure that
   `filename` is a datafile. NeDB refuses most other files, but not all.
-- **What another program changes while your datastore is open.** NeDB doesn't
-  notice it. The next compaction overwrites it, and your next save can be lost,
-  too. So call `loadDatabaseAsync` after such a change, before you save anything.
+- **What another program changes at the same moment.** NeDB looks for
+  [other changes](#if-something-else-changes-the-datafile) right before it replaces
+  the datafile, but this isn't a lock. What another program saves after that look, or
+  while NeDB cuts off a save which has failed, can be lost.
+- **Changes which keep the size of the datafile.** If an editor replaces one digit by
+  another, and writes to the same file instead of a new one, NeDB doesn't notice it,
+  and the next compaction overwrites it. So call `loadDatabaseAsync` after such a
+  change, before you save anything.
 - **Backups which are hard links.** Saves change the datafile itself, so a hard link
   to it changes, too. Make a copy instead.
 
@@ -353,6 +398,7 @@ db.on('warning', ({ type, message, filename, ...details }) => {
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
 | `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | `copy`: [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied and repaired |
 | `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
+| `changed-elsewhere` | [Something else has changed the datafile](#if-something-else-changes-the-datafile) while your datastore was open. This comes once until you load it again. Or the datafile was missing or empty. The message says which. | |
 
 If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
 print it with `console.warn`. A warning never stops your program.
@@ -898,11 +944,13 @@ Each tab still works with its own copy of the documents:
 - A tab only sees what the others saved after it has called `loadDatabaseAsync`
   again.
 - If two tabs update the same document, the last one wins, for the whole document.
-- **Don't use `compactDatafileAsync` or `setAutocompactionInterval`.** A
-  compaction only writes what its own tab knows. So it deletes what the other tabs
-  saved in the meantime, and brings back what they removed. Call
-  `loadDatabaseAsync` instead, which compacts as well if needed, and includes their
-  changes.
+- **To compact, call `loadDatabaseAsync`.** It includes the changes of the other tabs.
+  `compactDatafileAsync` only writes what its own tab knows, so it fails with the
+  `errorType` `datafileChanged` once another tab has changed something. Automatic
+  compactions are skipped then, with one [warning](#warnings) `changed-elsewhere`.
+- If a tab drops the datastore, the others don't bring it back. What they save after
+  that is the only thing in it, and the first of these saves emits this warning. Load
+  again in these tabs, or close them.
 - **Only use unique indexes if two tabs can't save the same value.** Each tab only
   checks its own copy, so both saves would succeed, and loading fails from then on.
 

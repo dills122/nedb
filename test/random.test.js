@@ -3,7 +3,7 @@ const { assert } = require('chai')
 const fs = require('fs')
 const Datastore = require('../lib/datastore')
 const storage = require('../lib/storage')
-const { createRandom, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
+const { createRandom, findCopies, removeCopies, wait, withoutCheckLines } = require('./utils.test.js')
 
 const testDb = 'workspace/random.db'
 const copyDb = 'workspace/random-copy.db'
@@ -12,7 +12,7 @@ const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO'
 
 describe('Random programs', function () {
   const { appendFile, open, rename, truncate, writeFile } = fs.promises
-  const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
+  const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync } = storage
 
   const removeFiles = () => {
     for (const filename of [testDb, copyDb]) {
@@ -28,7 +28,7 @@ describe('Random programs', function () {
 
   afterEach(function () {
     Object.assign(fs.promises, { appendFile, open, rename, truncate, writeFile })
-    Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync })
+    Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync })
     removeFiles()
   })
 
@@ -290,4 +290,187 @@ describe('Random programs', function () {
       }
     })
   }
+
+  const runTwoAsync = async seed => {
+    const random = createRandom(seed)
+    const oneOf = values => values[random(values.length)]
+    const read = () => fs.readFileSync(testDb, 'utf8')
+
+    // The last confirmed save of each document, whichever datastore it comes from. What a failed one has left can be there, or not
+    const docs = new Map()
+    const unsure = new Set()
+    const confirm = (ids, db) => {
+      for (const id of ids) {
+        unsure.delete(id)
+        const doc = db.getAllData().find(({ _id }) => _id === id)
+        if (doc) docs.set(id, doc)
+        else docs.delete(id)
+      }
+    }
+
+    // For both, what the datafile should hold, whether it once held something else since the last load or rewrite, and how many warnings
+    // that gives. If the other one puts back what was there, nothing has changed
+    const sides = []
+    for (let i = 0; i < 2; i += 1) {
+      const db = new Datastore({ filename: testDb, corruptAlertThreshold: 1 })
+      const side = { db, name: 'ab'[i], isChanged: false, isWarned: false, expectedWarnings: 0, warnings: 0 }
+      db.on('warning', ({ type }) => { if (type === 'changed-elsewhere') side.warnings += 1 })
+      await db.loadDatabaseAsync()
+      sides.push(side)
+    }
+    for (const side of sides) side.expected = side.confirmed = read()
+
+    const hasFailures = random(3) === 0
+    let nbDocs = 0
+    let nbOthers = 0
+    let running = null // The one whose files are being accessed. The other one can have its turn then
+    const idsWith = (db, b) => db.getAllData().filter(doc => doc.b === b).map(({ _id }) => _id)
+    const saves = {
+      insert: db => {
+        const newDocs = Array.from({ length: 1 + random(2) }, (_, i) => ({ _id: `${nbDocs + i + 1}`, b: random(4) }))
+        nbDocs += newDocs.length
+        return [newDocs.map(({ _id }) => _id), () => db.insertAsync(newDocs)]
+      },
+      update: db => {
+        const b = random(4)
+        return [idsWith(db, b), () => db.updateAsync({ b }, { $inc: { b: 1, n: 1 } }, { multi: true })]
+      },
+      remove: db => {
+        const b = random(4)
+        return [idsWith(db, b), () => db.removeAsync({ b }, { multi: true })]
+      }
+    }
+    const otherOf = side => sides.find(other => other !== side)
+    const runAsync = async (side, operation) => {
+      const { db } = side
+      const previous = running
+      running = side
+      const isSave = operation in saves
+      const [ids, run] = isSave ? saves[operation](db) : [[], () => operation === 'load' ? db.loadDatabaseAsync() : db.compactDatafileAsync()]
+      side.found = read()
+      side.isDisturbed = false
+      const { _mustRewrite } = db.persistence
+      const err = await run().then(() => null, err => err)
+      running = previous
+      if (isSave && ids.length === 0) return assert.isNull(err) // There was nothing to save
+
+      // Another load can also have removed what a failed save has left
+      const isDifferent = ![side.expected, side.confirmed].includes(side.found)
+      // All documents can have been removed. Then an empty file is left, which can't be told from one which something has emptied
+      const isGone = side.found === '' && (side.expected !== '' || _mustRewrite)
+      if (err?.code !== 'EIO') side.isChanged = side.isChanged || isDifferent // Otherwise the next save looks again
+      const hadContents = side.confirmed !== '' // Without what a failed save has left
+      if (!err || (err.code === 'EIO' && !isDifferent)) side.expected = read()
+      if (!err) side.confirmed = side.expected
+      if (!err && isGone && operation !== 'load') {
+        docs.clear()
+        unsure.clear()
+        confirm(db.getAllData().map(({ _id }) => _id), db)
+        if (hadContents) side.expectedWarnings += 1
+        Object.assign(side, { isChanged: false, isWarned: false })
+        return
+      }
+      if (err) {
+        // Both use the same temporary file, so a rewrite is also refused if the other one has written the same meanwhile
+        const canBeRefused = side.isChanged || side.isDisturbed
+        assert.isTrue(err.code === 'EIO' || (err.errorType === 'datafileChanged' && canBeRefused), `${operation}: ${err.stack}`)
+        assert.notEqual(operation, 'load')
+        if (err.code === 'EIO') for (const id of ids) unsure.add(id)
+        return
+      }
+      confirm(ids, db)
+      if (operation === 'compact') assert.isTrue(!side.isChanged || side.found === '', 'The compaction should have been refused')
+      if (!isSave) Object.assign(side, { isChanged: false, isWarned: false })
+      else if (side.isChanged && !side.isWarned) {
+        side.isWarned = true
+        side.expectedWarnings += 1
+      }
+    }
+    const operations = ['insert', 'insert', 'insert', 'update', 'remove', 'load', 'compact']
+
+    // All of these come before the last look at the datafile. What is saved between that and the rename can still be lost
+    const callOtherAsync = async () => {
+      const side = running
+      if (!side || side.isInner || nbOthers === 0 || random(3) > 0) return
+      nbOthers -= 1
+      const other = otherOf(side)
+      other.isInner = true
+      await runAsync(other, oneOf(operations))
+      other.isInner = false
+      side.isDisturbed = true
+      side.found = read()
+    }
+    Object.assign(storage, {
+      appendFileAsync: async (...args) => {
+        await callOtherAsync()
+        return appendFileAsync(...args)
+      },
+      getStateAsync: async filename => {
+        const state = await getStateAsync(filename)
+        if (state) await callOtherAsync() // An empty file isn't looked at again
+        return state
+      },
+      crashSafeWriteFileLinesAsync: async (filename, lines, ...args) => {
+        const pieces = async function * () {
+          await callOtherAsync()
+          yield * lines
+          await callOtherAsync()
+        }
+        return crashSafeWriteFileLinesAsync(filename, pieces(), ...args)
+      }
+    })
+    Object.assign(fs.promises, {
+      appendFile: async (filename, data, options) => {
+        if (!hasFailures || random(6) > 0) return appendFile(filename, data, options)
+        await appendFile(filename, data.subarray(0, oneOf([0, data.length / 2, data.length])), options)
+        throw diskError()
+      },
+      truncate: async (...args) => {
+        if (random(2) === 0) return truncate(...args)
+        throw diskError()
+      }
+    })
+
+    for (let i = 5 + random(25); i > 0; i -= 1) {
+      nbOthers = random(4) // At most three, so that no load gives up
+      await runAsync(oneOf(sides), oneOf(operations))
+    }
+    Object.assign(fs.promises, { appendFile, truncate })
+    nbOthers = 0
+    for (const side of sides) {
+      await runAsync(side, 'insert')
+      // Only after a failed save, if the other one has changed the datafile since
+      if (!docs.has(`${nbDocs}`)) {
+        assert.isTrue(hasFailures)
+        await runAsync(side, 'load')
+        await runAsync(side, 'insert')
+      }
+      assert.isTrue(docs.has(`${nbDocs}`))
+    }
+
+    await wait(5) // Warnings are sent from a timer
+    for (const { name, warnings, expectedWarnings } of sides) assert.equal(warnings, expectedWarnings, `warnings of ${name}`)
+    const sure = docs => docs.filter(({ _id }) => !unsure.has(_id)).sort(byId)
+    fs.copyFileSync(testDb, copyDb)
+    const last = new Datastore({ filename: copyDb, corruptAlertThreshold: 1 })
+    last.on('warning', ({ message }) => { if (!hasFailures) throw new Error(message) })
+    await last.loadDatabaseAsync()
+    assert.deepEqual(sure(last.getAllData()), sure([...docs.values()]))
+  }
+
+  it('Two datastores on one file lose nothing silently', async function () {
+    this.timeout(60000)
+    for (let seed = 1; seed <= 300; seed += 1) {
+      removeFiles()
+      try {
+        await runTwoAsync(seed)
+      } catch (err) {
+        err.message = `Seed ${seed}: ${err.message}`
+        throw err
+      } finally {
+        Object.assign(fs.promises, { appendFile, truncate })
+        Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, getStateAsync })
+      }
+    }
+  })
 })

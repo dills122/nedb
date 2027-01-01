@@ -19,6 +19,9 @@ const Readable = require('stream').Readable
 const { assert } = chai
 chai.should()
 
+// As in browsers and React Native, where the size of a datafile is the length of its text
+const readAsString = () => Object.assign(storage, { isUnchangedAsync: async () => true, readFileStream: undefined })
+
 describe('Persistence', function () {
   let d
 
@@ -621,12 +624,12 @@ describe('Persistence', function () {
     }
 
     const loadAsString = async (...args) => {
-      const { readFileStream } = storage
-      storage.readFileStream = undefined // as in browsers and React Native
+      const { isUnchangedAsync, readFileStream } = storage
+      readAsString()
       try {
         return await load(...args)
       } finally {
-        storage.readFileStream = readFileStream
+        Object.assign(storage, { isUnchangedAsync, readFileStream })
       }
     }
 
@@ -1755,9 +1758,9 @@ describe('Persistence', function () {
   })
 
   describe('Reading check lines', function () {
-    const { crashSafeWriteFileLinesAsync, readFileStream } = storage
+    const { crashSafeWriteFileLinesAsync, isUnchangedAsync, readFileStream } = storage
 
-    afterEach(function () { Object.assign(storage, { crashSafeWriteFileLinesAsync, readFileStream }) })
+    afterEach(function () { Object.assign(storage, { crashSafeWriteFileLinesAsync, isUnchangedAsync, readFileStream }) })
 
     const blockDocs = [{ _id: 'k1', name: 'Ada' }, { _id: 'k2', name: 'Grace' }, { _id: 'k3', name: 'Zoë' }]
     const single = { _id: 'k4', name: 'Alan' }
@@ -1922,7 +1925,7 @@ describe('Persistence', function () {
 
     for (const [name, readsStream] of [['a stream', true], ['one string', false]]) {
       it(`A save which was cut short is left out completely, and reported once, read as ${name}`, async function () {
-        if (!readsStream) storage.readFileStream = undefined // as in browsers and React Native
+        if (!readsStream) readAsString()
         const saved = withCheckLine('$$batch', linesOf(blockDocs))
         const unfinished = withCheckLine('$$batch', linesOf(batchDocs)).slice(0, -10)
         for (const end of ['', '\0', '\0'.repeat(3 * 1024 * 1024)]) {
@@ -1939,7 +1942,7 @@ describe('Persistence', function () {
       })
 
       it(`Zero bytes after the last save don't affect it, read as ${name}`, async function () {
-        if (!readsStream) storage.readFileStream = undefined
+        if (!readsStream) readAsString()
         for (const text of [small, small.slice(0, -1)]) { // They can also replace the line feed
           const { docs, types } = await load(text + '\0'.repeat(3 * 1024 * 1024), { corruptAlertThreshold: 0 })
           assert.deepEqual(docs, allDocs)
@@ -2328,7 +2331,7 @@ describe('Persistence', function () {
   })
 
   describe('Copies of a damaged datafile', function () {
-    const { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync } = storage
+    const { copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, unlinkAsync } = storage
     const { open, rename } = fs.promises
     const from = 'workspace/original'
     const to = 'workspace/copy'
@@ -2340,7 +2343,7 @@ describe('Persistence', function () {
     afterEach(function () {
       clock?.restore()
       clock = null
-      Object.assign(storage, { existsAsync, copyFileAsync, crashSafeWriteFileLinesAsync, unlinkAsync })
+      Object.assign(storage, { copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, unlinkAsync })
       Object.assign(fs.promises, { open, rename })
       removeFiles()
     })
@@ -2501,21 +2504,23 @@ describe('Persistence', function () {
     })
 
     it('If the datafile is gone when it should be copied, it is written again from memory', async function () {
-      storage.existsAsync = async filename => {
-        if (filename === testDb) fs.rmSync(testDb)
-        return existsAsync(filename)
+      let calls = 0
+      storage.getStateAsync = async filename => {
+        calls += 1
+        if (calls === 2) fs.rmSync(testDb) // The first one is for reading it
+        return getStateAsync(filename)
       }
       const { error, warnings } = await load(damaged)
       assert.isNull(error)
       assert.deepEqual(findCopies(testDb), [])
-      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['damaged', null]])
-      storage.existsAsync = existsAsync
+      assert.deepEqual(warnings.map(({ type, copy }) => [type, copy]), [['changed-elsewhere', undefined], ['damaged', null]])
+      storage.getStateAsync = getStateAsync
       assert.deepEqual((await load()).db.getAllData(), [{ _id: 'k1' }, { _id: 'k3' }])
     })
 
     it('If a load was refused because of the damage, compacting copies the datafile, too, but only once', async function () {
       const { db } = await load(healthy)
-      const garbage = 'garbage\n'.repeat(5) + healthy
+      const garbage = healthy.replaceAll('{', '#') // Its size is the same, as if the disk had damaged it
       fs.writeFileSync(testDb, garbage)
       await assertRejects(db.loadDatabaseAsync(), /corrupt/)
       await db.insertAsync({ _id: 'k4' })
@@ -2696,8 +2701,8 @@ describe('Persistence', function () {
       storage.crashSafeWriteFileLinesAsync = async () => { throw diskFull }
       const { db } = await load(damaged)
       storage.crashSafeWriteFileLinesAsync = async (...args) => {
-        await crashSafeWriteFileLinesAsync(...args)
-        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+        const datafileReplaced = await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced })
       }
       await db.insertAsync({ _id: 'k4' })
       assert.deepEqual(findCopies(testDb).map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
@@ -2732,8 +2737,8 @@ describe('Persistence', function () {
 
     it('If a load fails after it has replaced the datafile, it still warns, since the next one finds no damage', async function () {
       storage.crashSafeWriteFileLinesAsync = async (...args) => {
-        await crashSafeWriteFileLinesAsync(...args)
-        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+        const datafileReplaced = await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced })
       }
       const { db, error, warnings } = await load(damaged)
       assert.equal(error.message, 'last flush')
@@ -3056,10 +3061,10 @@ describe('Persistence', function () {
     })
 
     // The next append writes part of its data then fails, the following ones work
-    const failNextAppendAfter = nbChars => {
+    const failNextAppendAfter = nbBytes => {
       fs.promises.appendFile = async (filename, data) => {
         fs.promises.appendFile = appendFile
-        fs.appendFileSync(filename, data.substring(0, nbChars))
+        fs.appendFileSync(filename, data.subarray(0, nbBytes))
         throw diskFull
       }
     }
@@ -3196,6 +3201,7 @@ describe('Persistence', function () {
           assert.notInclude(fs.readFileSync(testDb, 'utf8'), 'failed')
           await d.removeAsync({ _id: '1' })
           await checkReloadedIds([])
+          await d.loadDatabaseAsync() // The other datastore has compacted the file
           await d.insertAsync({ _id: '1', a: 1 })
         }
       })
@@ -3377,8 +3383,8 @@ describe('Persistence', function () {
 
     afterEach(function () { Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream }) })
 
-    const load = async () => {
-      const db = new Datastore({ filename: testDb })
+    const load = async (filename = testDb) => {
+      const db = new Datastore({ filename })
       db.on('warning', () => {}) // Some of these files have an unfinished line
       await db.loadDatabaseAsync()
       return db
@@ -3397,6 +3403,10 @@ describe('Persistence', function () {
       await assertRejects(d.loadDatabaseAsync(), /corrupt/)
       assert.equal(d.getAllData().length, 20)
       assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+      await assertRejects(d.compactDatafileAsync(), /changed/)
+      assert.equal(fs.readFileSync(testDb, 'utf8'), 'garbage\n'.repeat(5) + contents)
+
+      fs.rmSync(testDb)
       await d.compactDatafileAsync()
       const reloaded = new Datastore({ filename: testDb })
       await reloaded.loadDatabaseAsync()
@@ -3428,6 +3438,7 @@ describe('Persistence', function () {
         check(await d.loadDatabaseAsync().then(() => null, e => e))
         assert.deepEqual(stateOf(d), before)
 
+        fs.rmSync(testDb) // Otherwise a compaction is refused if something else has changed it
         await d.compactDatafileAsync()
         assert.deepEqual(stateOf(await load()), before)
       })
@@ -3451,7 +3462,8 @@ describe('Persistence', function () {
       await d.insertAsync({ _id: 'later', a: 3 })
       for (const compacts of [false, true]) {
         if (compacts) await d.compactDatafileAsync()
-        const reloaded = await load()
+        fs.copyFileSync(testDb, 'workspace/copy.db') // Loading the file itself would compact it, which is a change for d
+        const reloaded = await load('workspace/copy.db')
         assert.deepEqual(stateOf(reloaded), stateOf(d))
         assert.sameMembers(reloaded.getAllData().map(doc => doc._id), ['mine', 'external', 'later'])
         assert.deepEqual(Object.keys(reloaded.indexes), ['_id', 'a', 'at', 'c'])
@@ -3521,8 +3533,8 @@ describe('Persistence', function () {
       failRewrite()
       await assertRejects(d.loadDatabaseAsync(), /EIO/)
       storage.crashSafeWriteFileLinesAsync = async (...args) => {
-        await crashSafeWriteFileLinesAsync(...args)
-        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+        const datafileReplaced = await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced })
       }
       await d.insertAsync({ _id: '2' })
       assert.deepEqual(d.getAllData(), [{ _id: '1', a: 1 }, { _id: '2' }])
@@ -3717,6 +3729,7 @@ describe('Persistence', function () {
           assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), before + external + '\n{"_id":"1"}\n')
 
           await loadAsync()
+          if (before) fs.rmSync(testDb) // Otherwise this is refused, since the garbage isn't from this datastore
           await d.compactDatafileAsync()
           const contents = fs.readFileSync(testDb, 'utf8')
           await d.insertAsync({ _id: '2' })
@@ -3761,13 +3774,14 @@ describe('Persistence', function () {
         const changes = [d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.removeIndexAsync('b')]
         const errors = []
         const loadAfter = write => async (filename, ...args) => {
-          await write(filename, ...args)
+          const result = await write(filename, ...args)
           const contents = fs.readFileSync(filename, 'utf8')
           const mocks = { ...storage }
           Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync })
           errors.push(await load().then(() => null, e => e)) // This can rewrite the datafile
           Object.assign(storage, mocks)
           fs.writeFileSync(filename, contents)
+          return result
         }
         storage.appendFileAsync = loadAfter(appendFileAsync)
         storage.crashSafeWriteFileLinesAsync = async () => {
@@ -3933,8 +3947,8 @@ describe('Persistence', function () {
 
     it('If an error comes after the datafile was replaced, memory is what the datafile holds', async function () {
       const replaceThenFail = async (...args) => {
-        await crashSafeWriteFileLinesAsync(...args)
-        throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+        const datafileReplaced = await crashSafeWriteFileLinesAsync(...args)
+        throw Object.assign(new Error('last flush'), { datafileReplaced })
       }
       fs.writeFileSync(testDb, '{"_id":"1","b":1}\n')
       storage.crashSafeWriteFileLinesAsync = replaceThenFail
@@ -3960,9 +3974,9 @@ describe('Persistence', function () {
         const insertion = db.insertAsync({ _id: '3' }).then(() => { isInserted = true })
         const changes = []
         storage.crashSafeWriteFileLinesAsync = async (...args) => {
-          if (isReplaced) await crashSafeWriteFileLinesAsync(...args)
+          const datafileReplaced = isReplaced && await crashSafeWriteFileLinesAsync(...args)
           changes.push(db.ensureIndexAsync({ fieldName: 'b' }), db.ensureIndexAsync({ fieldName: 'c' }), db.removeIndexAsync('a'))
-          throw Object.assign(new Error('EIO'), isReplaced ? { datafileReplaced: true } : {})
+          throw Object.assign(new Error('EIO'), isReplaced ? { datafileReplaced } : {})
         }
         await assertRejects(db.loadDatabaseAsync(), 'EIO')
         storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
@@ -4017,6 +4031,871 @@ describe('Persistence', function () {
       assert.deepEqual(db.getAllData(), [{ _id: '3' }])
     })
   }) // ==== End of 'Loading again' ====
+
+  describe('Something else changes the datafile', function () {
+    const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync } = storage
+    const { appendFile, open, rename, stat, truncate } = fs.promises
+    const { createReadStream } = fs
+    const temp = testDb + '~'
+    const other = 'workspace/other.db'
+    let a, b, clock
+
+    // `warnings` has the types of those which were sent
+    const openAsync = async (options = {}) => {
+      const db = new Datastore({ filename: testDb, ...options })
+      db.warnings = []
+      db.on('warning', warning => db.warnings.push(warning))
+      await db.loadDatabaseAsync()
+      return db
+    }
+    const idsOf = db => db.getAllData().map(({ _id }) => _id).sort()
+    const readIdsAsync = async options => idsOf(await openAsync(options))
+    // Warnings are sent from a timer
+    const typesOf = async db => {
+      await wait(5)
+      return db.warnings.map(({ type }) => type)
+    }
+    const changeStats = change => {
+      const withChange = stats => {
+        if (typeof stats.ino === 'bigint' && stats.isFile()) change(stats) // Only these are compared
+        return stats
+      }
+      fs.promises.stat = async (...args) => withChange(await stat(...args))
+      fs.promises.open = async (...args) => {
+        const file = await open(...args)
+        const statFile = file.stat.bind(file)
+        file.stat = async (...args) => withChange(await statFile(...args))
+        return file
+      }
+    }
+    const assertRefusedAsync = async promise => {
+      const err = await promise.then(() => null, err => err)
+      assert.equal(err?.errorType, 'datafileChanged')
+      assert.include(err.message, testDb)
+      assert.include(err.message, 'loadDatabase')
+      assert.include(err.message, 'move')
+      return err
+    }
+
+    beforeEach(async function () {
+      fs.rmSync(testDb)
+      a = await openAsync()
+      await a.insertAsync([{ _id: 'é€😀' }, { _id: 'old', n: 1 }])
+      await a.updateAsync({ _id: 'old' }, { $set: { n: 2 } })
+    })
+
+    afterEach(function () {
+      clock?.restore()
+      clock = null
+      Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync })
+      Object.assign(fs.promises, { appendFile, open, rename, stat, truncate })
+      fs.createReadStream = createReadStream
+      for (const name of [temp, other]) fs.rmSync(name, { force: true })
+    })
+
+    describe('A change is noticed', function () {
+      it('A confirmed document of another datastore is not deleted by a compaction', async function () {
+        b = await openAsync()
+        await b.insertAsync({ _id: 'b' })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        let nbCompactions = 0
+        a.on('compaction.done', () => { nbCompactions += 1 })
+        for (let i = 0; i < 2; i += 1) await assertRefusedAsync(a.compactDatafileAsync())
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.isFalse(fs.existsSync(temp))
+        assert.equal(nbCompactions, 0)
+        assert.deepEqual(await typesOf(a), []) // The caller knows it
+        assert.deepEqual(idsOf(a), ['old', 'é€😀'])
+      })
+
+      it('A save is added, and the warning does not come back with each save', async function () {
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        const contents = fs.readFileSync(testDb, 'utf8')
+        await a.insertAsync({ _id: 'a1' })
+        await a.ensureIndexAsync({ fieldName: 'n' })
+        await a.removeAsync({ _id: 'old' })
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents + withCheckLine('$$batch', ['{"_id":"a1"}']) +
+          withCheckLine('$$batch', ['{"$$indexCreated":{"fieldName":"n"}}']) + withCheckLine('$$batch', ['{"$$deleted":true,"_id":"old"}']))
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+        assert.equal(a.warnings[0].filename, testDb)
+        assert.include(a.warnings[0].message, testDb)
+        assert.notInclude(a.warnings[0].message, 'external')
+
+        // Our own saves don't change that
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.deepEqual(await readIdsAsync(), ['a1', 'external', 'é€😀'])
+      })
+
+      it('A save after a compaction which was refused still warns', async function () {
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        await assertRefusedAsync(a.compactDatafileAsync())
+        for (let i = 0; i < 2; i += 1) await a.insertAsync({ _id: `a${i}` })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+      })
+
+      it('After a load, everything works again, and the next change is reported again', async function () {
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        await a.insertAsync({ _id: 'a1' })
+        await a.loadDatabaseAsync()
+        assert.deepEqual(idsOf(a), ['a1', 'external', 'old', 'é€😀'])
+        await a.insertAsync({ _id: 'a2' })
+        await a.compactDatafileAsync()
+        await a.insertAsync({ _id: 'a3' })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+
+        fs.appendFileSync(testDb, '{"_id":"external2"}\n')
+        await a.insertAsync({ _id: 'a4' })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere', 'changed-elsewhere'])
+        assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'a3', 'a4', 'external', 'external2', 'old', 'é€😀'])
+      })
+
+      it('A load which is refused changes nothing about that', async function () {
+        fs.appendFileSync(testDb, 'garbage\n'.repeat(5))
+        await a.insertAsync({ _id: 'a1' })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        await assertRejects(a.loadDatabaseAsync(), /corrupt/)
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(findCopies(testDb), [])
+
+        // As the error says, moving it away keeps what is in memory
+        fs.renameSync(testDb, other)
+        await a.insertAsync({ _id: 'a2' })
+        assert.deepEqual(findCopies(testDb), [])
+        assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'old', 'é€😀'])
+      })
+
+      for (const end of ['{"_id":"exter', '{"_id":"external"}']) {
+        it(`If something else leaves a last line without a line feed, the save starts a new one, after ${end}`, async function () {
+          fs.appendFileSync(testDb, end)
+          const contents = fs.readFileSync(testDb, 'utf8')
+          await a.insertAsync({ _id: 'a1' })
+          await a.insertAsync({ _id: 'a2' })
+          assert.equal(fs.readFileSync(testDb, 'utf8'), `${contents}\n${withCheckLine('$$batch', ['{"_id":"a1"}'])}${withCheckLine('$$batch', ['{"_id":"a2"}'])}`)
+        })
+      }
+
+      it('So is a file of the same size, also if it has the same number on the disk', async function () {
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const changed = contents.replaceAll('old', 'new')
+        for (const act of [() => assertRefusedAsync(a.compactDatafileAsync()), () => a.insertAsync({ _id: 'a1' })]) {
+          fs.writeFileSync(testDb, contents)
+          await a.loadDatabaseAsync()
+          const before = fs.statSync(testDb)
+          const { size } = before
+          const rows = fs.readFileSync(testDb, 'utf8').replaceAll('old', 'new')
+          // Many file systems use the number of a deleted file again at once
+          for (let i = 0, ino = null; i < 10 && ino !== before.ino; i += 1) {
+            fs.writeFileSync(temp, rows)
+            fs.renameSync(temp, testDb)
+            ino = fs.statSync(testDb).ino
+          }
+          assert.equal(fs.statSync(testDb).size, size)
+          await act()
+          assert.include(fs.readFileSync(testDb, 'utf8'), 'new')
+        }
+        assert.notEqual(changed, contents)
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+      })
+
+      it('After something has copied the file, a save only compares its size, but a compaction still notices every change', async function () {
+        fs.copyFileSync(testDb, other)
+        fs.renameSync(other, testDb)
+        await a.insertAsync({ _id: 'a1' })
+        fs.writeFileSync(testDb, fs.readFileSync(testDb, 'utf8').replaceAll('old', 'new'))
+        await a.insertAsync({ _id: 'a2' })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.include(contents, 'new')
+      })
+
+      it('A compaction notices it also if the file system does not know when a file was created', async function () {
+        changeStats(stats => Object.assign(stats, { ino: 1n, birthtimeNs: 0n }))
+        await a.loadDatabaseAsync()
+        fs.writeFileSync(other, fs.readFileSync(testDb, 'utf8').replaceAll('old', 'new'))
+        fs.renameSync(other, testDb)
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.include(fs.readFileSync(testDb, 'utf8'), 'new')
+      })
+
+      it('Automatic compactions are skipped, with the same single warning', async function () {
+        clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+        b = await openAsync()
+        for (const db of [a, b]) db.setAutocompactionInterval(5000)
+        const tick = async () => {
+          clock.tick(5000)
+          for (const db of [a, b]) await db.executor.pushAsync(async () => {})
+        }
+        await tick() // Of b, since a compacts first
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        const contents = fs.readFileSync(testDb, 'utf8')
+        for (let i = 0; i < 3; i += 1) await tick()
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        await a.insertAsync({ _id: 'a1' })
+        for (const db of [a, b]) {
+          db.stopAutocompaction()
+          assert.deepEqual(await typesOf(db), ['changed-elsewhere'])
+        }
+      })
+
+      it('Other failures of an automatic compaction are still reported as such', async function () {
+        clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+        storage.crashSafeWriteFileLinesAsync = async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) }
+        a.setAutocompactionInterval(5000)
+        clock.tick(5000)
+        await a.executor.pushAsync(async () => {})
+        a.stopAutocompaction()
+        assert.deepEqual(await typesOf(a), ['unhandled-error'])
+        assert.equal(a.warnings[0].operation, 'compactDatafile')
+      })
+    })
+
+    describe('The datafile is gone', function () {
+      const ways = { deleted: () => fs.rmSync(testDb), emptied: () => fs.writeFileSync(testDb, '') }
+      for (const [what, remove] of Object.entries(ways)) {
+        it(`If it was ${what}, the next save writes everything again, with a warning, and the file is ours again`, async function () {
+          for (const change of [() => a.insertAsync({ _id: 'a1' }), () => a.compactDatafileAsync(), () => a.ensureIndexAsync({ fieldName: 'n' })]) {
+            a.warnings.length = 0
+            remove()
+            await change()
+            assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+            assert.include(a.warnings[0].message, 'written again')
+            assert.deepEqual(await readIdsAsync(), ['a1', 'old', 'é€😀'])
+            await a.loadDatabaseAsync() // The one before could rewrite it
+            await a.insertAsync({ _id: 'a2' })
+            await a.removeAsync({ _id: 'a2' })
+            await a.compactDatafileAsync()
+            assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+          }
+          assert.deepEqual(Object.keys((await openAsync()).indexes), ['_id', 'n'])
+        })
+      }
+
+      it('If it was changed before that, it is the same', async function () {
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        await a.insertAsync({ _id: 'a1' })
+        fs.renameSync(testDb, other)
+        await a.insertAsync({ _id: 'a2' })
+        await a.compactDatafileAsync()
+        assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'old', 'é€😀'])
+      })
+
+      it('If it can not be written again, the save fails, and the next one tries again', async function () {
+        fs.rmSync(testDb)
+        const failure = new Error('EIO')
+        fs.promises.rename = async () => { throw failure }
+        assert.strictEqual(await a.insertAsync({ _id: 'a1' }).catch(err => err), failure)
+        assert.deepEqual(idsOf(a), ['old', 'é€😀'])
+        assert.isFalse(fs.existsSync(testDb))
+        assert.deepEqual(await typesOf(a), [])
+        fs.promises.rename = rename
+        await a.insertAsync({ _id: 'a2' })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+        assert.deepEqual(await readIdsAsync(), ['a2', 'old', 'é€😀'])
+      })
+
+      it('If something else writes one meanwhile, that is not overwritten', async function () {
+        fs.rmSync(testDb)
+        storage.crashSafeWriteFileLinesAsync = (filename, lines, ...args) => {
+          const write = async function * () {
+            yield * lines
+            fs.writeFileSync(testDb, '{"_id":"external"}\n')
+          }
+          return crashSafeWriteFileLinesAsync(filename, write(), ...args)
+        }
+        await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+        assert.equal(fs.readFileSync(testDb, 'utf8'), '{"_id":"external"}\n')
+        assert.deepEqual(idsOf(a), ['old', 'é€😀'])
+      })
+
+      it('If it disappears during a load, what was read is written again', async function () {
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          fs.rmSync(testDb)
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        b = await openAsync()
+        assert.deepEqual(await typesOf(b), ['changed-elsewhere'])
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.deepEqual(await readIdsAsync(), ['old', 'é€😀'])
+      })
+
+      it('If something else removes all documents during a load, they do not come back', async function () {
+        storage.crashSafeWriteFileLinesAsync = async (...args) => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          fs.writeFileSync(testDb, '')
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        b = await openAsync()
+        assert.deepEqual(idsOf(b), [])
+        assert.equal(fs.readFileSync(testDb, 'utf8'), '')
+        assert.deepEqual(await typesOf(b), [])
+      })
+
+      it('A datastore without anything in it may lose its file', async function () {
+        fs.writeFileSync(testDb, '')
+        b = await openAsync()
+        fs.rmSync(testDb)
+        await b.insertAsync({ _id: 'b1' })
+        await b.insertAsync({ _id: 'b2' })
+        await b.compactDatafileAsync()
+        assert.deepEqual(await typesOf(b), [])
+        assert.deepEqual(await readIdsAsync(), ['b1', 'b2'])
+      })
+    })
+
+    describe('While something rewrites it', function () {
+      // Something else saves a document each time when a rewrite starts, or when it has written everything and is about to replace the file
+      const changeDuringRewrites = (nbChanges, when) => {
+        const rewrites = { count: 0 }
+        storage.crashSafeWriteFileLinesAsync = (filename, lines, ...args) => {
+          rewrites.count += 1
+          const change = () => { if (rewrites.count <= nbChanges) fs.appendFileSync(testDb, `{"_id":"external${rewrites.count}"}\n`) }
+          if (when === 'before') change()
+          const write = async function * () {
+            yield * lines
+            if (when === 'after') change()
+          }
+          return crashSafeWriteFileLinesAsync(filename, write(), ...args)
+        }
+        return rewrites
+      }
+
+      for (const when of ['before', 'after']) {
+        it(`A load reads the file again if it was changed since, up to 5 times, ${when} writing the new one`, async function () {
+          const rewrites = changeDuringRewrites(5, when)
+          b = await openAsync()
+          assert.equal(rewrites.count, 6)
+          const expected = ['external1', 'external2', 'external3', 'external4', 'external5', 'old', 'é€😀']
+          assert.deepEqual(idsOf(b), expected)
+          await b.compactDatafileAsync()
+          assert.deepEqual(await typesOf(b), [])
+          assert.deepEqual(await readIdsAsync(), expected)
+        })
+
+        it(`If it changes all the time, the load fails, and nothing is lost, ${when} writing the new one`, async function () {
+          const rewrites = changeDuringRewrites(Infinity, when)
+          const db = new Datastore({ filename: testDb })
+          let isInserted = false
+          const insertion = db.insertAsync({ _id: 'later' }).then(() => { isInserted = true })
+          await assertRefusedAsync(db.loadDatabaseAsync())
+          assert.equal(rewrites.count, 6)
+          assert.isFalse(fs.existsSync(temp))
+          await wait(5)
+          assert.isFalse(isInserted)
+
+          // Loading again: memory is what was read last
+          await assertRefusedAsync(a.loadDatabaseAsync())
+          assert.include(idsOf(a), 'external11')
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          await db.loadDatabaseAsync()
+          await insertion
+          assert.lengthOf(await readIdsAsync(), 2 + 12 + 1)
+        })
+      }
+
+      it('A compaction is refused if the file changes while it runs', async function () {
+        changeDuringRewrites(1, 'after')
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.isFalse(fs.existsSync(temp))
+        assert.deepEqual(await readIdsAsync(), ['external1', 'old', 'é€😀'])
+      })
+
+      it('Nothing of a reading counts once the file is read again', async function () {
+        const at = JSON.stringify({ $$indexCreated: { fieldName: 'n', unique: true, expireAfterSeconds: 5 } }) + '\n'
+        fs.appendFileSync(testDb, at)
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          fs.appendFileSync(testDb, '{"$$indexRemoved":"n"}\n{"_id":"1","n":1}\n{"_id":"2","n":1}\n')
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        b = await openAsync()
+        assert.deepEqual([Object.keys(b.indexes), Object.keys(b.ttlIndexes)], [['_id'], []])
+        assert.deepEqual(await readIdsAsync(), ['1', '2', 'old', 'é€😀'])
+      })
+
+      it('If the file which is read again is refused, everything is as before the load', async function () {
+        await a.ensureIndexAsync({ fieldName: 'n', unique: true })
+        fs.appendFileSync(testDb, '{"_id":"external","n":0}\n')
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          fs.appendFileSync(testDb, '{"_id":"1","n":1}\n{"_id":"2","n":1}\n')
+          return crashSafeWriteFileLinesAsync(...args)
+        }
+        const err = await a.loadDatabaseAsync().catch(err => err)
+        assert.equal(err.errorType, 'uniqueViolated')
+        assert.deepEqual(idsOf(a), ['old', 'é€😀'])
+        await assertRefusedAsync(a.compactDatafileAsync())
+        await a.insertAsync({ _id: 'a1', n: 3 })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+      })
+
+      const garbage = 'x'.repeat(8) + '\n'
+      for (const [what, contents] of [['another size', 'x\n'], ['the same size', garbage]]) {
+        it(`The file of another rewrite never becomes the datafile, with ${what}`, async function () {
+          fs.writeFileSync(testDb, 'before\n')
+          const lines = async function * () {
+            yield '1234'
+            // Another program uses the same name meanwhile
+            fs.rmSync(temp)
+            fs.writeFileSync(temp, contents)
+            yield '567'
+          }
+          assert.equal((await storage.crashSafeWriteFileLinesAsync(testDb, lines(), {}, async () => true).catch(err => err)).errorType, 'datafileChanged')
+          assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
+          assert.equal(fs.readFileSync(temp, 'utf8'), contents) // That program still needs it
+        })
+      }
+
+      it('The same if there is nothing to write, or if the file is gone', async function () {
+        for (const [pieces, change] of [
+          [[], () => fs.writeFileSync(temp, 'x')],
+          [[], () => fs.rmSync(temp)],
+          [['a'], () => fs.rmSync(temp)]
+        ]) {
+          fs.writeFileSync(testDb, 'before\n')
+          const lines = async function * () {
+            yield * pieces
+            change()
+          }
+          assert.equal((await storage.crashSafeWriteFileLinesAsync(testDb, lines(), {}).catch(err => err)).errorType, 'datafileChanged')
+          assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
+          fs.rmSync(temp, { force: true })
+        }
+      })
+
+      it('Two loads with slow hooks at the same time never cut the datafile', async function () {
+        const docs = Array.from({ length: 2500 }, (_, i) => ({ _id: `k${i}` }))
+        await a.insertAsync(docs)
+        const hooks = { testSerializationHooks: false, beforeDeserialization: line => line }
+        // The second one starts when the first one has written a part, and has only written a part itself when the first one has
+        // noticed that and waits for it
+        const events = {}
+        const reached = Object.fromEntries(['firstHasPart', 'secondHasPart', 'firstWaits'].map(name => [name, new Promise(resolve => { events[name] = resolve })]))
+        let rewrites = 0
+        storage.crashSafeWriteFileLinesAsync = (...args) => {
+          rewrites += 1
+          return crashSafeWriteFileLinesAsync(...args).catch(err => {
+            storage.existsAsync = async filename => {
+              events.firstWaits()
+              return existsAsync(filename)
+            }
+            throw err
+          })
+        }
+        const pauseAt = (n, event, next) => {
+          let count = 0
+          return async line => {
+            count += 1
+            if (count === n) {
+              events[event]()
+              await reached[next]
+            }
+            return line
+          }
+        }
+        const first = openAsync({ ...hooks, afterSerialization: pauseAt(2000, 'firstHasPart', 'secondHasPart') })
+        await reached.firstHasPart
+        const second = openAsync({ ...hooks, afterSerialization: pauseAt(1500, 'secondHasPart', 'firstWaits') })
+        for (const db of await Promise.all([first, second])) assert.lengthOf(db.getAllData(), 2502)
+        assert.equal(rewrites, 3) // With hooks, each load ends with one
+        assert.lengthOf(await readIdsAsync(), 2502)
+      })
+
+      it('A load does not wait forever for another program, which can have crashed', async function () {
+        let now = Date.now()
+        clock = { restore: () => { Date.now = originalNow } }
+        const originalNow = Date.now
+        Date.now = () => now
+        let looks = 0
+        storage.crashSafeWriteFileLinesAsync = (filename, lines, ...args) => {
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          const write = async function * () {
+            yield * lines
+            fs.rmSync(temp)
+            fs.writeFileSync(temp, '{"_id":"unfin')
+            storage.existsAsync = async filename => {
+              if (filename === temp) {
+                looks += 1
+                if (looks === 3) now += 5000
+              }
+              return existsAsync(filename)
+            }
+          }
+          return crashSafeWriteFileLinesAsync(filename, write(), ...args)
+        }
+        b = await openAsync()
+        assert.isAtLeast(looks, 3)
+        assert.deepEqual(idsOf(b), ['old', 'é€😀'])
+        assert.isFalse(fs.existsSync(temp))
+      })
+
+      it('crashSafeWriteFileLinesAsync asks before it starts and before it replaces the file', async function () {
+        for (const nbAnswers of [0, 1]) {
+          fs.writeFileSync(testDb, 'before\n')
+          const calls = []
+          const isOursAsync = async () => {
+            calls.push(fs.existsSync(temp) ? fs.readFileSync(temp, 'utf8') : null)
+            return calls.length <= nbAnswers
+          }
+          const err = await storage.crashSafeWriteFileLinesAsync(testDb, ['a'], {}, isOursAsync).catch(err => err)
+          assert.equal(err.errorType, 'datafileChanged')
+          assert.deepEqual(calls, [null, 'a\n'].slice(0, nbAnswers + 1))
+          assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
+          assert.isFalse(fs.existsSync(temp))
+        }
+        await storage.crashSafeWriteFileLinesAsync(testDb, ['a'], {}, async () => true)
+        assert.equal(fs.readFileSync(testDb, 'utf8'), 'a\n')
+      })
+    })
+
+    describe('If a save has to rewrite it', function () {
+      const damaged = withCheckLine('$$block', ['{"_id":"k1"}', '{"_id":"k2"}']).replace('k2', 'k3')
+      const failCopying = () => { storage.copyFileAsync = async () => { throw new Error('ENOSPC') } }
+
+      it('It fails as long as the file is not ours, and a load makes everything right again', async function () {
+        fs.writeFileSync(testDb, damaged)
+        failCopying()
+        a = await openAsync()
+        storage.copyFileAsync = copyFileAsync
+        b = await openAsync() // Repairs it
+        await b.insertAsync({ _id: 'b1' })
+        const contents = fs.readFileSync(testDb, 'utf8')
+        const copies = findCopies(testDb)
+        assert.lengthOf(copies, 1)
+        for (let i = 0; i < 2; i += 1) await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.deepEqual(idsOf(a), ['k1', 'k3'])
+        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        assert.deepEqual(findCopies(testDb), copies) // Nothing is wrong with the file now
+
+        await a.loadDatabaseAsync()
+        await a.insertAsync({ _id: 'a1' })
+        assert.deepEqual(await readIdsAsync(), ['a1', 'b1', 'k1', 'k3'])
+        assert.deepEqual(await typesOf(a), ['damaged'])
+      })
+
+      it('The same after a load which could not save an index', async function () {
+        await a.ensureIndexAsync({ fieldName: 'n' })
+        fs.writeFileSync(testDb, '{"_id":"1"}\n{"_id":"1"}\n')
+        storage.crashSafeWriteFileLinesAsync = async () => { throw new Error('EIO') }
+        await assertRejects(a.loadDatabaseAsync(), 'EIO')
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+        await a.loadDatabaseAsync()
+        await a.insertAsync({ _id: 'a1' })
+        assert.deepEqual(await readIdsAsync(), ['1', 'a1', 'external'])
+      })
+
+      const failAppend = nbBytes => {
+        fs.promises.appendFile = async (filename, data) => {
+          fs.promises.appendFile = appendFile
+          fs.appendFileSync(filename, data.slice(0, nbBytes))
+          throw new Error('EIO')
+        }
+        fs.promises.truncate = async () => {
+          fs.promises.truncate = truncate
+          throw new Error('EIO')
+        }
+      }
+      const failed = withCheckLine('$$batch', ['{"_id":"failed€"}'])
+
+      it('What is left of our own save which has failed is not a change', async function () {
+        for (let nbBytes = 0; nbBytes <= Buffer.byteLength(failed); nbBytes += 1) { // Also within a character
+          failAppend(nbBytes)
+          await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+          await a.insertAsync({ _id: 'a1' })
+          await a.removeAsync({ _id: 'a1' })
+        }
+        assert.deepEqual(await typesOf(a), [])
+        assert.deepEqual(await readIdsAsync(), ['old', 'é€😀'])
+      })
+
+      it('But the same save of something else is one, if it was there before', async function () {
+        b = await openAsync()
+        await a.loadDatabaseAsync()
+        await b.insertAsync({ _id: 'failed€' })
+        failAppend(0)
+        await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+        await assertRefusedAsync(a.compactDatafileAsync())
+        assert.deepEqual(await readIdsAsync(), ['failed€', 'old', 'é€😀'])
+      })
+
+      it('But what something else has written after that is one, however long it is', async function () {
+        for (const nbBytes of [0, 10, Buffer.byteLength(failed)]) {
+          failAppend(nbBytes)
+          await assertRejects(a.insertAsync({ _id: 'failed€' }), 'EIO')
+          fs.appendFileSync(testDb, '\n{"_id":"b"}\n')
+          const contents = fs.readFileSync(testDb, 'utf8')
+          await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          fs.writeFileSync(testDb, '{"_id":"1"}\n')
+          await a.loadDatabaseAsync()
+        }
+      })
+    })
+
+    describe('Copies of a damaged datafile', function () {
+      const damaged = withCheckLine('$$block', ['{"_id":"k1"}', '{"_id":"k2"}']).replace('k2', 'k3')
+
+      it('If something else repairs the file between the copy and the rewrite, the copy stays, and a warning has its name', async function () {
+        fs.writeFileSync(testDb, damaged)
+        storage.copyFileAsync = async (...args) => {
+          await copyFileAsync(...args)
+          fs.writeFileSync(other, withCheckLine('$$block', ['{"_id":"k1"}', '{"_id":"k4"}']))
+          fs.renameSync(other, testDb)
+        }
+        b = await openAsync()
+        const copies = findCopies(testDb)
+        assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [damaged])
+        assert.deepEqual(idsOf(b), ['k1', 'k4'])
+        assert.deepEqual(await typesOf(b), ['damaged'])
+        assert.equal(b.warnings[0].copy, copies[0])
+        storage.copyFileAsync = copyFileAsync
+        await b.insertAsync({ _id: 'b1' })
+        await b.compactDatafileAsync()
+        assert.deepEqual(findCopies(testDb), copies)
+      })
+
+      it('If the rewrite fails for another reason, the copy also stays if it is the only one which still has the original', async function () {
+        await a.compactDatafileAsync()
+        const original = fs.readFileSync(testDb, 'utf8').replaceAll('old', 'bad')
+        fs.writeFileSync(testDb, original) // As if the disk had damaged it: it still is the same file, with the same size, so a compacts it
+        storage.copyFileAsync = async (...args) => {
+          Object.assign(storage, { copyFileAsync })
+          await copyFileAsync(...args)
+          await a.compactDatafileAsync()
+          storage.crashSafeWriteFileLinesAsync = async () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }) }
+        }
+        b = await openAsync()
+        const copies = findCopies(testDb)
+        assert.deepEqual(copies.map(copy => fs.readFileSync(copy, 'utf8')), [original])
+        assert.deepEqual(await typesOf(b), ['damaged'])
+        assert.equal(b.warnings[0].copy, copies[0])
+        assert.include(b.warnings[0].message, copies[0])
+        assert.notInclude(b.warnings[0].message, 'nothing in it was changed')
+
+        storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        await assertRefusedAsync(b.insertAsync({ _id: 'b1' }))
+        await b.loadDatabaseAsync()
+        assert.deepEqual(idsOf(b), ['old', 'é€😀'])
+        assert.deepEqual(findCopies(testDb), copies)
+      })
+
+      it('If it was repaired before the copy, none is made', async function () {
+        fs.writeFileSync(testDb, damaged)
+        const { _replaceContents } = Datastore.prototype
+        Datastore.prototype._replaceContents = function (...args) {
+          Datastore.prototype._replaceContents = _replaceContents
+          fs.writeFileSync(testDb, withCheckLine('$$block', ['{"_id":"k1"}']))
+          return _replaceContents.apply(this, args)
+        }
+        b = await openAsync()
+        assert.deepEqual(findCopies(testDb), [])
+        assert.deepEqual(idsOf(b), ['k1'])
+        assert.deepEqual(await typesOf(b), [])
+      })
+    })
+
+    describe('Nothing is reported', function () {
+      const base64 = {
+        afterSerialization: line => Buffer.from(line).toString('base64'),
+        beforeDeserialization: line => Buffer.from(line, 'base64').toString()
+      }
+      const replaceByCopy = () => {
+        fs.copyFileSync(testDb, other)
+        fs.renameSync(other, testDb)
+      }
+      const changeNumbers = () => {
+        let n = 0n
+        changeStats(stats => {
+          n += 1n
+          stats.ino = n
+        })
+      }
+      const failOnce = (method, before = async () => {}) => {
+        const original = fs.promises[method]
+        fs.promises[method] = async (...args) => {
+          fs.promises[method] = original
+          await before(...args)
+          throw new Error('EIO')
+        }
+      }
+
+      const cases = {
+        'if nothing else happens': () => {},
+        // A backup which is put back, or a program which synchronizes the folder
+        'if a copy of the same contents takes its place': replaceByCopy,
+        'if the same contents are written over it': () => {
+          fs.copyFileSync(testDb, other)
+          fs.copyFileSync(other, testDb)
+        },
+        'if its times and its permissions change': () => {
+          fs.utimesSync(testDb, 1, 1)
+          fs.chmodSync(testDb, 0o600)
+        },
+        'if it has a hard link': () => fs.linkSync(testDb, other),
+        'if it gets another number each time, as on some file systems': changeNumbers,
+        'if the file system does not know when it was created': () => changeStats(stats => { stats.birthtimeNs = 0n }),
+        'if it has to be read again and again for that': async db => {
+          for (let i = 0; i < 3; i += 1) {
+            replaceByCopy()
+            await db.insertAsync({ _id: 'more', i })
+            replaceByCopy()
+            await db.removeAsync({ _id: 'more' })
+          }
+        },
+        'if it is loaded again': db => db.loadDatabaseAsync(),
+        'if it is compacted': db => db.compactDatafileAsync(),
+        'if another datastore only opens it once it is compact': async (db, options) => {
+          await db.compactDatafileAsync()
+          await openAsync(options)
+        },
+        'if an index is created': async db => {
+          await db.ensureIndexAsync({ fieldName: 'ä', unique: true, sparse: true })
+          await db.removeIndexAsync('ä')
+        },
+        'if a search removes an expired document': async db => {
+          await db.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 1 })
+          await db.insertAsync({ _id: 'expired', at: new Date(0) })
+          assert.lengthOf(await db.findAsync({}), 2)
+        },
+        'if the datastore is dropped and loaded again': async db => {
+          const docs = db.getAllData()
+          await db.dropDatabaseAsync()
+          await db.loadDatabaseAsync()
+          await db.insertAsync(docs)
+        },
+        'if everything is removed': async db => {
+          const docs = db.getAllData()
+          await db.removeAsync({}, { multi: true })
+          await db.compactDatafileAsync()
+          assert.equal(fs.statSync(testDb).size, 0)
+          await db.compactDatafileAsync()
+          await db.insertAsync(docs)
+        },
+        'if a save has failed': async db => {
+          failOnce('appendFile', (filename, data) => appendFile(filename, data.slice(0, 20)))
+          await assertRejects(db.insertAsync({ _id: 'failed' }), 'EIO')
+        },
+        'if a save which has failed could not be cut off': async db => {
+          failOnce('appendFile', (filename, data) => appendFile(filename, data.slice(0, 20)))
+          failOnce('truncate')
+          await assertRejects(db.insertAsync({ _id: 'failed' }), 'EIO')
+        },
+        'if a compaction has failed': async db => {
+          failOnce('rename')
+          await assertRejects(db.compactDatafileAsync(), 'EIO')
+        },
+        'if only flushing the folder fails after a compaction': async db => {
+          fs.promises.rename = async (...args) => {
+            fs.promises.rename = rename
+            await rename(...args)
+            failOnce('open')
+          }
+          await assertRejects(db.compactDatafileAsync(), 'EIO')
+        },
+        'if a load can not rewrite it': async db => {
+          failOnce('rename')
+          const length = db.persistence._hasHooks ? undefined : 'EIO' // It was compacted right before this
+          await db.insertAsync({ _id: 'more' })
+          await db.removeAsync({ _id: 'more' })
+          await assertRejects(db.loadDatabaseAsync(), length ?? 'EIO')
+        },
+        'if it can not be read': async db => {
+          fs.createReadStream = () => {
+            fs.createReadStream = createReadStream
+            return new Readable({ read () { this.destroy(new Error('EIO')) } })
+          }
+          await assertRejects(db.loadDatabaseAsync(), 'EIO')
+        }
+      }
+      for (const [name, options] of [['', {}], [' with hooks', base64], [' with a fileMode', { modes: { fileMode: 0o600 } }]]) {
+        for (const [when, act] of Object.entries(cases)) {
+          it(`${when},${name} saves and compactions work as always`, async function () {
+            fs.rmSync(testDb)
+            const db = await openAsync(options)
+            await db.insertAsync([{ _id: 'é€😀' }, { _id: 'old' }])
+            await act(db, options)
+            await db.insertAsync({ _id: 'ä', text: '漢字'.repeat(10) })
+            await db.compactDatafileAsync()
+            await db.updateAsync({ _id: 'ä' }, { $set: { n: 1 } })
+            await db.loadDatabaseAsync()
+            await db.compactDatafileAsync()
+            assert.deepEqual(await typesOf(db), [])
+            assert.deepEqual(await readIdsAsync(options), ['old', 'ä', 'é€😀'])
+          })
+        }
+      }
+
+      it('if a datafile of someone else has zero bytes or characters which are not valid, and can not be repaired', async function () {
+        fs.writeFileSync(testDb, Buffer.concat([Buffer.from('\uFEFF{"_id":"1"}\n{"_id":"2","t":"'), Buffer.from([0xFF, 0xC3]), Buffer.from('"}\n{"_id":'), Buffer.from([0xE2, 0x82])]))
+        storage.copyFileAsync = async () => { throw new Error('ENOSPC') }
+        const db = await openAsync()
+        storage.copyFileAsync = copyFileAsync
+        replaceByCopy() // So the contents are compared
+        await db.insertAsync({ _id: '3' })
+        await db.compactDatafileAsync()
+        assert.deepEqual(await typesOf(db), ['incomplete-save'])
+        assert.deepEqual(await readIdsAsync(), ['1', '2', '3'])
+      })
+
+      it('And only a file which has taken its place is read for that, once', async function () {
+        let nbReads = 0
+        fs.createReadStream = (...args) => {
+          nbReads += 1
+          return createReadStream(...args)
+        }
+        const saveAsync = async () => {
+          for (let i = 0; i < 3; i += 1) await a.updateAsync({ _id: 'old' }, { $inc: { n: 1 } })
+        }
+        await saveAsync()
+        await a.compactDatafileAsync()
+        await saveAsync()
+        await a.compactDatafileAsync()
+        assert.equal(nbReads, 0)
+        replaceByCopy()
+        await saveAsync()
+        assert.equal(nbReads, 1)
+      })
+    })
+
+    describe('What storage tells about a file', function () {
+      it('getStateAsync gives its size in bytes, and a number which stays the same as long as it is the same file', async function () {
+        fs.writeFileSync(testDb, '€\n')
+        const state = await storage.getStateAsync(testDb)
+        assert.equal(state.size, 4)
+        assert.isString(state.id)
+        fs.appendFileSync(testDb, '€\n')
+        fs.utimesSync(testDb, 1, 1)
+        assert.deepEqual(await storage.getStateAsync(testDb), { size: 8, id: state.id })
+        fs.copyFileSync(testDb, other)
+        assert.notEqual((await storage.getStateAsync(other)).id, state.id)
+      })
+
+      it('getStateAsync gives null if it is missing or empty, and other errors are reported', async function () {
+        fs.writeFileSync(other, '')
+        for (const name of [other, 'workspace/missing', 'workspace/missing/file', `${other}/file`]) assert.isNull(await storage.getStateAsync(name))
+        fs.promises.open = async () => { throw new Error('EIO') }
+        await assertRejects(storage.getStateAsync(testDb), 'EIO')
+      })
+
+      it('appendFileAsync says what the file is after it, and whether it was as expected before', async function () {
+        fs.writeFileSync(other, '€\n')
+        const { id } = await storage.getStateAsync(other)
+        const expected = { size: 4, id, crc: zlib.crc32('€\n') }
+        const first = await storage.appendFileAsync(other, 'ä\n', { expected })
+        assert.deepEqual(first, { size: 7, id, crc: zlib.crc32('€\nä\n'), isChanged: false, isGone: false })
+        assert.deepEqual(await storage.appendFileAsync(other, 'b\n', { expected: first }), { size: 9, id, crc: zlib.crc32('€\nä\nb\n'), isChanged: false, isGone: false })
+        const { isChanged, size } = await storage.appendFileAsync(other, 'c\n', { expected: first })
+        assert.deepEqual([isChanged, size], [true, 11])
+        fs.rmSync(other)
+        const { isChanged: isChangedToo, isGone } = await storage.appendFileAsync(other, 'd\n', { expected: first })
+        assert.deepEqual([isChangedToo, isGone, fs.existsSync(other)], [true, true, false])
+      })
+    })
+  }) // ==== End of 'Something else changes the datafile' ====
 
   describe('Indexes changed around loading', function () {
     const { appendFileAsync, crashSafeWriteFileLinesAsync, readFileStream, unlinkAsync } = storage
@@ -4720,8 +5599,8 @@ describe('Persistence', function () {
           const db = open()
           if (isRequested) await db.ensureIndexAsync({ fieldName: 'at', unique: true, sparse: true })
           storage.crashSafeWriteFileLinesAsync = async (...args) => {
-            await crashSafeWriteFileLinesAsync(...args)
-            throw Object.assign(new Error('last flush'), { datafileReplaced: true })
+            const datafileReplaced = await crashSafeWriteFileLinesAsync(...args)
+            throw Object.assign(new Error('last flush'), { datafileReplaced })
           }
           await assertRejects(db.loadDatabaseAsync(), 'last flush')
           storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync

@@ -1047,7 +1047,7 @@ describe('Database', function () {
       const failAppends = (...fails) => {
         storage.appendFileAsync = async (...args) => {
           if (fails.shift()) throw diskFull
-          await appendFileAsync(...args)
+          return appendFileAsync(...args)
         }
       }
       const outcome = promise => promise.then(() => null, e => e.errorType || e)
@@ -1179,6 +1179,7 @@ describe('Database', function () {
           assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
           assert.equal(fs.readFileSync(testDb, 'utf8').split('"b"').length - 1, 1)
           await checkReloaded()
+          await d.loadDatabaseAsync() // The other datastore has compacted the file
           await d.removeIndexAsync('b')
           await d.compactDatafileAsync()
         }
@@ -1190,7 +1191,7 @@ describe('Database', function () {
           storage.appendFileAsync = async (...args) => {
             second = outcome(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }))
             failAppends(fails)
-            await appendFileAsync(...args)
+            return appendFileAsync(...args)
           }
           await d.ensureIndexAsync({ fieldName: 'b' })
           assert.strictEqual(await second, fails ? diskFull : null)
@@ -1205,7 +1206,7 @@ describe('Database', function () {
         storage.appendFileAsync = async (...args) => {
           others = outcomes(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.ensureIndexAsync({ fieldName: 'b' }))
           failAppends(true)
-          await appendFileAsync(...args)
+          return appendFileAsync(...args)
         }
         await d.ensureIndexAsync({ fieldName: 'b' })
         assert.deepEqual(await others, [diskFull, null])
@@ -1244,7 +1245,7 @@ describe('Database', function () {
           let changes
           fs.promises.open = async (filename, ...args) => {
             // The new content has been written, and doesn't replace the datafile yet
-            if (filename === testDb + '~') {
+            if (filename === testDb + '~' && !changes && fs.existsSync(filename)) {
               changes = outcomes(
                 d.removeIndexAsync('a'),
                 d.insertAsync({ _id: '3', a: 1 }),

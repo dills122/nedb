@@ -392,7 +392,7 @@ db.removeIndex('somefield', (err: Error | null) => {
 })
 
 db.on('warning', warning => {
-  warning.type // $ExpectType "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged"
+  warning.type // $ExpectType "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged" | "changed-elsewhere"
   warning.message // $ExpectType string
   warning.filename // $ExpectType string | null
   warning.operation // $ExpectType string | undefined

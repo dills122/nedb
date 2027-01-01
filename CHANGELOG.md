@@ -44,6 +44,18 @@
   `fileMode`, loading always rewrites it, as before. If your backups are hard links to the datafile, copy it instead now, since your next
   saves change the same file.
 
+- NeDB notices if something else changes the datafile, such as another program, or a second datastore with the same `filename`. Before,
+  the next compaction or load of one program deleted what the other one had saved, without a word. See the new section
+  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile):
+  - A save is still added to the file, with the new warning `changed-elsewhere`, once until you load again. `compactDatafile` fails with
+    the `errorType` `datafileChanged`, and automatic compactions are skipped, with the same warning.
+  - If the datafile was deleted or emptied while your program was running, the next save writes all documents from memory again, with
+    this warning. Before, the file only had what was saved after that.
+  - In browsers, `compactDatafile` also fails once another tab has changed something. Before, it deleted that. Saves of other tabs are
+    normal there and give no warning.
+  - A load which finds that the file has changed before it could rewrite it reads it again. Two programs which load the same file at
+    the same time could cut it before, or fail with `ENOENT`.
+
 ### Fixed
 
 - If a save fails and what was written of it can't be cut off again, the next save rewrites the datafile. Before, the save which had
