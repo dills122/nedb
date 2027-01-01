@@ -2286,14 +2286,14 @@ describe('Persistence', function () {
       })
     })
 
-    it('After a load which could not rewrite the datafile, ensureIndex saves an expiry if the datafile has none', async function () {
+    it('ensureIndex saves the expiry if the datafile has another one or none, and the load could not rewrite it', async function () {
       await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
-      for (const [inFile, expected] of [[undefined, 3600], [7200, 7200]]) {
-        fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'at', expireAfterSeconds: inFile } }) + '\n')
+      for (const expireAfterSeconds of [undefined, 7200]) {
+        fs.writeFileSync(testDb, model.serialize({ $$indexCreated: { fieldName: 'at', expireAfterSeconds } }) + '\n')
         failRewrite()
         await assertRejects(d.loadDatabaseAsync(), /EIO/)
         await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
-        for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: expected })
+        for (const db of [d, await load()]) assert.deepEqual(db.ttlIndexes, { at: 3600 })
       }
       const contents = fs.readFileSync(testDb, 'utf8')
       await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
@@ -2355,20 +2355,24 @@ describe('Persistence', function () {
       assert.deepEqual(stateOf(await load()), stateOf(d))
     })
 
-    it('An index which only memory has is kept with its options when loading again, and all others come from the datafile', async function () {
+    it('Loading again keeps an index which only memory has, and every expiry, and takes the rest from the datafile', async function () {
       const a = { fieldName: 'a', unique: true, sparse: true, expireAfterSeconds: 3600 }
       await d.ensureIndexAsync(a)
       await d.ensureIndexAsync({ fieldName: 'b', unique: true, expireAfterSeconds: 3600 })
-      await d.ensureIndexAsync({ fieldName: 'c' })
+      await d.ensureIndexAsync({ fieldName: 'c', expireAfterSeconds: 3600 })
       await d.removeIndexAsync('c')
-      fs.writeFileSync(testDb, '{"_id":"1","a":1,"b":1}\n{"$$indexCreated":{"fieldName":"b"}}\n{"$$indexCreated":{"fieldName":"c"}}\n')
+      fs.writeFileSync(testDb, [
+        '{"_id":"1","a":1,"b":1}',
+        '{"$$indexCreated":{"fieldName":"b"}}', // @seald-io/nedb leaves out the expiry like this
+        '{"$$indexCreated":{"fieldName":"c","expireAfterSeconds":7200}}'
+      ].join('\n') + '\n')
       await d.loadDatabaseAsync()
       for (const db of [d, await load()]) {
         assert.sameDeepMembers(stateOf(db).indexes, [
           [{ fieldName: '_id', unique: true, sparse: false }, 1],
           [a, 1],
-          [{ fieldName: 'b', unique: false, sparse: false }, 1],
-          [{ fieldName: 'c', unique: false, sparse: false }, 1]
+          [{ fieldName: 'b', unique: false, sparse: false, expireAfterSeconds: 3600 }, 1],
+          [{ fieldName: 'c', unique: false, sparse: false, expireAfterSeconds: 7200 }, 1]
         ])
         await assertRejects(db.insertAsync({ _id: '2', a: 1 }), /unique/)
       }
@@ -2394,9 +2398,9 @@ describe('Persistence', function () {
         assert.deepEqual(reloaded.indexes.a && reloaded._getIndexOptions('a'), savedOptions)
 
         // Then the options of the datafile count again
-        fs.writeFileSync(testDb, '{"_id":"1"}\n{"$$indexCreated":{"fieldName":"a","sparse":true}}\n')
+        fs.writeFileSync(testDb, '{"_id":"1"}\n{"$$indexCreated":{"fieldName":"a","sparse":true,"expireAfterSeconds":3600}}\n')
         await d.loadDatabaseAsync()
-        assert.deepEqual(d._getIndexOptions('a'), { fieldName: 'a', unique: false, sparse: true })
+        assert.deepEqual(d._getIndexOptions('a'), { fieldName: 'a', unique: false, sparse: true, expireAfterSeconds: 3600 })
         await d.removeIndexAsync('a')
       }
     })

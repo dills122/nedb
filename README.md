@@ -743,14 +743,15 @@ Good to know:
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
   remove it and create it again.
-- **Indexes change in the order of your calls,** also if you don't wait for them. So
-  a new `unique` index never refuses an insert which you called before it. But if
-  the documents violate the index, creating it fails.
-- **You can create and remove indexes before loading.** Loading then saves the
-  changes. If the datafile already has the index, your options replace all of its
-  options. If the documents violate a new unique index, loading fails, and the
-  datafile stays as it is. Only a `sparse` one can be left out instead, with a
-  [warning](#warnings).
+- **After loading, indexes change in the order of your calls,** also if you don't
+  wait for them. So a new `unique` index never refuses an insert which you called
+  before it. But if the documents violate the index, creating it fails.
+- **You can create and remove indexes before loading.** They change right away, but
+  inserts wait for the load. So a new `unique` index can refuse an insert which you
+  called before it, also with `autoload`. Loading then saves the changes. If the
+  datafile already has the index, your options replace all of its options. If the
+  documents violate a new unique index, loading fails, and the datafile stays as it
+  is. Only a `sparse` one can be left out instead, with a [warning](#warnings).
 
 #### Documents which expire
 
@@ -901,9 +902,9 @@ to matter to you. If you use an older version, also see
 - **`ensureIndex` and `removeIndex` don't write anything before you load.** Loading
   saves the changes.
 - **They never call back before they return.** Before, they sometimes did.
-- **They take effect in the order of your calls.** Before, they changed the index
-  right away. So a removed index can still refuse an insert which you called right
-  before `removeIndex`, without waiting for it.
+- **After loading, they take effect in the order of your calls.** Before, they
+  changed the index right away. So a removed index can still refuse an insert which
+  you called right before `removeIndex`, without waiting for it.
 
 #### Documents
 

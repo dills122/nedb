@@ -148,11 +148,22 @@ describe('Random programs', function () {
     const program = Array.from({ length: 5 + random(25) }, () => random(40) === 0 ? drop : oneOf(frequent))
     if (random(4) > 0) program.unshift(load)
 
+    const unanswered = new Map() // For each call, whether it waits for a load
     const call = operation => {
       nbCalls += 1
+      const number = nbCalls
+      const isReady = d.executor.ready
+      if (operation === drop) {
+        // It forgets the calls which wait for a load
+        for (const [other, waitsForLoad] of unanswered) {
+          if (isReady) unanswered.set(other, false)
+          else if (waitsForLoad) unanswered.delete(other)
+        }
+      }
+      unanswered.set(number, !isReady && [insert, update, remove, compact].includes(operation))
       operation().catch(err => {
         if (err.code !== 'EIO' && err.errorType !== 'uniqueViolated') problems.push(err)
-      })
+      }).finally(() => unanswered.delete(number))
     }
     // All that can run before this has ended then. What waits for a load can't
     const waitAsync = () => d.executor.pushAsync(async () => {}, true)
@@ -164,7 +175,8 @@ describe('Random programs', function () {
       while (program.length > 0 && random(3) === 0) call(program.shift())
     })
 
-    // Something else puts an older copy of the datafile back. Loading it again keeps the indexes which it doesn't have
+    // Something else puts an older copy of the datafile back. Loading it again keeps the expiries, and the indexes which it doesn't
+    // have
     let older = null
     const replaceDatafileAsync = async () => {
       const contents = fs.readFileSync(testDb)
@@ -175,6 +187,7 @@ describe('Random programs', function () {
       const before = stateOf(d)
       fs.writeFileSync(testDb, older.contents)
       const expected = new Map([...before.indexes, ...stateOf(await loadCopyAsync()).indexes].map(([options]) => [options.fieldName, options]))
+      for (const [fieldName, expireAfterSeconds] of Object.entries(d.ttlIndexes)) Object.assign(expected.get(fieldName), { expireAfterSeconds })
       const err = await d.loadDatabaseAsync().then(() => null, err => err)
       if (err) {
         assert.equal(err.errorType, 'uniqueViolated')
@@ -212,7 +225,9 @@ describe('Random programs', function () {
       await waitAsync()
     }
 
+    await new Promise(resolve => setImmediate(resolve)) // The last callers still have to hear of their result
     if (problems.length > 0) throw problems[0]
+    assert.deepEqual([...unanswered.keys()], [], 'calls without an answer')
     const second = await loadCopyAsync()
     assert.deepEqual(stateOf(second), stateOf(d))
     assert.deepEqual(stateOf(second).docs, [...docs.values()].sort(byId))
