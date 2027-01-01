@@ -34,9 +34,19 @@
   which are missing are noticed, too. If the datafile is damaged and a unique index refuses its documents, the error says both.
 - With `corruptAlertThreshold: 0`, loading also fails if lines were changed or are missing. Otherwise, only lines which can't be read
   count, as before.
+- Before loading repairs a datafile which is damaged or ends with an unfinished save, it copies the file to a name such as
+  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. The warnings have this name as `copy`. NeDB never deletes these copies, also not with
+  `dropDatabase`. If the file can't be copied, for example because the disk is full, loading succeeds, but the file stays as it is, and
+  every save fails until it can be copied. Before, loading removed damaged lines without keeping them.
+- Loading doesn't rewrite the datafile if it is compact already. `compaction.done` is still emitted then. With serialization hooks or a
+  `fileMode`, loading always rewrites it, as before.
 
 ### Fixed
 
+- If a save fails and what was written of it can't be cut off again, the next save rewrites the datafile. Before, the save which had
+  failed could be there after loading, together with later ones.
+- If loading again can read the datafile but not rewrite it, the next save rewrites it. Before, that save was added to a file which could
+  still have an index that loading had left out, and then it couldn't be loaded anymore.
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
 - A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,

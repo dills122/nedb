@@ -71,6 +71,7 @@ order you made them.
 * [Dropping a database](#dropping-a-database)
 * [Persistence](#persistence)
   * [If a save fails](#if-a-save-fails)
+  * [If the datafile is damaged](#if-the-datafile-is-damaged)
   * [What can still be lost](#what-can-still-be-lost)
   * [Permissions of the datafile](#permissions-of-the-datafile)
   * [Serialization hooks](#serialization-hooks)
@@ -182,6 +183,8 @@ await db.dropDatabaseAsync()
 fs.existsSync('path/to/datafile') // false
 ```
 
+[Copies of a damaged datafile](#if-the-datafile-is-damaged) stay there.
+
 It is best to create a new datastore after that. If you keep using the old one,
 load it again first, even if it is in memory only.
 
@@ -189,8 +192,8 @@ load it again first, even if it is in memory only.
 
 NeDB writes every change to the end of the datafile. To keep the file from
 growing forever, it is compacted, which means rewritten with one line per
-document. This happens every time you load the datastore. You can also do it
-yourself:
+document. This happens when you load the datastore, unless the file is compact
+already. You can also do it yourself:
 
 ```js
 await db.compactDatafileAsync()
@@ -201,8 +204,8 @@ db.stopAutocompaction()
 
 All other operations wait meanwhile, and most projects don't need more than the
 compaction at loading. An interval keeps a Node.js program running until you stop
-it. After every compaction, also the one at loading, the datastore emits the
-event `compaction.done`.
+it. When a compaction or a load has ended and the datafile is compact, the
+datastore emits the event `compaction.done`.
 
 So that damage can be found, the datafile also contains checksums. Each save starts
 with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum for each
@@ -225,9 +228,33 @@ If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
 from the datafile again. Searching still works then.
 
+If it can't be cut off either, the next save rewrites the whole datafile. So does
+the next save after a load which failed because it couldn't rewrite the file. If
+your program ends before that, the save which has failed can be there again after
+loading.
+
 If your program stops in the middle of a save, the next load leaves out all of it,
 with the [warning](#warnings) `incomplete-save`. So if you were saving several
 documents at once, you never find only some of them. What was saved before stays.
+
+#### If the datafile is damaged
+
+Loading repairs a datafile which is damaged, or which ends with an unfinished save.
+Before that, it copies the file to a name such as
+`<datafile>.damaged-2027-01-01T14-54-56-446Z`, with the current time in UTC. So you
+can still look at what was left out. The [warning](#warnings) has this name as
+`copy`.
+
+- **NeDB never deletes these copies**, also not when you drop the database. Delete
+  them when you don't need them anymore. They contain your documents, and are only
+  encrypted if the datafile was.
+- **If the file can't be copied**, for example because the disk is full, loading
+  still succeeds, and you can search. But the datafile stays as it is, and every
+  save fails until it can be copied. The `copy` of the warning is `null` then. If
+  you move the datafile away yourself, the next save writes a new one, with all
+  documents which were loaded.
+- In browsers and React Native, the copy is saved in the same place as the
+  documents, under this name.
 
 #### What can still be lost
 
@@ -237,15 +264,16 @@ documents at once, you never find only some of them. What was saved before stays
   saves can be gone. With its default settings, Linux writes them after about 30
   seconds.
 - **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
-  out the lines it can't read, and removes them from the datafile. Lines which were
-  changed but can still be read are kept as they are. The [warning](#warnings)
-  `damaged` tells you about both, and about missing lines. If a unique index then
+  out the lines it can't read, and removes them from the datafile. They are still in
+  [the copy](#if-the-datafile-is-damaged). Lines which were changed but can still be
+  read are kept as they are. The [warning](#warnings) `damaged` tells you about
+  both, and about missing lines. If a unique index then
   refuses the documents, loading fails, and the error also says that the file is
   damaged. But lines which an older version has written have no checksums until they
   are loaded once, so there, only unreadable ones are noticed.
 - **Lines of JSON which mean nothing to NeDB.** Loading removes them, however many
-  there are.
-- **Files which aren't datafiles.** Loading rewrites the file, so make sure that
+  there are, and makes no copy.
+- **Files which aren't datafiles.** Loading can rewrite the file, so make sure that
   `filename` is a datafile. NeDB refuses most other files, but not all.
 - **What another program changes while your datastore is open.** NeDB doesn't
   notice it. The next compaction overwrites it, and your next save can be lost,
@@ -266,8 +294,8 @@ const db = new Datastore({
 ```
 
 Both are optional, and the umask applies to them, too. `fileMode` is used every
-time the file is rewritten, and `dirMode` only for folders which NeDB creates. On
-Windows, `modes` doesn't work.
+time the file is rewritten, which every load does then. `dirMode` is only used for
+folders which NeDB creates. On Windows, `modes` doesn't work.
 
 #### Serialization hooks
 
@@ -288,6 +316,9 @@ const db = new Datastore({
 - They get every line of the datafile, also those with indexes and
   [checksums](#persistence).
 - `afterSerialization` must not return a line break (`\n`), or the save fails.
+- With them, every load rewrites the datafile. So if you begin to encrypt it, and
+  `beforeDeserialization` can read your old lines, too, nothing in it stays
+  unencrypted after the next load.
 - The first load tests them with random strings, before it touches the datafile.
   If the same string doesn't come back, loading fails.
   `testSerializationHooks: false` switches this test off.
@@ -307,8 +338,8 @@ db.on('warning', ({ type, message, filename, ...details }) => {
 |---|---|---|
 | `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
-| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | |
-| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them |
+| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it. If an older version wrote it, only its last line was left out, so its other documents are there. Check which of your last changes are there before you make them again. | `copy`: [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied |
+| `damaged` | Lines of the datafile were changed, can't be read or are missing. Loading kept every document it could read. Check your documents, and use a backup if some are missing or wrong. | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
 
 If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
 print it with `console.warn`. A warning never stops your program.
@@ -857,7 +888,8 @@ Each tab still works with its own copy of the documents:
 - **Don't use `compactDatafileAsync` or `setAutocompactionInterval`.** A
   compaction only writes what its own tab knows. So it deletes what the other tabs
   saved in the meantime, and brings back what they removed. Call
-  `loadDatabaseAsync` instead, which compacts as well, and includes their changes.
+  `loadDatabaseAsync` instead, which compacts as well if needed, and includes their
+  changes.
 - **Only use unique indexes if two tabs can't save the same value.** Each tab only
   checks its own copy, so both saves would succeed, and loading fails from then on.
 
