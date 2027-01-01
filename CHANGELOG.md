@@ -99,13 +99,17 @@ Others:
 ### Improved
 
 - Loading and searching by `_id` are faster, and the documents need less memory. Single inserts take about 5% longer.
-- `nedb.min.js` has 37 KB when compressed with gzip, instead of 66 KB.
+- `nedb.min.js` has 27 KB when compressed with gzip, instead of 66 KB.
+- Bundlers and React Native don't need any polyfills: `events` is installed with the package, and `util` and `process` aren't
+  needed anymore.
 - The sorted tree of the indexes is now [sorted-btree](https://github.com/qwertie/btree-typescript), which is maintained.
 
 ### If you come from @seald-io/nedb
 
 Against their version 4.1.2, these have changed:
 
+- Callbacks are also called without `process.nextTick`, which React Native and many bundlers don't have. Their version
+  needs it there, and calls nothing without it.
 - Changes which can't be saved are undone in memory and in the datafile. In browsers and React Native, storage errors reach
   the caller.
 - Several browser tabs can use the same datastore. They take turns when they load, save and drop, if the browser has the Web

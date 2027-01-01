@@ -16,24 +16,9 @@ module.exports = (env, argv) => {
     optimization: {
       minimize
     },
-    resolve: {
-      fallback: {
-        fs: false,
-        path: require.resolve('path-browserify'),
-        events: require.resolve('events/'),
-        crypto: false
-      }
-    },
     plugins: [
       new webpack.NormalModuleReplacementPlugin(new RegExp(path.resolve(__dirname, 'lib/storage.js')), path.resolve(__dirname, 'browser-version/lib/storage.browser.js')),
-      new webpack.NormalModuleReplacementPlugin(new RegExp(path.resolve(__dirname, 'lib/customUtils.js')), path.resolve(__dirname, 'browser-version/lib/customUtils.js')),
-      new webpack.ProvidePlugin({
-        process: 'process/browser',
-        Buffer: ['buffer', 'Buffer'],
-        setImmediate: ['timers-browserify', 'setImmediate'],
-        clearImmediate: ['timers-browserify', 'clearImmediate'],
-        util: 'util'
-      })
+      new webpack.NormalModuleReplacementPlugin(new RegExp(path.resolve(__dirname, 'lib/customUtils.js')), path.resolve(__dirname, 'browser-version/lib/customUtils.js'))
     ],
     entry: {
       Nedb: path.join(__dirname, 'lib', 'datastore.js')

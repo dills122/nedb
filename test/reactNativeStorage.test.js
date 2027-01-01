@@ -144,6 +144,10 @@ describe('React Native storage', function () {
     }
   })
 
+  it('Has only functions which return promises', function () {
+    assert.deepEqual(Object.keys(storage).filter(name => !name.endsWith('Async')), [])
+  })
+
   it('withLockAsync only runs the task, and gives its result', async function () {
     assert.equal(await storage.withLockAsync('d', async () => 1), 1)
     await assertRejects(storage.withLockAsync('d', async () => { throw failure }), isFailure)

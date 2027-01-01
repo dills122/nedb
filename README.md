@@ -835,32 +835,14 @@ Each tab still works with its own copy of the documents:
 #### Bundling it yourself
 
 webpack, Vite and esbuild use the `browser` field of `package.json` to replace the
-two files which need Node.js. You also have to provide `events` and `process`,
-which the package needs in a browser. For webpack 5, run `npm install events
-process`, and add this to `webpack.config.js`:
-
-```js
-const webpack = require('webpack')
-
-module.exports = {
-  plugins: [new webpack.ProvidePlugin({ process: 'process/browser' })]
-}
-```
+two files which need Node.js. You don't need any settings or polyfills for NeDB.
 
 ### React Native
 
 Metro uses the `react-native` field of `package.json`. The documents are then
 saved with
 [@react-native-async-storage/async-storage](https://github.com/react-native-async-storage/async-storage),
-which you have to install yourself, as well as `events`.
-
-The functions with callbacks also need `process.nextTick`, which React Native
-doesn't have. Add this line at the start of your app, or only use the functions
-ending in `Async`:
-
-```js
-process.nextTick = process.nextTick || setImmediate
-```
+which you have to install yourself. You don't need any polyfills.
 
 Only use one datastore for each `filename` in your app. Two of them would
 overwrite what the other one saved.
