@@ -1587,14 +1587,17 @@ describe('Persistence', function () {
       await assertRejects(db.compactDatafileAsync(), 'EIO')
     })
 
-    it('It is kept if there is no datafile', async function () {
+    it('It is removed if there is no datafile too, so that no later rewrite has to delete the only copy', async function () {
       const db = await load()
-      await db.insertAsync({ a: 1 })
+      await db.insertAsync([{ _id: '1' }, { _id: '2' }])
       fs.unlinkSync(file)
       failRename()
       await assertRejects(db.compactDatafileAsync(), 'EIO')
+      assert.isFalse(fs.existsSync(file + '~'))
       fs.promises.rename = rename
-      assert.equal((await load()).getAllData().length, 1)
+      await db.compactDatafileAsync()
+      assert.isFalse(fs.existsSync(file + '~'))
+      assert.deepEqual((await load()).getAllData().map(({ _id }) => _id).sort(), ['1', '2'])
     })
 
     it('No document comes back after a failed compaction and dropDatabase', async function () {
