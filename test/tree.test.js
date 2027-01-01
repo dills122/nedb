@@ -110,7 +110,8 @@ describe('Tree', function () {
         const content = contentOf(tree)
         assert.strictEqual(content.length, list.entries.length, `entries at step ${step}`)
         content.forEach(({ key, docs }, i) => {
-          assert.strictEqual(compareThings(key, list.entries[i].key), 0, `key ${i} at step ${step}`)
+          // The very key it was stored under, not a later one which compares as equal
+          assert.isTrue(Object.is(key, list.entries[i].key), `key ${i} at step ${step}`)
           assert.sameOrderedMembers(docs, list.entries[i].docs, `documents ${i} at step ${step}`)
         })
       }
