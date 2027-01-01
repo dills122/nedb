@@ -693,6 +693,26 @@ describe('Indexes', function () {
       assert.deepStrictEqual(idx.getBetweenBounds({ $lte: 8 }), [doc2, doc1, doc4, doc3])
       assert.deepStrictEqual(idx.getBetweenBounds({ $gt: 7 }), [doc3, doc5])
     })
+    it('Getting documents for several keys does not merge documents whose _ids look the same as strings', function () {
+      const idx = new Index({ fieldName: 'tf' })
+      const doc1 = { _id: new Date(1), tf: 'a' }
+      const doc2 = { _id: new Date(2), tf: 'b' }
+      const doc3 = { _id: new Date(3), tf: ['a', 'b'] }
+
+      idx.insert([doc1, doc2, doc3])
+
+      idx.getMatching(['a', 'b']).should.deep.equal([doc1, doc3, doc2])
+    })
+
+    it('A document whose array field has several values between the bounds is only returned once', function () {
+      const idx = new Index({ fieldName: 'tf' })
+      const doc1 = { tf: [1, 2, 3] }
+      const doc2 = { tf: 2 }
+
+      idx.insert([doc1, doc2])
+
+      idx.getBetweenBounds({ $gte: 1 }).should.deep.equal([doc1, doc2])
+    })
   }) // ==== End of 'Get matching documents' ==== //
 
   describe('Resetting', function () {

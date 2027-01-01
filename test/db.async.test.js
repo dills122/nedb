@@ -211,7 +211,7 @@ describe('Database async', function () {
       assert.equal(insertedDoc.hello, 'world')
       assert.notEqual(insertedDoc.createdAt, undefined)
       assert.notEqual(insertedDoc.updatedAt, undefined)
-      assert.equal(insertedDoc.createdAt, insertedDoc.updatedAt)
+      assert.equal(insertedDoc.createdAt.getTime(), insertedDoc.updatedAt.getTime())
       assert.notEqual(insertedDoc._id, undefined)
       assert.equal(Object.keys(insertedDoc).length, 4)
       assert.ok(Math.abs(insertedDoc.createdAt.getTime() - beginning) < reloadTimeUpperBound) // No more than 30ms should have elapsed (worst case, if there is a flush)
@@ -681,7 +681,7 @@ describe('Database async', function () {
       assert.equal(docs.length, 1)
       assert.equal(Object.keys(docs[0]).length, 4)
       assert.equal(docs[0]._id, insertedDoc._id)
-      assert.equal(docs[0].createdAt, insertedDoc.createdAt)
+      assert.equal(docs[0].createdAt.getTime(), insertedDoc.createdAt.getTime())
       assert.equal(docs[0].hello, 'mars')
       assert.ok(docs[0].updatedAt.getTime() - beginning > 99) // updatedAt modified
       assert.ok(docs[0].updatedAt.getTime() - step1 < reloadTimeUpperBound) // updatedAt modified

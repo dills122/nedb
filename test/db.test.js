@@ -300,7 +300,7 @@ describe('Database', function () {
           insertedDoc.hello.should.equal('world')
           assert.isDefined(insertedDoc.createdAt)
           assert.isDefined(insertedDoc.updatedAt)
-          insertedDoc.createdAt.should.equal(insertedDoc.updatedAt)
+          insertedDoc.createdAt.getTime().should.equal(insertedDoc.updatedAt.getTime())
           assert.isDefined(insertedDoc._id)
           Object.keys(insertedDoc).length.should.equal(4)
           assert.isBelow(Math.abs(insertedDoc.createdAt.getTime() - beginning), reloadTimeUpperBound) // No more than 30ms should have elapsed (worst case, if there is a flush)
@@ -1179,7 +1179,7 @@ describe('Database', function () {
               docs.length.should.equal(1)
               Object.keys(docs[0]).length.should.equal(4)
               docs[0]._id.should.equal(insertedDoc._id)
-              docs[0].createdAt.should.equal(insertedDoc.createdAt)
+              docs[0].createdAt.getTime().should.equal(insertedDoc.createdAt.getTime())
               docs[0].hello.should.equal('mars')
               assert.isAbove(docs[0].updatedAt.getTime() - beginning, 99) // updatedAt modified
               assert.isBelow(docs[0].updatedAt.getTime() - step1, reloadTimeUpperBound) // updatedAt modified
@@ -1313,6 +1313,65 @@ describe('Database', function () {
         },
         apply(testPostUpdateState) // The persisted state has been updated
       ], done)
+    })
+
+    it('Changing a date in a returned document does not change the stored one', function (done) {
+      d.ensureIndex({ fieldName: 'at' }, function (err) {
+        assert.isNull(err)
+        d.insert({ _id: 'x', at: new Date(0) }, function (err, inserted) {
+          assert.isNull(err)
+          inserted.at.setFullYear(2099)
+
+          d.findOne({ _id: 'x' }, function (err, found) {
+            assert.isNull(err)
+            found.at.getTime().should.equal(0)
+            found.at.setFullYear(2099)
+
+            // Projections go through a different code path
+            d.findOne({ _id: 'x' }, { at: 1 }, function (err, projected) {
+              assert.isNull(err)
+              projected.at.getTime().should.equal(0)
+              projected.at.setFullYear(2099)
+
+              d.update({ _id: 'x' }, { $set: { b: 1 } }, { returnUpdatedDocs: true }, function (err, nb, updated) {
+                assert.isNull(err)
+                updated.at.getTime().should.equal(0)
+                updated.at.setFullYear(2099)
+
+                d.find({ at: new Date(0) }, function (err, docs) {
+                  assert.isNull(err)
+                  assert.deepEqual(docs, [{ _id: 'x', at: new Date(0), b: 1 }])
+                  done()
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+
+    it('Documents are removed from date indexes when they are updated or removed', function (done) {
+      const ids = docs => docs.map(doc => doc._id)
+
+      d.ensureIndex({ fieldName: 'at' }, function (err) {
+        assert.isNull(err)
+        // Same date for two documents, so that removal relies on the document reference and not only on the key
+        d.insert([{ _id: 'x', at: new Date(0) }, { _id: 'y', at: new Date(0) }, { _id: 'z', at: [new Date(0), new Date(1)] }], function (err) {
+          assert.isNull(err)
+          d.update({ _id: 'x' }, { $set: { at: new Date(5) } }, {}, function (err) {
+            assert.isNull(err)
+            ids(d.indexes.at.getMatching(new Date(0))).sort().should.deep.equal(['y', 'z'])
+            ids(d.indexes.at.getMatching(new Date(5))).should.deep.equal(['x'])
+
+            d.remove({}, { multi: true }, function (err, nb) {
+              assert.isNull(err)
+              nb.should.equal(3)
+              d.indexes.at.getAll().length.should.equal(0)
+              done()
+            })
+          })
+        })
+      })
     })
 
     describe('Upserts', function () {
