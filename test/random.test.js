@@ -3,19 +3,12 @@ const { assert } = require('chai')
 const fs = require('fs')
 const Datastore = require('../lib/datastore')
 const storage = require('../lib/storage')
+const { createRandom } = require('./utils.test.js')
 
 const testDb = 'workspace/random.db'
 const copyDb = 'workspace/random-copy.db'
 // A new one each time, since storage marks the error if the datafile was replaced before it
 const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
-
-// Gives the same whole numbers below `limit` for the same seed (mulberry32)
-const createRandom = seed => limit => {
-  seed = (seed + 0x6D2B79F5) | 0
-  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-  return ((t ^ (t >>> 14)) >>> 0) % limit
-}
 
 describe('Random programs', function () {
   const { appendFile, open, rename } = fs.promises

@@ -232,8 +232,6 @@ there, and others not.
 - **What another program changes while your datastore is open.** NeDB doesn't
   notice it. The next compaction overwrites it, and your next save can be lost,
   too. So call `loadDatabaseAsync` after such a change, before you save anything.
-- **Documents whose `_id`s become the same when they are saved,** such as `Infinity`
-  and `null`, or `{ a: undefined }` and `{}`. Only one of them is left after loading.
 
 #### Permissions of the datafile
 
@@ -306,9 +304,15 @@ A document is an object. Its fields can hold strings, numbers, booleans, dates,
 - Without an `_id`, the document gets one, with 16 letters and digits. An `_id`
   can't be changed later.
 - Field names can't start with `$`, and can't contain a `.`.
-- A field which is `undefined` isn't saved. MongoDB would make it `null`.
-- `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null` in
-  the datafile, so they are `null` after loading.
+- Some values can't be saved in a datafile, so they are changed when you insert a
+  document or update it. You get the changed document back, and it stays the same
+  after loading:
+  - A field which is `undefined` is left out. MongoDB would make it `null`.
+  - `NaN`, `Infinity`, `-Infinity`, invalid dates, and `undefined` in an array become
+    `null`. So a search for `Infinity` finds nothing. And if you want to use `$min` or
+    `$max` on a field, leave it out at first, and don't start with `Infinity`.
+
+  A datastore which is in memory only keeps these values.
 
 ```js
 const doc = {
@@ -735,10 +739,8 @@ Good to know:
 - **What to index:** fields which hold simple values, or arrays of them. An array
   is found by each of its elements, and with `unique`, no other document can have
   any of them.
-- **Don't use `unique`** for fields which can hold `Infinity`. It is saved as
-  `null`, and next to another `null`, the datafile can't be loaded anymore. Don't
-  use it for fields which hold objects either: the names of their fields don't
-  count, so `{ a: 1 }` and `{ b: 1 }` are the same.
+- **Don't use `unique`** for fields which hold objects. The names of their fields
+  don't count, so `{ a: 1 }` and `{ b: 1 }` are the same.
 - **Indexes are saved** in the datafile, and are there again after loading. You
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
@@ -908,9 +910,11 @@ to matter to you. If you use an older version, also see
 
 #### Documents
 
+- **Values which can't be saved are changed right away,** and not only when you load
+  the datafile again. `NaN`, `Infinity` and invalid dates become `null`, and fields
+  which are `undefined` are left out. See [Inserting documents](#inserting-documents).
 - **`NaN` and invalid dates count as equal to `null`** in sorting, in unique
-  indexes and for `$addToSet`. They are saved as `null`, so this is what they were
-  after loading anyway.
+  indexes and for `$addToSet`, also in a datastore which is in memory only.
 - **`remove` counts a document once** if its `_id` is an array. Before, it counted
   it once for each element.
 - **`$size` needs a number.** `{ $size: '2' }` now finds nothing, without an error.

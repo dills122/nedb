@@ -43,6 +43,14 @@ const exists = path => fs.access(path, fsConstants.FS_OK).then(() => true, () =>
 // eslint-disable-next-line n/no-callback-literal
 const existsCallback = (path, callback) => fs.access(path, fsConstants.FS_OK).then(() => callback(true), () => callback(false))
 
+// Gives the same whole numbers below `limit` for the same seed (mulberry32)
+const createRandom = seed => limit => {
+  seed = (seed + 0x6D2B79F5) | 0
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+  return ((t ^ (t >>> 14)) >>> 0) % limit
+}
+
 // The message has to be equal to a string, or match a regular expression
 const assertRejects = (promise, message) => rejects(promise, typeof message === 'string' ? { message } : message)
 
@@ -60,6 +68,7 @@ const replaceStorage = replacement => {
 }
 
 module.exports.assertRejects = assertRejects
+module.exports.createRandom = createRandom
 module.exports.replaceStorage = replaceStorage
 module.exports.whilst = whilst
 module.exports.apply = apply

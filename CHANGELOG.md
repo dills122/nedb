@@ -9,10 +9,19 @@
   don't wait.
 - If loading again can't rewrite the datafile, the warning `index-dropped` comes when that load has ended, and not with the
   next rewrite.
+- With a datafile, inserting and updating change the values which can't be saved. Before, they only changed with the next load.
+  `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null`, and fields which are `undefined` are left out.
+  So the document you get back from `insert({ a: Infinity })` has `a: null`, and a search for `Infinity` finds nothing. If you
+  use `$min` or `$max` on a field, leave it out at first, and don't start with `Infinity`. Datastores which are in memory only
+  keep these values.
 
 ### Fixed
 
 - `removeIndex('_id')` is refused with an error. Before, every insert or load after it failed.
+- A unique index refuses documents which are the same once they are saved, such as `Infinity` next to `null`, or
+  `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
+  only one of the documents was left after loading.
+- `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
 
 ### Improved
 

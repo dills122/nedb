@@ -2,6 +2,7 @@
 const model = require('../lib/model')
 const chai = require('chai')
 const util = require('util')
+const { deepStrictEqual } = require('assert')
 const Datastore = require('../lib/datastore')
 const fs = require('fs')
 
@@ -282,6 +283,50 @@ describe('Model', function () {
       a.nested.dates[0].getTime().should.equal(2000)
     })
   }) // ==== End of 'Deep copying' ==== //
+
+  describe('Changing values as saving does', function () {
+    it('Gives what is there after saving and loading', function () {
+      const docs = [
+        { nan: NaN, infinity: Infinity, negative: -Infinity, date: new Date(NaN), none: undefined },
+        { list: [NaN, Infinity, -Infinity, new Date(NaN), undefined], holes: new Array(2) },
+        { nested: { list: [{ a: undefined, b: [[Infinity]] }], none: undefined }, '': undefined },
+        { fn: () => 1, symbol: Symbol('a'), bigint: 5n, list: [() => 1, Symbol('a'), 5n], toJSON: () => 1, getTime: () => 1 },
+        { number: new Number(5), string: new String('ab'), map: new Map([[1, 2]]), regexp: /a/, array: new Float64Array([NaN, 1]) }, // eslint-disable-line no-new-wrappers
+        { date: { $$date: 5 }, more: { $$date: 0, b: 1 }, list: [{ $$date: 5 }], deleted: { $$deleted: true } },
+        { a: 'a', b: '', c: 0, d: -1.5, e: false, f: true, g: null, h: new Date(5), i: [], j: {}, k: [1, [null, { l: 'm' }]] },
+        JSON.parse('{"a":{"__proto__":{"b":1}},"c":{"__proto__":null}}')
+      ]
+      for (const doc of docs) {
+        const saved = model.toSaved(model.deepCopy(doc))
+        deepStrictEqual(saved, model.deserialize(model.serialize(model.deepCopy(doc))))
+        deepStrictEqual(model.deserialize(model.serialize(saved)), saved)
+      }
+    })
+
+    it('Changes the given document, and only makes a new object without the fields which are undefined', function () {
+      const date = new Date(5)
+      const nested = { a: Infinity, date }
+      const doc = { nested, list: [undefined] }
+
+      assert.strictEqual(model.toSaved(doc), doc)
+      assert.strictEqual(doc.nested, nested)
+      assert.strictEqual(nested.date, date)
+      deepStrictEqual(doc, { nested: { a: null, date: new Date(5) }, list: [null] })
+      deepStrictEqual(model.toSaved({ a: undefined, nested, b: { c: undefined } }), { nested, b: {} })
+    })
+
+    it('A $$date which is not a valid one becomes null', function () {
+      // Loading would make other dates of them, and the next rewrite null
+      deepStrictEqual(model.toSaved({ a: { $$date: NaN }, b: [{ $$date: 1e300 }] }), { a: null, b: [null] })
+    })
+
+    it('Fields which are only inherited are not there anymore', function () {
+      const doc = model.toSaved(model.deepCopy(JSON.parse('{"_id":1,"__proto__":{"x":1},"a":{"__proto__":{"$$date":1}}}')))
+
+      assert.isUndefined(doc.x)
+      deepStrictEqual(doc, { _id: 1, a: {} })
+    })
+  }) // ==== End of 'Changing values as saving does' ==== //
 
   describe('Modifying documents', function () {
     it('Queries not containing any modifier just replace the document by the contents of the query but keep its _id', function () {
@@ -678,6 +723,18 @@ describe('Model', function () {
         (function () {
           modified = model.modify(obj, { $addToSet: { arr: { $each: ['world'], unauthorized: true } } })
         }).should.throw()
+      })
+
+      it('For a document which will be saved, compares with the value as it will be then', function () {
+        const pairs = [[Infinity, null], [undefined, null], [{ a: 1, b: undefined }, { a: 1 }], [[-Infinity], [null]], [{ $$date: 5 }, new Date(5)]]
+        for (const [value, saved] of pairs) {
+          for (const arr of [[], [saved]]) {
+            assert.deepStrictEqual(model.modify({ arr }, { $addToSet: { arr: value } }, true), { arr: [saved] })
+            assert.deepStrictEqual(model.modify({ arr }, { $addToSet: { arr: { $each: [value, saved] } } }, true), { arr: [saved] })
+          }
+          assert.deepStrictEqual(model.modify({ n: { arr: [saved] } }, { $addToSet: { 'n.arr': value } }, true), { n: { arr: [saved] } })
+          assert.lengthOf(model.modify({ arr: [saved] }, { $addToSet: { arr: value } }).arr, 2)
+        }
       })
     }) // End of '$addToSet modifier'
 

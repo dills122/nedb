@@ -3,7 +3,7 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const sinon = require('sinon')
-const { apply, assertRejects, each, wait, waterfall } = require('./utils.test.js')
+const { apply, assertRejects, createRandom, each, wait, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -11,7 +11,7 @@ const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const util = require('util')
 const { callbackify } = util
-const { rejects } = require('assert')
+const { deepStrictEqual, rejects } = require('assert')
 const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 const { assert } = chai
@@ -3937,8 +3937,13 @@ describe('Database', function () {
     })
   }) // ==== End of 'Using indexes' ==== //
 
-  describe('NaN and invalid dates, which are saved as null', function () {
-    const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')]]
+  describe('Values which change when they are saved', function () {
+    const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')], ['Infinity', Infinity], ['-Infinity', -Infinity]]
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
 
     for (const fieldName of ['n', '_id']) {
       for (const [name, odd] of oddValues) {
@@ -3957,6 +3962,160 @@ describe('Database', function () {
         }
       }
     }
+
+    it('A unique index refuses what would be the same once saved', async function () {
+      const pairs = [
+        [-Infinity, Infinity], [[undefined], [null]], [new Array(1), [null]], [[Infinity], [null]], [{ p: undefined }, {}], [{ p: () => 1 }, {}],
+        [{ $$date: 5 }, new Date(5)], [{ $$date: 5, p: 1 }, { $$date: 5, p: 2 }], [{ $$date: 1e300 }, null]
+      ]
+      for (const values of pairs) {
+        for (const [first, second] of [values, [...values].reverse()]) {
+          const name = util.inspect([first, second])
+          // Each with its own index, so that a pair can't be refused because of another one
+          const field = `x${Object.keys(d.indexes).length}`
+          await d.ensureIndexAsync({ fieldName: field, unique: true, sparse: true })
+          await d.insertAsync({ [field]: first })
+          await rejects(d.insertAsync({ [field]: second }), { errorType: 'uniqueViolated' }, name)
+
+          const { _id } = await d.insertAsync({ [field]: 'other' })
+          await rejects(d.updateAsync({ _id }, { $set: { [field]: second } }), { errorType: 'uniqueViolated' }, name)
+          await rejects(d.updateAsync({ _id }, { [field]: second }), { errorType: 'uniqueViolated' }, name)
+          deepStrictEqual(await d.findOneAsync({ _id }), { [field]: 'other', _id })
+        }
+      }
+
+      assert.lengthOf((await load()).getAllData(), 4 * pairs.length)
+    })
+
+    it('A field called __proto__ does not add fields which are not saved', async function () {
+      await d.ensureIndexAsync({ fieldName: 'x', unique: true })
+      const proto = JSON.parse('{"__proto__":{"x":1}}') // Only here is it a field
+      await d.insertAsync({ _id: 1, ...proto })
+      await rejects(d.insertAsync({ _id: 2 }), { errorType: 'uniqueViolated' })
+      await d.insertAsync({ _id: 2, x: 2 })
+      await rejects(d.updateAsync({ _id: 2 }, proto), { errorType: 'uniqueViolated' })
+      await d.updateAsync({ _id: 1 }, { $set: proto })
+      await rejects(d.insertAsync({ _id: 3 }), { errorType: 'uniqueViolated' })
+
+      deepStrictEqual((await load()).getAllData(), [{ _id: 1 }, { _id: 2, x: 2 }])
+    })
+
+    it('Documents are the same before and after loading', async function () {
+      const random = createRandom(1)
+      const values = [
+        NaN, Infinity, -Infinity, undefined, null, new Date(NaN), new Date(5), 0, 1.5, Number.MAX_VALUE, '', 'a', true, false, new Array(2), [], {},
+        { $$date: 5 }, { $$date: NaN }, () => 1, Symbol('a'), 5n
+      ]
+      const createValue = depth => {
+        const kind = depth > 0 ? random(4) : 0
+        if (kind === 1) return Array.from({ length: random(4) }, () => createValue(depth - 1))
+        if (kind === 2) return createFields(depth)
+        return values[random(values.length)]
+      }
+      const createFields = depth => Object.fromEntries(Array.from({ length: random(4) }, (_, i) => ['abc'[i], createValue(depth - 1)]))
+      const createUpdate = [
+        () => ({ $set: { a: createValue(2), 'nested.a': createValue(1) } }),
+        () => ({ $push: { list: createValue(2) } }),
+        () => ({ $addToSet: { list: { $each: [createValue(1), createValue(1)] } } }),
+        () => ({ $inc: { n: [NaN, Infinity, Number.MAX_VALUE, 1][random(4)] } }),
+        () => createFields(3)
+      ]
+
+      const docs = []
+      for (let _id = 0; _id < 300; _id++) {
+        let doc = await d.insertAsync({ ...createFields(3), list: [createValue(2)], n: Number.MAX_VALUE, nested: {}, _id })
+        deepStrictEqual(await d.findOneAsync({ _id }), doc)
+        if (_id % 6 < 5) doc = (await d.updateAsync({ _id }, createUpdate[_id % 6](), { returnUpdatedDocs: true })).affectedDocuments
+        deepStrictEqual(await d.findOneAsync({ _id }), doc)
+        docs.push(doc)
+      }
+
+      const loaded = await load()
+      for (const doc of docs) deepStrictEqual(await loaded.findOneAsync({ _id: doc._id }), doc)
+    })
+
+    it('A datastore which is only in memory keeps Infinity', async function () {
+      const db = new Datastore()
+      await db.ensureIndexAsync({ fieldName: 'x', unique: true })
+      const values = [Infinity, -Infinity, null, { p: undefined }, {}]
+      for (const [_id, x] of values.entries()) deepStrictEqual(await db.insertAsync({ _id, x }), { _id, x })
+
+      await db.updateAsync({ x: null }, { $set: { y: Infinity }, $addToSet: { list: { $each: [null, Infinity] } } })
+      deepStrictEqual(await db.findAsync({ y: Infinity }), [{ _id: 2, x: null, y: Infinity, list: [null, Infinity] }])
+      deepStrictEqual(await db.findOneAsync({ x: Infinity }), { _id: 0, x: Infinity })
+    })
+
+    it('Without a value that can be saved, an _id is chosen or null', async function () {
+      for (const _id of [undefined, () => 1]) assert.lengthOf((await d.insertAsync({ _id }))._id, 16)
+
+      for (const _id of [Infinity, NaN]) {
+        deepStrictEqual(await d.insertAsync({ _id, a: 1 }), { _id: null, a: 1 })
+        await rejects(d.insertAsync({ _id: null }), { errorType: 'uniqueViolated' })
+        deepStrictEqual(await (await load()).findOneAsync({ _id: null }), { _id: null, a: 1 })
+        assert.strictEqual(await d.removeAsync({ _id: null }), 1)
+      }
+      assert.lengthOf((await load()).getAllData(), 2)
+    })
+
+    it('createdAt and updatedAt are dates, also after an update or an upsert', async function () {
+      await d.insertAsync({ _id: 'old' })
+      const db = new Datastore({ filename: testDb, timestampData: true })
+      await db.loadDatabaseAsync()
+
+      const inserted = await db.insertAsync({ _id: 'new', createdAt: undefined, updatedAt: undefined })
+      const { affectedDocuments: updated } = await db.updateAsync({ _id: 'new' }, { a: Infinity }, { returnUpdatedDocs: true })
+      const { affectedDocuments: upserted } = await db.updateAsync({ _id: 'other' }, { $set: { a: Infinity } }, { upsert: true })
+      for (const doc of [inserted, updated, upserted]) {
+        assert.isFalse(Number.isNaN(doc.createdAt.getTime()))
+        assert.isFalse(Number.isNaN(doc.updatedAt.getTime()))
+      }
+      assert.isNull(updated.a)
+      assert.isNull(upserted.a)
+
+      // It was inserted without the option
+      const { affectedDocuments: old } = await db.updateAsync({ _id: 'old' }, { $set: { a: 1 } }, { returnUpdatedDocs: true })
+      assert.sameMembers(Object.keys(old), ['_id', 'a', 'updatedAt'])
+      deepStrictEqual(await (await load()).findOneAsync({ _id: 'old' }), old)
+    })
+
+    it('$addToSet does not add the same value again each time', async function () {
+      await d.insertAsync({ _id: 1 })
+      for (const value of [Infinity, { a: 1, b: undefined }]) {
+        await d.updateAsync({ _id: 1 }, { $set: { list: [] } })
+        for (let i = 0; i < 2; i++) await d.updateAsync({ _id: 1 }, { $addToSet: { list: value } })
+        assert.lengthOf((await d.findOneAsync({ _id: 1 })).list, 1)
+      }
+      const { affectedDocuments } = await d.updateAsync({ _id: 2 }, { $addToSet: { list: { $each: [Infinity, null] } } }, { upsert: true })
+      deepStrictEqual(affectedDocuments, { _id: 2, list: [null] })
+    })
+
+    it('Names which are not allowed are still refused if their field would not be saved', async function () {
+      await d.insertAsync({ _id: 1 })
+      for (const fields of [{ $a: undefined }, { a: { $b: undefined } }, { 'a.b': undefined }, { $$date: 5 }]) {
+        await rejects(d.insertAsync(fields), /^Error: Field names cannot/)
+      }
+      for (const fields of [{ a: { $b: undefined } }, { 'a.b': undefined }, { $addToSet: { list: { $b: undefined } } }]) {
+        await rejects(d.updateAsync({ _id: 1 }, fields), /^Error: Field names cannot/)
+      }
+      deepStrictEqual(d.getAllData(), [{ _id: 1 }])
+    })
+
+    it('If saving them fails, the previous documents are there', async function () {
+      await d.ensureIndexAsync({ fieldName: 'x', unique: true })
+      await d.insertAsync({ _id: 1, x: 1, nested: { a: 1 } })
+
+      const appendFile = sinon.stub(fs.promises, 'appendFile').rejects(new Error('disk full'))
+      try {
+        await rejects(d.insertAsync({ x: Infinity }), /disk full/)
+        await rejects(d.updateAsync({ _id: 1 }, { $set: { x: Infinity, 'nested.a': undefined } }), /disk full/)
+      } finally {
+        appendFile.restore()
+      }
+
+      deepStrictEqual(await d.findAsync({ x: 1 }), [{ _id: 1, x: 1, nested: { a: 1 } }])
+      await d.insertAsync({ _id: 2, x: null })
+      assert.lengthOf((await load()).getAllData(), 2)
+    })
 
     it('An array with several of them and null does not conflict with itself in a unique index', async function () {
       await d.ensureIndexAsync({ fieldName: 'n', unique: true })
