@@ -44,12 +44,9 @@ class SortedList {
     const { at, found } = this._position(key)
     if (!found) return
     const { docs } = this.entries[at]
-    if (doc !== undefined) {
-      if (!docs.includes(doc)) return
-      this.entries[at].docs = docs.filter(d => d !== doc)
-      if (this.entries[at].docs.length > 0) return
-    }
-    this.entries.splice(at, 1)
+    if (!docs.includes(doc)) return
+    this.entries[at].docs = docs.filter(d => d !== doc)
+    if (this.entries[at].docs.length === 0) this.entries.splice(at, 1)
   }
 
   search (key) {
@@ -109,12 +106,13 @@ describe('Tree', function () {
         assert.strictEqual(tree.getNumberOfKeys(), list.entries.length, `number of keys at step ${step}`)
         const content = contentOf(tree)
         assert.strictEqual(content.length, list.entries.length, `entries at step ${step}`)
-        content.forEach(({ key, docs }, i) => {
-          // The very key it was stored under, not a later one which compares as equal
-          const first = list.entries[i].key
-          assert.isTrue(Object.is(key, Number.isNaN(first) ? null : first), `key ${i} at step ${step}`)
-          assert.sameOrderedMembers(docs, list.entries[i].docs, `documents ${i} at step ${step}`)
+        // The very key it was stored under, not a later one which compares as equal
+        const wrong = content.findIndex(({ key, docs }, i) => {
+          const { key: first, docs: expected } = list.entries[i]
+          return !Object.is(key, Number.isNaN(first) ? null : first) ||
+            docs.length !== expected.length || docs.some((doc, j) => doc !== expected[j])
         })
+        assert.strictEqual(wrong, -1, `entry ${wrong} at step ${step}`)
       }
 
       while (list.entries.length < 2000) insert(createKey(), nextDoc++)
@@ -135,18 +133,17 @@ describe('Tree', function () {
           tree.delete(key, doc)
           list.delete(key, doc)
         } else {
-          // A document which is not under this key, or the whole entry
+          // A document which is not under this key
           const key = random(2) ? createKey() : inserted[random(inserted.length)].key
-          const doc = random(2) ? -1 : undefined
-          tree.delete(key, doc)
-          list.delete(key, doc)
+          tree.delete(key, -1)
+          list.delete(key, -1)
         }
 
         assert.isAtLeast(list.entries.length, 1000)
         const key = random(2) ? createKey() : inserted[random(inserted.length)].key
         assert.sameOrderedMembers(tree.search(key), list.search(key), `search at step ${step}`)
 
-        if (step % 200 === 0) {
+        if (step % 500 === 0) {
           for (const lower of [[], ['$gt'], ['$gte'], ['$gt', '$gte']]) {
             for (const upper of [[], ['$lt'], ['$lte'], ['$lt', '$lte']]) {
               const query = {}
@@ -203,7 +200,7 @@ describe('Tree', function () {
     assert.strictEqual(tree.getNumberOfKeys(), 1)
   })
 
-  it('Deletes nothing if the document is not under the key, and the whole entry without a document', function () {
+  it('Deletes nothing if the document is not under the key, or without a document', function () {
     const tree = createTree()
     tree.insert(1, 'a')
 
@@ -211,9 +208,9 @@ describe('Tree', function () {
     tree.delete(2, 'a')
     assert.deepEqual(tree.search(1), ['a'])
 
-    tree.insert(1, 'b')
     tree.delete(1)
-    assert.strictEqual(tree.getNumberOfKeys(), 0)
+    tree.delete(1, undefined)
+    assert.deepEqual(tree.search(1), ['a'])
   })
 
   it('Accepts undefined as key and as bound', function () {

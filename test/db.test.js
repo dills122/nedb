@@ -931,9 +931,14 @@ describe('Database', function () {
       await d.removeAsync({}, { multi: true })
       await d.insertAsync([0, 1, 2].map(i => ({ _id: `k${i}`, a: i, k: Math.max(i, 1) })))
       const docs = d.getAllData()
-      // Two documents under one key of a unique index, which only an inconsistent comparison of keys can lead to
-      d.indexes.k = new Index({ fieldName: 'k', unique: true })
-      d.indexes.k.restore(docs)
+      // Two documents under one key of a unique index, in _id and in k, which only an inconsistent comparison of keys can
+      // lead to. Objects compare by their values only
+      docs[0]._id = { x: 1 }
+      docs[1]._id = { y: 1 }
+      for (const fieldName of ['_id', 'k']) {
+        d.indexes[fieldName] = new Index({ fieldName, unique: true })
+        d.indexes[fieldName].restore(docs)
+      }
 
       const removal = () => d.removeAsync({ a: { $lt: 2 } }, { multi: true })
       breakDisk()
