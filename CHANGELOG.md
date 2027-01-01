@@ -11,9 +11,9 @@
   next rewrite.
 - With a datafile, inserting and updating change the values which can't be saved. Before, they only changed with the next load.
   `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null`, and fields which are `undefined` are left out.
-  So the document you get back from `insert({ a: Infinity })` has `a: null`, and a search for `Infinity` finds nothing. If you
-  use `$min` or `$max` on a field, leave it out at first, and don't start with `Infinity`. Datastores which are in memory only
-  keep these values.
+  So the document you get back from `insert({ a: Infinity })` has `a: null`. A search for `Infinity` finds nothing, and an upsert
+  with `Infinity` in its query inserts a new document each time. If you use `$min` or `$max` on a field, leave it out at first,
+  and don't start with `Infinity`. Datastores which are in memory only keep these values.
 - What can't be saved is refused with an error, and nothing is changed, also in a datastore which is in memory only. Before, most
   of these calls succeeded, but the change was gone after loading, or the datafile couldn't be loaded anymore:
   - Documents which aren't objects, such as `insert('text')` or `insert([[doc]])`, and updates with a date or an array.
@@ -30,6 +30,9 @@
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
   only one of the documents was left after loading.
 - `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
+- An array of a class of its own, such as `class List extends Array`, is saved as an array, also if the class has a function
+  `toJSON`. Before, memory and the datafile could hold different values.
+- A list with holes, such as `new Array(2)`, can be in an indexed field.
 - `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
 
 ### Security

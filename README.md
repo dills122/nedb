@@ -310,8 +310,8 @@ numbers, booleans, dates, `null`, arrays and other objects.
   after loading:
   - A field which is `undefined` is left out. MongoDB would make it `null`.
   - `NaN`, `Infinity`, `-Infinity`, invalid dates, and `undefined` in an array become
-    `null`. So a search for `Infinity` finds nothing. And if you want to use `$min` or
-    `$max` on a field, leave it out at first, and don't start with `Infinity`.
+    `null`. So a search for `Infinity` finds nothing, and an upsert with `Infinity` in
+    its query inserts a new document each time.
 
   A datastore which is in memory only keeps these values.
 
@@ -596,6 +596,9 @@ changes documents which match `query`. `update` is one of these:
   through anything else, such as a date or `null`, you get an error, and no document
   is changed. The same happens if the name in an array isn't a position, or is one
   more than 1,500,000 beyond its end. Only `$unset` does nothing then.
+
+  If you want to use `$min` or `$max` on a field, leave it out at first: the first one
+  creates it. Don't start with `Infinity`, which [becomes `null`](#inserting-documents).
 
 You can't use both at once. The options are:
 

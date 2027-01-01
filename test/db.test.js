@@ -4080,37 +4080,75 @@ describe('Database', function () {
     })
 
     it('Documents are the same before and after loading', async function () {
+      class List extends Array { toJSON () { return this.length } }
       const random = createRandom(1)
       const values = [
         NaN, Infinity, -Infinity, undefined, null, new Date(NaN), new Date(5), 0, 1.5, Number.MAX_VALUE, '', 'a', true, false, new Array(2), [], {},
-        { $$date: 5 }, { $$date: NaN }, () => 1, Symbol('a'), 5n
+        { $$date: 5 }, { $$date: NaN }, () => 1, Symbol('a'), 5n, List.from([1, NaN]), { a: undefined, b: 1 }, JSON.parse('{"__proto__":{"a":1}}')
       ]
+      const paths = [
+        'a', 'b', 'a.b', 'a.b.c', 'a.0', 'a.3', 'b.1.a', 'list', 'list.0', 'list.0.a', 'list.5.a', 'n', 'date', 'a.constructor.b', 'toString',
+        'a.-1', 'list.foo', 'list.length', 'date.b', 'date.getTime', 'n.a', '__proto__', 'a.__proto__.b'
+      ]
+      const pick = list => list[random(list.length)]
       const createValue = depth => {
         const kind = depth > 0 ? random(4) : 0
         if (kind === 1) return Array.from({ length: random(4) }, () => createValue(depth - 1))
         if (kind === 2) return createFields(depth)
-        return values[random(values.length)]
+        return pick(values)
       }
       const createFields = depth => Object.fromEntries(Array.from({ length: random(4) }, (_, i) => ['abc'[i], createValue(depth - 1)]))
-      const createUpdate = [
-        () => ({ $set: { a: createValue(2), 'nested.a': createValue(1) } }),
-        () => ({ $push: { list: createValue(2) } }),
-        () => ({ $addToSet: { list: { $each: [createValue(1), createValue(1)] } } }),
-        () => ({ $inc: { n: [NaN, Infinity, Number.MAX_VALUE, 1][random(4)] } }),
-        () => createFields(3)
-      ]
-
-      const docs = []
-      for (let _id = 0; _id < 300; _id++) {
-        let doc = await d.insertAsync({ ...createFields(3), list: [createValue(2)], n: Number.MAX_VALUE, nested: {}, _id })
-        deepStrictEqual(await d.findOneAsync({ _id }), doc)
-        if (_id % 6 < 5) doc = (await d.updateAsync({ _id }, createUpdate[_id % 6](), { returnUpdatedDocs: true })).affectedDocuments
-        deepStrictEqual(await d.findOneAsync({ _id }), doc)
-        docs.push(doc)
+      const createArgument = {
+        $set: () => createValue(2),
+        $unset: () => true,
+        $inc: () => pick([NaN, Infinity, Number.MAX_VALUE, 1]),
+        $min: () => createValue(1),
+        $max: () => createValue(1),
+        $push: () => pick([createValue(2), { $each: [createValue(1), createValue(1)], $slice: random(5) - 2 }]),
+        $addToSet: () => pick([createValue(1), { $each: [createValue(1), createValue(1)] }]),
+        $pull: () => createValue(1),
+        $pop: () => pick([1, -1])
+      }
+      const createUpdate = () => {
+        if (random(8) === 0) return createFields(3)
+        const modifiers = Array.from({ length: 1 + random(2) }, () => pick(Object.keys(createArgument)))
+        return Object.fromEntries(modifiers.map(modifier => [modifier, { [random(3) === 0 ? 'list' : pick(paths)]: createArgument[modifier]() }]))
       }
 
-      const loaded = await load()
-      for (const doc of docs) deepStrictEqual(await loaded.findOneAsync({ _id: doc._id }), doc)
+      // What the datastore holds itself. The copies which it returns don't have all that can be wrong with a document
+      const held = _id => d.getAllData().find(doc => doc._id === _id)
+      let accepted = 0
+      let refused = 0
+      for (let _id = 0; _id < 300; _id++) {
+        deepStrictEqual(await d.insertAsync({ ...createFields(3), list: [createValue(2)], n: Number.MAX_VALUE, date: new Date(7), _id }), held(_id))
+
+        for (let i = 0; i < 4; i++) {
+          const update = createUpdate()
+          const before = util.inspect(held(_id), { depth: Infinity })
+          const result = await d.updateAsync({ _id }, update, { returnUpdatedDocs: true }).catch(() => null)
+          if (result === null) assert.strictEqual(util.inspect(held(_id), { depth: Infinity }), before, util.inspect(update))
+          else deepStrictEqual(result.affectedDocuments, held(_id))
+          deepStrictEqual(held(_id), model.deserialize(model.serialize(held(_id))), `After ${util.inspect(update, { depth: Infinity })}`)
+          if (result === null) refused++
+          else accepted++
+        }
+      }
+
+      assert.isAbove(accepted, 300)
+      assert.isAbove(refused, 300)
+      const byId = (a, b) => a._id - b._id
+      deepStrictEqual((await load()).getAllData().sort(byId), d.getAllData().sort(byId))
+    })
+
+    it('A list of a class of its own is saved as a list', async function () {
+      class Sum extends Array { toJSON () { return this.length } }
+      await d.ensureIndexAsync({ fieldName: 'list', unique: true })
+      for (const list of [Sum.from([1, 2]), Sum.from([3, 4])]) {
+        const doc = await d.insertAsync({ list })
+        assert.strictEqual(Object.getPrototypeOf(doc.list), Array.prototype)
+      }
+
+      assert.sameDeepMembers((await load()).getAllData().map(doc => doc.list), [[1, 2], [3, 4]])
     })
 
     it('A datastore which is only in memory keeps Infinity', async function () {
@@ -4166,6 +4204,17 @@ describe('Database', function () {
       }
       const { affectedDocuments } = await d.updateAsync({ _id: 2 }, { $addToSet: { list: { $each: [Infinity, null] } } }, { upsert: true })
       deepStrictEqual(affectedDocuments, { _id: 2, list: [null] })
+
+      // Nor if the value only comes with the same update, or from the query
+      const value = { a: 1, b: undefined }
+      for (const [query, update] of [
+        [{ _id: 3 }, { $push: { list: value }, $addToSet: { list: value } }],
+        [{ _id: 4 }, { $set: { list: [value, 1] }, $addToSet: { list: { $each: [1, value, { a: 1 }] } } }],
+        [{ _id: 5, list: [value] }, { $addToSet: { list: value } }]
+      ]) {
+        const { affectedDocuments } = await d.updateAsync(query, update, { upsert: true })
+        deepStrictEqual(affectedDocuments.list.filter(el => el !== 1), [{ a: 1 }])
+      }
     })
 
     it('Names which are not allowed are still refused if their field would not be saved', async function () {
@@ -4176,6 +4225,7 @@ describe('Database', function () {
       for (const fields of [{ a: { $b: undefined } }, { 'a.b': undefined }, { $addToSet: { list: { $b: undefined } } }]) {
         await rejects(d.updateAsync({ _id: 1 }, fields), /^Error: Field names cannot/)
       }
+      await rejects(d.updateAsync({ _id: 1 }, { $push: { list: { $b: undefined } }, $addToSet: { list: 1 } }), /^Error: Field names cannot/)
       deepStrictEqual(d.getAllData(), [{ _id: 1 }])
     })
 

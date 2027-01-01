@@ -283,6 +283,14 @@ describe('Model', function () {
       a.nested.dates[0].getTime().should.equal(2000)
     })
 
+    it('Makes a plain array of each array', function () {
+      class List extends Array { toJSON () { return this.length } }
+      const copy = model.deepCopy({ a: List.from([1, List.from([2])]), holes: new Array(2) })
+
+      deepStrictEqual(copy, { a: [1, [2]], holes: [undefined, undefined] })
+      for (const list of [copy.a, copy.a[1]]) assert.strictEqual(Object.getPrototypeOf(list), Array.prototype)
+    })
+
     it('Leaves out a field called __proto__, which would only be inherited by the copy', function () {
       const copy = model.deepCopy(JSON.parse('{"a":{"b":1,"__proto__":{"c":1}},"__proto__":{"d":1}}'))
 
@@ -321,6 +329,12 @@ describe('Model', function () {
       assert.strictEqual(nested.date, date)
       deepStrictEqual(doc, { nested: { a: null, date: new Date(5) }, list: [null] })
       deepStrictEqual(model.toSaved({ a: undefined, nested, b: { c: undefined } }), { nested, b: {} })
+    })
+
+    it('Refuses names which are not allowed if their fields would be left out', function () {
+      for (const doc of [{ a: { $b: undefined } }, { a: [{ 'b.c': undefined }] }, { a: { $$date: 5, $b: 1 } }, { a: { $$date: 5, b: { 'c.d': 1 } } }]) {
+        assert.throws(() => model.toSaved(doc), /^Field names cannot/)
+      }
     })
 
     it('A $$date which is not a valid one becomes null', function () {
