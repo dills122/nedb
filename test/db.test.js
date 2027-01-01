@@ -3937,6 +3937,85 @@ describe('Database', function () {
     })
   }) // ==== End of 'Using indexes' ==== //
 
+  describe('What can not be saved', function () {
+    const notDocuments = [new Date(), 'text', '', 5, NaN, true, null, undefined, () => 1, Symbol('a')]
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    for (const inMemoryOnly of [false, true]) {
+      describe(inMemoryOnly ? 'In memory only' : 'With a datafile', function () {
+        beforeEach(async function () {
+          if (inMemoryOnly) d = new Datastore()
+          await d.insertAsync([{ _id: 1, a: { b: 1 }, list: [1] }, { _id: 2, a: new Date(5), list: [1] }, { _id: 3, a: {}, list: [1] }])
+        })
+
+        // Nothing has changed in memory or in the datafile, although the call was refused in the middle
+        const unchanged = async () => {
+          const expected = [{ _id: 1, a: { b: 1 }, list: [1] }, { _id: 2, a: new Date(5), list: [1] }, { _id: 3, a: {}, list: [1] }]
+          deepStrictEqual(d.getAllData(), expected)
+          if (!inMemoryOnly) deepStrictEqual((await load()).getAllData(), expected)
+        }
+
+        it('is not inserted unless it is an object, and neither are the other documents of the call', async function () {
+          for (const value of notDocuments) {
+            for (const docs of [value, [value], [{ _id: 4 }, value]]) await rejects(d.insertAsync(docs), { message: 'A document has to be an object' })
+          }
+          for (const docs of [[[{ a: 1 }]], [[]], [{ _id: 4 }, [{ a: 1 }]]]) await rejects(d.insertAsync(docs), { message: 'A document has to be an object' })
+          deepStrictEqual(await d.insertAsync([]), [])
+          await unchanged()
+        })
+
+        it('is not inserted with an empty array as its _id', async function () {
+          const message = 'The _id of a document can\'t be an empty array'
+          await rejects(d.insertAsync({ _id: [] }), { message })
+          await rejects(d.insertAsync([{ _id: 4 }, { _id: [], a: 1 }]), { message })
+          await rejects(d.updateAsync({ _id: [] }, { _id: [], a: 1 }, { upsert: true }), { message })
+          await rejects(d.updateAsync({ _id: [] }, { $set: { a: 1 } }, { upsert: true }), /_id/)
+          await unchanged()
+        })
+
+        it('does not replace a document, and is not inserted by an upsert', async function () {
+          const message = 'An update has to be a document or an object with modifiers'
+          for (const value of [...notDocuments, [], [{ a: 1 }]]) {
+            await rejects(d.updateAsync({}, value), { message })
+            await rejects(d.updateAsync({ _id: 4 }, value, { upsert: true }), { message })
+          }
+          await unchanged()
+        })
+
+        it('is refused for all documents if it is for one of them', async function () {
+          for (const update of [{ $set: { 'a.by': 'x' } }, { $inc: { 'a.b': 1 } }, { $set: { c: 1 }, $push: { 'a.c': 1 } }, { $set: { 'list.-1': 1 } }]) {
+            await rejects(d.updateAsync({}, update, { multi: true }), /^Error: Can't change the field "/)
+          }
+          await rejects(d.updateAsync({ a: new Date(6) }, { $set: { 'a.by': 'x' } }, { upsert: true }), /"a" holds a date/)
+          await unchanged()
+        })
+
+        it('can not be made with a path through __proto__, nor with a projection', async function () {
+          const { propertyIsEnumerable } = Object.prototype
+          try {
+            await rejects(d.updateAsync({ _id: 1 }, { $set: { '__proto__.x': 1 } }), /__proto__/)
+            await rejects(d.updateAsync({ _id: 4 }, { $set: { 'a.__proto__.x': 1 } }, { upsert: true }), /__proto__/)
+            for (const field of ['__proto__.propertyIsEnumerable', 'constructor.prototype.propertyIsEnumerable', 'constructor', '__proto__', 'a.constructor']) {
+              deepStrictEqual(await d.findOneAsync({ _id: 1 }, { [field]: 1 }), { _id: 1 })
+              deepStrictEqual(await d.findOneAsync({ _id: 1 }, { [field]: 0 }), { _id: 1, a: { b: 1 }, list: [1] })
+              deepStrictEqual(await d.findAsync({ [field]: { $exists: true } }).sort({ [field]: 1 }), [])
+            }
+            assert.isUndefined(({}).x)
+            assert.strictEqual(Object.prototype.propertyIsEnumerable, propertyIsEnumerable)
+          } finally {
+            Object.prototype.propertyIsEnumerable = propertyIsEnumerable // eslint-disable-line no-extend-native
+            delete Object.prototype.x
+          }
+          await unchanged()
+        })
+      })
+    }
+  })
+
   describe('Values which change when they are saved', function () {
     const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')], ['Infinity', Infinity], ['-Infinity', -Infinity]]
     const load = async () => {
@@ -3994,10 +4073,10 @@ describe('Database', function () {
       await rejects(d.insertAsync({ _id: 2 }), { errorType: 'uniqueViolated' })
       await d.insertAsync({ _id: 2, x: 2 })
       await rejects(d.updateAsync({ _id: 2 }, proto), { errorType: 'uniqueViolated' })
-      await d.updateAsync({ _id: 1 }, { $set: proto })
-      await rejects(d.insertAsync({ _id: 3 }), { errorType: 'uniqueViolated' })
+      await rejects(d.updateAsync({ _id: 1 }, { $set: proto }), /__proto__/)
+      await d.updateAsync({ _id: 1 }, { $set: { a: proto } })
 
-      deepStrictEqual((await load()).getAllData(), [{ _id: 1 }, { _id: 2, x: 2 }])
+      deepStrictEqual((await load()).getAllData(), [{ _id: 1, a: {} }, { _id: 2, x: 2 }])
     })
 
     it('Documents are the same before and after loading', async function () {

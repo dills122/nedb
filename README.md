@@ -298,12 +298,13 @@ The functions ending in `Async` always give you the error through their promise.
 
 ### Inserting documents
 
-A document is an object. Its fields can hold strings, numbers, booleans, dates,
-`null`, arrays and other objects.
+A document is an object, and anything else is refused. Its fields can hold strings,
+numbers, booleans, dates, `null`, arrays and other objects.
 
 - Without an `_id`, the document gets one, with 16 letters and digits. An `_id`
-  can't be changed later.
-- Field names can't start with `$`, and can't contain a `.`.
+  can't be changed later, and can't be an empty array.
+- Field names can't start with `$`, and can't contain a `.`. A field called
+  `__proto__` is left out.
 - Some values can't be saved in a datafile, so they are changed when you insert a
   document or update it. You get the changed document back, and it stays the same
   after loading:
@@ -590,6 +591,11 @@ changes documents which match `query`. `update` is one of these:
   `$max`, and for arrays `$push`, `$pop`, `$addToSet`, `$pull`, `$each` and
   `$slice`. You can use the dot notation. A field which doesn't exist yet is
   created, but `$pop` and `$pull` fail if there is no array.
+
+  A path can go through objects and arrays, as in `a.b` and `list.0`. If it goes
+  through anything else, such as a date or `null`, you get an error, and no document
+  is changed. The same happens if the name in an array isn't a position, or is one
+  more than 1,500,000 beyond its end. Only `$unset` does nothing then.
 
 You can't use both at once. The options are:
 

@@ -14,6 +14,14 @@
   So the document you get back from `insert({ a: Infinity })` has `a: null`, and a search for `Infinity` finds nothing. If you
   use `$min` or `$max` on a field, leave it out at first, and don't start with `Infinity`. Datastores which are in memory only
   keep these values.
+- What can't be saved is refused with an error, and nothing is changed, also in a datastore which is in memory only. Before, most
+  of these calls succeeded, but the change was gone after loading, or the datafile couldn't be loaded anymore:
+  - Documents which aren't objects, such as `insert('text')` or `insert([[doc]])`, and updates with a date or an array.
+  - An `_id` which is an empty array.
+  - Modifiers with a path through something which isn't an object or an array, such as `$set: { 'createdAt.by': 'me' }` or a path
+    through `null`.
+  - Modifiers with a name in an array which isn't a position, such as `list.-1` or `list.length`, or with a position more than
+    1,500,000 beyond its end.
 
 ### Fixed
 
@@ -22,6 +30,14 @@
   `{ a: undefined }` next to `{}`. Before, it accepted both, and the datafile couldn't be loaded anymore. If these were `_id`s,
   only one of the documents was left after loading.
 - `$addToSet` doesn't add values such as `Infinity` or `{ a: undefined }` again after loading.
+- `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
+
+### Security
+
+- Updates and projections can't change the prototype of all objects anymore (known as CVE-2021-23395 for `nedb`). Before,
+  `$set: { '__proto__.x': 1 }` gave every object in your program a field `x`, and a projection could remove functions such as
+  `toString` from them. If your app passes on modifiers or projections from outside, please update. Modifiers with a path through
+  `__proto__` are refused now, and a field called `__proto__` is left out of documents.
 
 ### Improved
 
