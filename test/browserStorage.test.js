@@ -430,6 +430,25 @@ describe('Browser storage', function () {
       assert.deepEqual(driver.stored, {})
     })
 
+    it('A save which has to rewrite the datastore keeps what another tab appends in the meantime', async function () {
+      const damaged = '{"$$block":["00000000"]}\n{"_id":"1"}\n'
+      driver.stored.d = damaged
+      const db = new Datastore({ filename: 'd' })
+      const warned = new Promise(resolve => db.on('warning', resolve))
+      driver.fail.setItem = failure
+      await db.loadDatabaseAsync() // The copy has failed
+      assert.isNull((await warned).copy)
+      assert.deepEqual(driver.stored, { d: damaged })
+
+      let otherTab
+      driver.duringRead = () => { otherTab = storage.appendFileAsync('d', '{"_id":"other"}\n') }
+      await db.insertAsync({ _id: '2' })
+      await otherTab
+      assert.equal(withoutCheckLines(driver.stored.d), '{"_id":"1"}\n{"_id":"2"}\n{"_id":"other"}\n')
+      const { d, ...copies } = driver.stored
+      assert.deepEqual(Object.values(copies), [damaged])
+    })
+
     it('Compacting does not need the lock, an append which overlaps writes back all that was there', async function () {
       const tab1 = await openAsync()
       await tab1.insertAsync({ _id: '1' })
