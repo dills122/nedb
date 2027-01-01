@@ -1243,6 +1243,77 @@ describe('Persistence', function () {
     })
   }) // ==== End of 'Prevent dataloss when persisting data' ====
 
+  describe('Partial writes', function () {
+    const { appendFile, stat, truncate } = fs.promises
+    const diskFull = new Error('ENOSPC: no space left on device')
+    const newDb = 'workspace/partial.db'
+
+    beforeEach(() => fs.rmSync(newDb, { force: true }))
+
+    afterEach(function () {
+      Object.assign(fs.promises, { appendFile, stat, truncate })
+      fs.rmSync(newDb, { force: true })
+    })
+
+    // The next append writes part of its data then fails, the following ones work
+    const failNextAppendAfter = nbChars => {
+      fs.promises.appendFile = async (filename, data) => {
+        fs.promises.appendFile = appendFile
+        fs.appendFileSync(filename, data.substring(0, nbChars))
+        throw diskFull
+      }
+    }
+
+    const failsWith = async (promise, expected) => assert.strictEqual(await promise.catch(e => e), expected)
+
+    const checkReloadedIds = async expected => {
+      const db = new Datastore({ filename: testDb, corruptAlertThreshold: 0 })
+      await db.loadDatabaseAsync()
+      assert.deepEqual(db.getAllData().map(doc => doc._id).sort(), expected)
+    }
+
+    it('A line that was partially written does not corrupt the next one', async function () {
+      failNextAppendAfter(8)
+      await failsWith(d.insertAsync({ _id: 'failed' }), diskFull)
+      await d.insertAsync({ _id: 'next' })
+      await checkReloadedIds(['next'])
+    })
+
+    it('Documents of a failed batch insert do not come back after a reload, even if their line was fully written', async function () {
+      failNextAppendAfter(20) // First line and part of the second one
+      await failsWith(d.insertAsync([{ _id: 'failed1' }, { _id: 'failed2' }]), diskFull)
+      await checkReloadedIds([])
+    })
+
+    it('A failed append leaves the file at its previous size in bytes, or empty if it did not exist', async function () {
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), '')
+
+      await storage.appendFileAsync(newDb, 'é€😀\n', 'utf8')
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), 'é€😀\n')
+    })
+
+    it('The error of the append is returned even if the file can not be cut back', async function () {
+      for (const brokenTruncate of [async () => { throw new Error('truncate') }, () => { throw new Error('truncate') }]) {
+        fs.promises.truncate = brokenTruncate
+        failNextAppendAfter(3)
+        await failsWith(storage.appendFileAsync(newDb, 'line\n', 'utf8'), diskFull)
+      }
+    })
+
+    it('Nothing is written or cut if the size of the file can not be read', async function () {
+      const statError = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+      fs.writeFileSync(newDb, 'line\n')
+      fs.promises.stat = async () => { throw statError }
+      failNextAppendAfter(3)
+      await failsWith(storage.appendFileAsync(newDb, 'next\n', 'utf8'), statError)
+      assert.equal(fs.readFileSync(newDb, 'utf8'), 'line\n')
+    })
+  }) // ==== End of 'Partial writes' ====
+
   describe('dropDatabase', function () {
     it('deletes data in memory', done => {
       const inMemoryDB = new Datastore({ inMemoryOnly: true })

@@ -2,10 +2,11 @@
 const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
-const { apply, each, waterfall } = require('./utils.test.js')
+const { apply, each, wait, waterfall } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
+const storage = require('../lib/storage')
 const { callbackify } = require('util')
 const { rejects } = require('assert')
 const reloadTimeUpperBound = 200 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
@@ -706,6 +707,214 @@ describe('Database', function () {
       })
     })
   }) // ==== End of '#getCandidates' ==== //
+
+  describe('Failed writes to the datafile', function () {
+    const { appendFileAsync } = storage
+    const diskFull = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+    const ids = docs => docs.map(doc => doc._id).sort()
+
+    const breakDisk = () => { storage.appendFileAsync = async () => { throw diskFull } }
+    const repairDisk = () => { storage.appendFileAsync = appendFileAsync }
+
+    beforeEach(async function () {
+      await d.ensureIndexAsync({ fieldName: 'a', unique: true })
+      await d.insertAsync([{ _id: '1', a: 1 }, { _id: '2', a: 2 }])
+    })
+
+    afterEach(repairDisk)
+
+    // The very same error, not only one that looks like it
+    const failsWith = async (promise, expected) => assert.strictEqual(await promise.catch(e => e), expected)
+
+    // Check the data through both the _id index and the secondary index, then on a fresh load of the datafile
+    const checkNothingChanged = async (expected = [{ _id: '1', a: 1 }, { _id: '2', a: 2 }]) => {
+      repairDisk()
+      assert.deepEqual(await d.findAsync({}).sort({ _id: 1 }), expected)
+      assert.deepEqual(await d.findAsync({ a: { $gte: 0 } }), expected)
+
+      const reloaded = new Datastore({ filename: testDb })
+      await reloaded.loadDatabaseAsync()
+      assert.deepEqual(await reloaded.findAsync({}).sort({ _id: 1 }), expected)
+      assert.deepEqual(Object.keys(reloaded.indexes), Object.keys(d.indexes))
+    }
+
+    it('An insert that could not be persisted is rolled back in memory', async function () {
+      breakDisk()
+      await failsWith(d.insertAsync({ _id: 'ghost', a: 3 }), diskFull)
+      await checkNothingChanged()
+    })
+
+    it('A batch insert that could not be persisted is rolled back in memory', async function () {
+      breakDisk()
+      await failsWith(d.insertAsync([{ _id: 'ghost1', a: 3 }, { _id: 'ghost2', a: 4 }]), diskFull)
+      await checkNothingChanged()
+    })
+
+    it('An update that could not be persisted is rolled back in memory', async function () {
+      breakDisk()
+      await failsWith(d.updateAsync({}, { $inc: { a: 1 } }, { multi: true }), diskFull)
+      await checkNothingChanged()
+    })
+
+    it('An upsert that could not be persisted is rolled back in memory', async function () {
+      breakDisk()
+      await failsWith(d.updateAsync({ _id: 'ghost' }, { $set: { a: 3 } }, { upsert: true }), diskFull)
+      await checkNothingChanged()
+    })
+
+    it('A remove that could not be persisted is rolled back in memory', async function () {
+      breakDisk()
+      await failsWith(d.removeAsync({}, { multi: true }), diskFull)
+      await checkNothingChanged()
+    })
+
+    it('A change whose serialization hook fails is rolled back in memory', async function () {
+      const hookError = new Error('hook')
+      const { afterSerialization } = d.persistence
+      d.persistence.afterSerialization = async () => { throw hookError }
+
+      await failsWith(d.insertAsync({ _id: 'ghost', a: 3 }), hookError)
+      await failsWith(d.updateAsync({}, { $inc: { a: 1 } }, { multi: true }), hookError)
+      await failsWith(d.removeAsync({}, { multi: true }), hookError)
+
+      d.persistence.afterSerialization = afterSerialization
+      await checkNothingChanged()
+    })
+
+    describe('With an index created meanwhile', function () {
+      let indexCreation
+
+      // ensureIndex changes the memory right away, so it can add a constraint that the previous state violates while a write
+      // is pending
+      const failAppendAfterCreatingIndex = options => {
+        storage.appendFileAsync = async () => {
+          repairDisk()
+          // Already handled here, as it can be rejected before a test gets to it
+          indexCreation = d.ensureIndexAsync({ fieldName: 'b', ...options }).then(() => null, e => e)
+          throw diskFull
+        }
+      }
+
+      const docsWithB = [{ _id: '1', a: 1, b: 1 }, { _id: '2', a: 2, b: 1 }]
+
+      it('The write error is still returned if a unique index created meanwhile prevents undoing a remove', async function () {
+        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
+        failAppendAfterCreatingIndex({ unique: true, expireAfterSeconds: 3600 })
+        await failsWith(d.removeAsync({ _id: '2' }), diskFull)
+
+        // Keeping the index would lose the document, or make the datafile impossible to load
+        assert.equal((await indexCreation).errorType, 'uniqueViolated')
+        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+        assert.deepEqual(d.ttlIndexes, {})
+        await checkNothingChanged(docsWithB)
+      })
+
+      it('The write error is still returned if a unique index created meanwhile prevents undoing an update', async function () {
+        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
+        failAppendAfterCreatingIndex({ unique: true })
+        await failsWith(d.updateAsync({ _id: '2' }, { $set: { b: 2 } }), diskFull)
+
+        assert.equal((await indexCreation).errorType, 'uniqueViolated')
+        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+        await checkNothingChanged(docsWithB)
+      })
+
+      it('An index that fits the previous state is kept, without the changes that were undone', async function () {
+        failAppendAfterCreatingIndex()
+        await failsWith(d.insertAsync({ _id: 'ghost', a: 3, b: 1 }), diskFull)
+
+        assert.isNull(await indexCreation)
+        assert.deepEqual(ids(d.indexes.b.getAll()), ['1', '2'])
+        await checkNothingChanged()
+      })
+    })
+
+    it('Undoing a remove also works when the query matches several values of an indexed array', async function () {
+      await d.ensureIndexAsync({ fieldName: 'tags' })
+      await d.updateAsync({ _id: '1' }, { $set: { tags: [1, 2, 3] } })
+      breakDisk()
+      await failsWith(d.removeAsync({ tags: { $gt: 0 } }, { multi: true }), diskFull)
+      repairDisk()
+      assert.deepEqual(await d.findAsync({ tags: 2 }), [{ _id: '1', a: 1, tags: [1, 2, 3] }])
+
+      // Used to fail with a unique constraint violation on _id
+      const { numAffected } = await d.updateAsync({ tags: { $gt: 0 } }, { $set: { b: 1 } }, { multi: true })
+      assert.equal(numAffected, 1)
+    })
+
+    it('Undoing a remove also works for a document whose _id is an array', async function () {
+      await d.insertAsync({ _id: [1, 2], a: 3 })
+      breakDisk()
+      await failsWith(d.removeAsync({}, { multi: true }), diskFull)
+      repairDisk()
+      assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
+      assert.deepEqual(await d.findAsync({ a: 3 }), [{ _id: [1, 2], a: 3 }])
+      assert.equal(await d.removeAsync({}, { multi: true }), 3)
+    })
+
+    it('If the query of a remove throws on a document, the ones matched before it stay in memory', async function () {
+      let calls = 0
+      const boom = new Error('boom')
+      const $where = () => {
+        calls += 1
+        if (calls === 2) throw boom
+        return true
+      }
+
+      await failsWith(d.removeAsync({ $where }, { multi: true }), boom)
+      await checkNothingChanged()
+    })
+
+    describe('Of expired documents', function () {
+      let warnings
+
+      beforeEach(async function () {
+        warnings = []
+        d.on('warning', w => warnings.push(w))
+        await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
+        await d.insertAsync([{ _id: '3', a: 3, at: new Date(0) }, { _id: '4', a: 4, at: new Date(0) }])
+      })
+
+      it('Expired documents that can not be removed from the datafile are left out of the results without failing the query', async function () {
+        breakDisk()
+        assert.deepEqual(ids(await d.findAsync({})), ['1', '2'])
+        assert.equal(d.getAllData().length, 4)
+
+        // They are removed by the next query that finds them once the disk works again
+        repairDisk()
+        assert.deepEqual(ids(await d.findAsync({})), ['1', '2'])
+        assert.equal(d.getAllData().length, 2)
+        await checkNothingChanged()
+      })
+
+      it('Warns once while expired documents can\'t be removed', async function () {
+        let attempts = 0
+        storage.appendFileAsync = async () => {
+          attempts += 1
+          throw diskFull
+        }
+        for (let i = 0; i < 3; i += 1) assert.deepEqual(ids(await d.findAsync({})), ['1', '2'])
+        await wait(20) // warnings are sent from a timer
+        assert.equal(attempts, 3) // each query stops at the first failure
+
+        assert.equal(warnings.length, 1)
+        const [{ type, operation, error, message }] = warnings
+        assert.deepEqual({ type, operation }, { type: 'unhandled-error', operation: 'expire' })
+        assert.strictEqual(error, diskFull)
+        assert.include(message, 'ENOSPC')
+        assert.notInclude(message, diskFull.message)
+
+        // A removal that works ends the problem, so a later one is reported again
+        repairDisk()
+        await d.findAsync({})
+        await d.insertAsync({ _id: '5', a: 5, at: new Date(0) })
+        breakDisk()
+        for (let i = 0; i < 3; i += 1) assert.deepEqual(ids(await d.findAsync({})), ['1', '2'])
+        await wait(20)
+        assert.equal(warnings.length, 2)
+      })
+    })
+  }) // ==== End of 'Failed writes to the datafile' ==== //
 
   describe('Find', function () {
     it('Can find all documents if an empty query is used', function (done) {
