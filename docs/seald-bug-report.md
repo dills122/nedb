@@ -273,9 +273,29 @@ Prints `false`, should be `true`.
 key starting with `$$` count as damaged if there are no others. Next to others, they
 can come from NeDB: `removeIndex()` without a name writes the line `{}`.
 
+### 13. A document with the field `$$deleted` is gone after loading
+
+Also in 2.1.0.
+
+```js
+import Datastore from '@seald-io/nedb'
+const db = new Datastore({ filename: 'test.db', autoload: true })
+await db.insertAsync([{ _id: 'a' }, { _id: 'b' }])
+await db.updateAsync({ _id: 'a' }, { $set: { $$deleted: true } }).catch(() => {})
+await db.loadDatabaseAsync()
+console.log(await db.countAsync({}))
+```
+
+Prints `1`, should be `2`. `insert` accepts such a document, too, and one with
+`$$date: 5`, which becomes a date without an `_id`.
+
+**Cause:** `checkKey` accepts the keys which NeDB uses in the datafile itself.
+**Our solution:** documents which are inserted or updated can't have any key with
+`$` at their top level.
+
 ## The datafile can't be opened
 
-### 13. A half-written last line
+### 14. A half-written last line
 
 This is what a crash during a save leaves behind.
 
@@ -293,7 +313,7 @@ of `corruptAlertThreshold`.
 **Our solution:** a last line which can't be read and has no `\n` at its end
 doesn't count as damage.
 
-### 14. `ensureIndex` before loading writes to a file nobody has checked
+### 15. `ensureIndex` before loading writes to a file nobody has checked
 
 Also in 2.1.0.
 
@@ -312,7 +332,7 @@ the index is lost, and the file counts as damaged. `removeIndex` does the same.
 **Our solution:** before loading, only change the memory. Loading saves these
 changes.
 
-### 15. `NaN` and `null` in a unique index
+### 16. `NaN` and `null` in a unique index
 
 Also in 2.1.0.
 
@@ -334,7 +354,7 @@ solution:** `NaN` and invalid dates count as equal to `null`, so the second inse
 is refused. `Infinity` and `undefined` inside an array still have this problem in
 our version.
 
-### 16. A duplicate, and then `removeIndex`
+### 17. A duplicate, and then `removeIndex`
 
 ```js
 import fs from 'fs'
@@ -356,7 +376,7 @@ Prints `error`, should be `loaded`.
 the datafile. **Our solution:** a removed index keeps refusing documents until its
 removal is saved.
 
-### 17. Indexes from older versions of NeDB
+### 18. Indexes from older versions of NeDB
 
 Older versions accept a comma in the name of an indexed field, and a list for the
 path to a field. Both end up in the datafile:
@@ -379,7 +399,7 @@ Prints `error error`, should be `loaded loaded`.
 comma, the index is left out, and we report that with an event. A list is read as
 the path `a.b`.
 
-### 18. `ensureIndex` with other options than in the datafile
+### 19. `ensureIndex` with other options than in the datafile
 
 If it is called before loading has ended, for example after adding `unique` to a
 program which uses `autoload`:
@@ -406,7 +426,7 @@ until the first load has ended, the options of the call win.
 
 ## A failed save isn't undone
 
-### 19. Memory and datafile differ after a failed save
+### 20. Memory and datafile differ after a failed save
 
 ```js
 import fs from 'fs'
@@ -431,7 +451,7 @@ the next compaction saves changes which were reported as failed.
 
 **Our solution:** if saving fails, undo the change in all indexes.
 
-### 20. A failed save leaves a part of the line in the datafile
+### 21. A failed save leaves a part of the line in the datafile
 
 For example if the disk is full. The next save then continues on this line.
 
@@ -460,7 +480,7 @@ Prints `0`, should be `1`.
 **Our solution:** look at the size of the file before every save, and cut it back
 if the save fails. This makes single inserts about 25% slower.
 
-### 21. Errors while flushing become a `TypeError`
+### 22. Errors while flushing become a `TypeError`
 
 On some systems, a folder can't be opened for flushing. The comment in
 `flushToStorageAsync` says that this is ignored, but every compaction fails:
@@ -484,7 +504,7 @@ Prints `TypeError`, should be `loaded`.
 hides a real error from closing. **Our solution:** only close a file which was
 opened, and check the two errors separately.
 
-### 22. An expired document which can't be deleted fails the search
+### 23. An expired document which can't be deleted fails the search
 
 ```js
 import fs from 'fs'
@@ -503,7 +523,7 @@ save with an event. The next search tries again.
 
 ## Crashes
 
-### 23. A failed call without a callback
+### 24. A failed call without a callback
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -520,7 +540,7 @@ promise has no handler. Code written for the original NeDB often leaves out the
 callback. **Our solution:** report it with an event, and as a warning of Node.js if
 nobody listens.
 
-### 24. An error while reading the datafile
+### 25. An error while reading the datafile
 
 ```js
 import fs from 'fs'
@@ -538,7 +558,7 @@ Crashes, should print `EISDIR`.
 
 ## Indexes and results
 
-### 25. A `sparse` index leaves out dates and empty objects
+### 26. A `sparse` index leaves out dates and empty objects
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -555,7 +575,7 @@ Prints `0 accepted`, should be `1 refused`.
 only meant for an index over several fields. Dates have no such values. **Our
 solution:** only do this for an index over several fields.
 
-### 26. `expireAfterSeconds` is forgotten, or has no effect
+### 27. `expireAfterSeconds` is forgotten, or has no effect
 
 It isn't written to the datafile, and a later `ensureIndex` doesn't bring it back,
 because the index exists:
@@ -594,7 +614,7 @@ Prints `1 accepted`, should be `0 refused`.
 **Our solution:** save the option with the index, let `ensureIndex` add it to an
 index which exists, and refuse it for several fields.
 
-### 27. Removing an index over several fields with a list
+### 28. Removing an index over several fields with a list
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -612,7 +632,7 @@ the memory, so it is back after loading.
 
 **Our solution:** accept the same lists as `ensureIndex`, in any order.
 
-### 28. A search for a range returns a document several times
+### 29. A search for a range returns a document several times
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -626,7 +646,7 @@ Prints `3`, should be `1`.
 
 **Our solution:** leave out duplicates in `Index.getBetweenBounds`.
 
-### 29. `remove` counts a document several times if its `_id` is an array
+### 30. `remove` counts a document several times if its `_id` is an array
 
 Also in 2.1.0.
 
@@ -639,7 +659,7 @@ console.log(await db.removeAsync({}, { multi: true }))
 
 Prints `3`, should be `1`.
 
-### 30. Dates and values of updates are shared with your code
+### 31. Dates and values of updates are shared with your code
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -658,7 +678,7 @@ Prints `6 2`, should be `5 1`.
 
 **Our solution:** `deepCopy` also copies dates, and modifiers copy their values.
 
-### 31. A `remove` which fails has removed documents
+### 32. A `remove` which fails has removed documents
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -673,7 +693,7 @@ Prints `1`, should be `2`. With a datafile, the document is back after loading.
 
 **Our solution:** find all documents first, and only then remove them.
 
-### 32. `remove` fails in a datastore with more than about 125,000 documents
+### 33. `remove` fails in a datastore with more than about 125,000 documents
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -690,7 +710,7 @@ copy the list there.
 
 ## Others
 
-### 33. An extra argument for some callbacks
+### 34. An extra argument for some callbacks
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -704,7 +724,7 @@ Prints `2`, should be `1`.
 arguments, such as `async.waterfall`. `onload` gets no argument at all, although
 its type says `null`. **Our solution:** only pass `null`, always.
 
-### 34. The datafile becomes readable for everyone
+### 35. The datafile becomes readable for everyone
 
 Also in 2.1.0.
 
@@ -721,7 +741,7 @@ Prints `644`, should be `600`.
 **Our solution:** without the option `modes`, a rewritten file keeps the
 permissions of the previous one, and the owner and group if possible.
 
-### 35. Waiting calls let nothing else run
+### 36. Waiting calls let nothing else run
 
 ```js
 import Datastore from '@seald-io/nedb'
@@ -739,7 +759,7 @@ no requests, and a page doesn't react.
 **Cause:** each operation starts in a microtask of the one before. **Our
 solution:** every 10 ms, the queue lets other events through.
 
-### 36. Types which don't fit
+### 37. Types which don't fit
 
 These lines are right, but don't compile with `strict`:
 
@@ -758,7 +778,7 @@ db.update({}, { $set: { name: 'a' } }, (err, n) => console.log(n))
 Serve these two pages from `localhost`, next to `browser-version/out/nedb.min.js`.
 The result is in the console. The React Native storage has the same code.
 
-### 37. Errors of the storage are only logged
+### 38. Errors of the storage are only logged
 
 ```html
 <script src="nedb.min.js"></script>
@@ -776,7 +796,7 @@ An error while reading counts as an empty datastore, which the next compaction t
 saves. **Our solution:** pass on the errors, so the call fails, and the change is
 undone.
 
-### 38. Two tabs overwrite what the other one saved
+### 39. Two tabs overwrite what the other one saved
 
 Two datastores in one page show the same as two tabs:
 

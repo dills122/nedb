@@ -40,6 +40,8 @@ Documents:
 
 - `NaN` and invalid dates count as equal to `null` in sorting, unique indexes and `$addToSet`, because they are saved as
   `null`.
+- Documents with `$$deleted`, `$$date`, `$$indexCreated` or `$$indexRemoved` at their top level are refused, like any other
+  name with `$`. Before, one with `$$deleted: true` or a number in `$$date` was gone after loading.
 - `remove` counts a document once if its `_id` is an array. Before, it counted it once for each element.
 - `{ $size: '2' }` finds nothing. The length has to be a number.
 

@@ -216,6 +216,52 @@ describe('Database', function () {
       })
     })
 
+    describe('Keys which mean something in a line of the datafile', function () {
+      // Loading would take the first two for a removal and a date, and nothing would be left of the document
+      const entries = { $$deleted: true, $$date: 5, $$indexCreated: { fieldName: 'a' }, $$indexRemoved: 'a' }
+      const message = 'Field names cannot begin with the $ character'
+
+      for (const [key, value] of Object.entries(entries)) {
+        it(`Cannot save a document with ${key}`, async function () {
+          const doc = { _id: 'id1', a: 1 }
+          await d.insertAsync(doc)
+          const contents = fs.readFileSync(testDb, 'utf8')
+          const upsert = { upsert: true }
+
+          await assertRejects(d.insertAsync({ _id: 'id2', [key]: value }), message)
+          await assertRejects(d.insertAsync([{ _id: 'id2' }, { _id: 'id3', [key]: value }]), message)
+          await assertRejects(d.updateAsync({ _id: 'id1' }, { $set: { a: 2, [key]: value } }), message)
+          await assertRejects(d.updateAsync({ _id: 'id2' }, { $set: { a: 2, [key]: value } }, upsert), message)
+          // Like with any other key that starts with $, these could be modifiers
+          for (const options of [{}, upsert]) {
+            const query = { _id: options.upsert ? 'id2' : 'id1' }
+            await assertRejects(d.updateAsync(query, { [key]: value }, options), `Unknown modifier ${key}`)
+            await assertRejects(d.updateAsync(query, { a: 2, [key]: value }, options), 'You cannot mix modifiers and normal fields')
+          }
+
+          assert.deepEqual(d.getAllData(), [doc])
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+        })
+      }
+
+      it('They are still accepted in nested objects', async function () {
+        const docs = Object.entries(entries).map(([key, value], i) => ({ _id: `id${i}`, a: { [key]: value } }))
+        await d.insertAsync(docs)
+        await d.updateAsync({ _id: 'id0' }, { $set: { 'b.$$deleted': true } })
+        await d.loadDatabaseAsync()
+        assert.deepEqual(await d.findOneAsync({ _id: 'id0' }), { _id: 'id0', a: { $$deleted: true }, b: { $$deleted: true } })
+        assert.lengthOf(d.getAllData(), docs.length)
+      })
+
+      it('A datafile in which a document has one can still be loaded', async function () {
+        const lines = ['{"$$indexCreated":1,"_id":"id1"}', '{"$$indexRemoved":"a","_id":"id2"}', '{"$$deleted":true,"_id":"id3"}']
+        fs.writeFileSync(testDb, lines.join('\n') + '\n')
+        await d.loadDatabaseAsync()
+        assert.deepEqual(d.getAllData(), [{ _id: 'id1', $$indexCreated: 1 }, { _id: 'id2', $$indexRemoved: 'a' }])
+        assert.equal(fs.readFileSync(testDb, 'utf8'), lines.slice(0, 2).join('\n') + '\n')
+      })
+    })
+
     it('If an _id is already given when we insert a document, use that instead of generating a random one', function (done) {
       d.insert({ _id: 'test', stuff: true }, function (err, newDoc) {
         if (err) { return done(err) }
