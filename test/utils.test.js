@@ -1,6 +1,7 @@
 const { rejects } = require('assert')
 const { callbackify, promisify } = require('util')
 const { promises: fs, constants: fsConstants } = require('fs')
+const storage = require('../lib/storage')
 
 const waterfallAsync = async tasks => {
   for (const task of tasks) {
@@ -40,7 +41,21 @@ const existsCallback = (path, callback) => fs.access(path, fsConstants.FS_OK).th
 // The message has to be equal to a string, or match a regular expression
 const assertRejects = (promise, message) => rejects(promise, typeof message === 'string' ? { message } : message)
 
+// Have the datastore use another storage module, like the browser and react-native fields of package.json do. Returns a
+// function which undoes that
+const replaceStorage = replacement => {
+  const original = { ...storage }
+  const use = functions => {
+    for (const name of Object.keys(storage)) delete storage[name]
+    Object.assign(storage, functions)
+  }
+
+  use(replacement)
+  return () => use(original)
+}
+
 module.exports.assertRejects = assertRejects
+module.exports.replaceStorage = replaceStorage
 module.exports.whilst = whilst
 module.exports.apply = apply
 module.exports.waterfall = waterfall

@@ -12,6 +12,20 @@ const AsyncStorage = require('@react-native-async-storage/async-storage').defaul
 const { callbackify } = require('util')
 
 /**
+ * Wait for an operation of AsyncStorage. If it fails without giving a reason, the caller still needs an error.
+ * @param {Promise<*>} promise
+ * @return {Promise<*>}
+ * @private
+ */
+const withReasonAsync = async promise => {
+  try {
+    return await promise
+  } catch (err) {
+    throw err || new Error('AsyncStorage failed without giving a reason')
+  }
+}
+
+/**
  * Async version of {@link module:storageReactNative.exists}.
  * @param {string} file
  * @return {Promise<boolean>}
@@ -20,17 +34,12 @@ const { callbackify } = require('util')
  * @see module:storageReactNative.exists
  */
 const existsAsync = async file => {
-  try {
-    const value = await AsyncStorage.getItem(file)
-    if (value !== null) return true // Even if value is undefined, AsyncStorage returns null
-    return false
-  } catch (error) {
-    console.warn('NeDB - storage.react-native - existsAsync:', error)
-    return false
-  }
+  const value = await withReasonAsync(AsyncStorage.getItem(file))
+  return value !== null // Even if value is undefined, AsyncStorage returns null
 }
 /**
  * @callback module:storageReactNative~existsCallback
+ * @param {?Error} err
  * @param {boolean} exists
  */
 
@@ -53,16 +62,11 @@ const exists = callbackify(existsAsync)
  * @see module:storageReactNative.rename
  */
 const renameAsync = async (oldPath, newPath) => {
-  try {
-    const value = await AsyncStorage.getItem(oldPath)
-    if (value === null) await AsyncStorage.removeItem(newPath)
-    else {
-      await AsyncStorage.setItem(newPath, value)
-      await AsyncStorage.removeItem(oldPath)
-    }
-  } catch (err) {
-    console.warn('NeDB - storage.react-native - renameAsync:', err)
-    console.warn('An error happened while renaming, skip')
+  const value = await withReasonAsync(AsyncStorage.getItem(oldPath))
+  if (value === null) await withReasonAsync(AsyncStorage.removeItem(newPath))
+  else {
+    await withReasonAsync(AsyncStorage.setItem(newPath, value))
+    await withReasonAsync(AsyncStorage.removeItem(oldPath))
   }
 }
 
@@ -89,12 +93,7 @@ const rename = callbackify(renameAsync)
  */
 const writeFileAsync = async (file, data, options) => {
   // Options do not matter in react-native setup
-  try {
-    await AsyncStorage.setItem(file, data)
-  } catch (error) {
-    console.warn('NeDB - storage.react-native - writeFileAsync:', error)
-    console.warn('An error happened while writing, skip')
-  }
+  await withReasonAsync(AsyncStorage.setItem(file, data))
 }
 
 /**
@@ -121,13 +120,8 @@ const writeFile = callbackify(writeFileAsync)
  */
 const appendFileAsync = async (filename, toAppend, options) => {
   // Options do not matter in react-native setup
-  try {
-    const contents = (await AsyncStorage.getItem(filename)) || ''
-    await AsyncStorage.setItem(filename, contents + toAppend)
-  } catch (error) {
-    console.warn('NeDB - storage.react-native - appendFileAsync:', error)
-    console.warn('An error happened appending to file writing, skip')
-  }
+  const contents = await readFileAsync(filename)
+  await writeFileAsync(filename, contents + toAppend)
 }
 
 /**
@@ -146,19 +140,14 @@ const appendFile = callbackify(appendFileAsync)
  * @function
  * @param {string} filename
  * @param {object} [options]
- * @return {Promise<string>}
+ * @return {Promise<string>} Empty if there is none
  * @alias module:storageReactNative.readFileAsync
  * @async
  * @see module:storageReactNative.readFile
  */
 const readFileAsync = async (filename, options) => {
-  try {
-    return (await AsyncStorage.getItem(filename)) || ''
-  } catch (error) {
-    console.warn('NeDB - storage.react-native - readFileAsync:', error)
-    console.warn('An error happened while reading, skip')
-    return ''
-  }
+  // Options do not matter in react-native setup
+  return (await withReasonAsync(AsyncStorage.getItem(filename))) || ''
 }
 
 /**
@@ -181,12 +170,7 @@ const readFile = callbackify(readFileAsync)
  * @see module:storageReactNative.unlink
  */
 const unlinkAsync = async filename => {
-  try {
-    await AsyncStorage.removeItem(filename)
-  } catch (error) {
-    console.warn('NeDB - storage.react-native - unlinkAsync:', error)
-    console.warn('An error happened while unlinking, skip')
-  }
+  await withReasonAsync(AsyncStorage.removeItem(filename))
 }
 
 /**
@@ -245,8 +229,7 @@ const ensureDatafileIntegrity = callbackify(ensureDatafileIntegrityAsync)
  * @see module:storageReactNative.crashSafeWriteFileLines
  */
 const crashSafeWriteFileLinesAsync = async (filename, lines) => {
-  lines.push('') // Add final new line
-  await writeFileAsync(filename, lines.join('\n'))
+  await writeFileAsync(filename, [...lines, ''].join('\n')) // With a final new line
 }
 
 /**
@@ -269,6 +252,16 @@ const crashSafeWriteFileLines = callbackify(crashSafeWriteFileLinesAsync)
  * @async
  */
 const ensureParentDirectoryExistsAsync = async (file, mode) => Promise.resolve()
+
+/**
+ * Shim for {@link module:storageBrowser.withLockAsync}, only runs the task: the storage belongs to a single app.
+ * @param {string} filename
+ * @param {AsyncFunction} task
+ * @return {Promise<*>} Result of the task
+ * @alias module:storageReactNative.withLockAsync
+ * @async
+ */
+const withLockAsync = async (filename, task) => task()
 
 // Interface
 module.exports.exists = exists
@@ -299,3 +292,5 @@ module.exports.ensureDatafileIntegrity = ensureDatafileIntegrity
 module.exports.ensureDatafileIntegrityAsync = ensureDatafileIntegrityAsync
 
 module.exports.ensureParentDirectoryExistsAsync = ensureParentDirectoryExistsAsync
+
+module.exports.withLockAsync = withLockAsync

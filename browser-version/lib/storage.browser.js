@@ -17,6 +17,38 @@ const store = localforage.createInstance({
 })
 
 /**
+ * Wait for an operation of localforage. It can fail without giving a reason, but the caller needs an error.
+ * @param {Promise<*>} promise
+ * @return {Promise<*>}
+ * @private
+ */
+const withReasonAsync = async promise => {
+  try {
+    return await promise
+  } catch (err) {
+    throw err || new Error("The browser's storage failed without giving a reason")
+  }
+}
+
+/**
+ * Run a task while no other tab, and no other datastore of this tab, can run one for the same filename. It is needed if data is
+ * read and then written back or removed, otherwise what the others write in between is lost, or comes back.
+ *
+ * Browsers without the Web Locks API, or which don't offer it because the page isn't served over HTTPS, get no such protection.
+ * @param {string} filename
+ * @param {AsyncFunction} task Must not wait for another `withLockAsync` or `appendFileAsync` of the same filename, not even
+ * through a serialization hook: that one would wait for the task to finish.
+ * @return {Promise<*>} Result of the task. If the browser refuses the lock, rejects without running the task
+ * @alias module:storageBrowser.withLockAsync
+ * @async
+ */
+const withLockAsync = async (filename, task) => {
+  const locks = globalThis.navigator?.locks
+  if (!locks) return task()
+  return locks.request(`nedb:${filename}`, () => task()) // 2.1.0 uses the same name
+}
+
+/**
  * Returns Promise<true> if file exists.
  *
  * @param {string} file
@@ -25,14 +57,8 @@ const store = localforage.createInstance({
  * @alias module:storageBrowser.existsAsync
  */
 const existsAsync = async file => {
-  try {
-    const value = await store.getItem(file)
-    if (value !== null) return true // Even if value is undefined, localforage returns null
-    return false
-  } catch (error) {
-    console.warn('NeDB - storage.browser - existsAsync:', error)
-    return false
-  }
+  const value = await withReasonAsync(store.getItem(file))
+  return value !== null // Even if value is undefined, localforage returns null
 }
 
 /**
@@ -44,21 +70,16 @@ const existsAsync = async file => {
  * @async
  */
 const renameAsync = async (oldPath, newPath) => {
-  try {
-    const value = await store.getItem(oldPath)
-    if (value === null) await store.removeItem(newPath)
-    else {
-      await store.setItem(newPath, value)
-      await store.removeItem(oldPath)
-    }
-  } catch (err) {
-    console.warn('NeDB - storage.browser - renameAsync:', err)
-    console.warn('An error happened while renaming, skip')
+  const value = await withReasonAsync(store.getItem(oldPath))
+  if (value === null) await withReasonAsync(store.removeItem(newPath))
+  else {
+    await withReasonAsync(store.setItem(newPath, value))
+    await withReasonAsync(store.removeItem(oldPath))
   }
 }
 
 /**
- * Saves the item at given path.
+ * Saves the item at given path. It doesn't need a lock, since the value is replaced in one operation.
  * @param {string} file
  * @param {string} data
  * @param {object} [options]
@@ -68,16 +89,11 @@ const renameAsync = async (oldPath, newPath) => {
  */
 const writeFileAsync = async (file, data, options) => {
   // Options do not matter in browser setup
-  try {
-    await store.setItem(file, data)
-  } catch (error) {
-    console.warn('NeDB - storage.browser - writeFileAsync:', error)
-    console.warn('An error happened while writing, skip')
-  }
+  await withReasonAsync(store.setItem(file, data))
 }
 
 /**
- * Append to the item at given path.
+ * Append to the item at given path, under the lock of {@link module:storageBrowser.withLockAsync}.
  * @function
  * @param {string} filename
  * @param {string} toAppend
@@ -86,34 +102,24 @@ const writeFileAsync = async (file, data, options) => {
  * @alias module:storageBrowser.appendFileAsync
  * @async
  */
-const appendFileAsync = async (filename, toAppend, options) => {
+const appendFileAsync = (filename, toAppend, options) => withLockAsync(filename, async () => {
   // Options do not matter in browser setup
-  try {
-    const contents = (await store.getItem(filename)) || ''
-    await store.setItem(filename, contents + toAppend)
-  } catch (error) {
-    console.warn('NeDB - storage.browser - appendFileAsync:', error)
-    console.warn('An error happened appending to file writing, skip')
-  }
-}
+  const contents = await readFileAsync(filename)
+  await writeFileAsync(filename, contents + toAppend)
+})
 
 /**
  * Read data at given path.
  * @function
  * @param {string} filename
  * @param {object} [options]
- * @return {Promise<Buffer>}
+ * @return {Promise<string>} Empty if there is none
  * @alias module:storageBrowser.readFileAsync
  * @async
  */
 const readFileAsync = async (filename, options) => {
-  try {
-    return (await store.getItem(filename)) || ''
-  } catch (error) {
-    console.warn('NeDB - storage.browser - readFileAsync:', error)
-    console.warn('An error happened while reading, skip')
-    return ''
-  }
+  // Options do not matter in browser setup
+  return (await withReasonAsync(store.getItem(filename))) || ''
 }
 
 /**
@@ -125,12 +131,7 @@ const readFileAsync = async (filename, options) => {
  * @alias module:storageBrowser.unlink
  */
 const unlinkAsync = async filename => {
-  try {
-    await store.removeItem(filename)
-  } catch (error) {
-    console.warn('NeDB - storage.browser - unlinkAsync:', error)
-    console.warn('An error happened while unlinking, skip')
-  }
+  await withReasonAsync(store.removeItem(filename))
 }
 
 /**
@@ -171,8 +172,7 @@ const ensureDatafileIntegrityAsync = (filename) => Promise.resolve()
  * @alias module:storageBrowser.crashSafeWriteFileLinesAsync
  */
 const crashSafeWriteFileLinesAsync = async (filename, lines) => {
-  lines.push('') // Add final new line
-  await writeFileAsync(filename, lines.join('\n'))
+  await writeFileAsync(filename, [...lines, ''].join('\n')) // With a final new line
 }
 
 // Interface
@@ -189,6 +189,8 @@ module.exports.appendFileAsync = appendFileAsync
 module.exports.readFileAsync = readFileAsync
 
 module.exports.unlinkAsync = unlinkAsync
+
+module.exports.withLockAsync = withLockAsync
 
 module.exports.mkdirAsync = mkdirAsync
 

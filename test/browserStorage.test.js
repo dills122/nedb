@@ -1,0 +1,475 @@
+/* eslint-env mocha */
+/**
+ * Tests for the browser version of lib/storage.js, run in Node.js
+ * The real localforage is used, on top of an in-memory driver which can be told to fail
+ * See browser-version/test/testMultipleTabs.html for the same thing with real tabs
+ */
+const { assert } = require('chai')
+const Datastore = require('../lib/datastore')
+const { assertRejects, replaceStorage } = require('./utils.test.js')
+
+const localforagePath = require.resolve('localforage')
+const browserStoragePath = require.resolve('../browser-version/lib/storage.browser.js')
+
+// What the browser keeps, shared by all tabs
+// * fail[method] is the reason given when the next call to method is rejected
+// * duringRead is called once the next read got its value, which then takes some time to reach the reader
+const createDriver = name => {
+  const driver = { _driver: name, _support: true, stored: {}, fail: {}, duringRead: null, options: null }
+  driver._initStorage = async options => { driver.options = options }
+
+  const operation = (method, fn = () => {}) => {
+    driver[method] = (key, value) => new Promise((resolve, reject) => {
+      setImmediate(() => {
+        if (Object.hasOwn(driver.fail, method)) {
+          const reason = driver.fail[method]
+          delete driver.fail[method]
+          return reject(reason)
+        }
+        const result = fn(key, value)
+        if (method !== 'getItem' || !driver.duringRead) return resolve(result)
+
+        const hook = driver.duringRead
+        driver.duringRead = null
+        hook()
+        setTimeout(() => resolve(result), 50)
+      })
+    })
+  }
+
+  operation('getItem', key => Object.hasOwn(driver.stored, key) ? driver.stored[key] : null)
+  operation('setItem', (key, value) => {
+    driver.stored[key] = value
+    return value
+  })
+  operation('removeItem', key => { delete driver.stored[key] })
+  for (const method of ['clear', 'iterate', 'key', 'keys', 'length']) operation(method)
+
+  return driver
+}
+
+// Exclusive locks only, that's all we use. Node.js has the real ones from v24 on
+const createLocks = () => {
+  const tails = {}
+  const locks = { names: [], refuse: null }
+
+  locks.request = (name, fn) => {
+    if (locks.refuse) return Promise.reject(locks.refuse)
+    locks.names.push(name)
+    const result = (tails[name] || Promise.resolve()).then(() => fn({ name, mode: 'exclusive' }))
+    tails[name] = result.then(() => {}, () => {})
+    return result
+  }
+
+  return locks
+}
+
+const rows = contents => contents.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line))
+
+describe('Browser storage', function () {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const failure = new Error('QuotaExceededError')
+  const isFailure = err => err === failure
+  let driverCount = 0
+  let storage, store, driver, locks, restoreStorage
+
+  const setNavigator = value => {
+    Object.defineProperty(globalThis, 'navigator', { value, configurable: true, writable: true })
+  }
+
+  // As if the page was just opened
+  const requireBrowserStorage = () => {
+    delete require.cache[localforagePath]
+    delete require.cache[browserStoragePath]
+    const localforage = require('localforage')
+    const { createInstance } = localforage
+    localforage.createInstance = options => {
+      store = createInstance.call(localforage, options)
+      return store
+    }
+    return require(browserStoragePath)
+  }
+
+  const openAsync = async (options = {}) => {
+    const db = new Datastore({ filename: 'd', ...options })
+    await db.loadDatabaseAsync()
+    return db
+  }
+
+  const ids = db => db.getAllData().map(({ _id }) => _id).sort()
+
+  beforeEach(async function () {
+    locks = createLocks()
+    setNavigator({ locks })
+
+    storage = requireBrowserStorage()
+    restoreStorage = replaceStorage(storage)
+
+    driverCount += 1
+    driver = createDriver(`nedbTestDriver${driverCount}`)
+    // localforage first has to find out that none of its own drivers work in Node.js, or it would discard ours
+    await store.ready().catch(() => {})
+    await store.defineDriver(driver)
+    await store.setDriver(driver._driver)
+  })
+
+  afterEach(function () {
+    restoreStorage()
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else delete globalThis.navigator
+  })
+
+  after(function () {
+    delete require.cache[localforagePath]
+    delete require.cache[browserStoragePath]
+  })
+
+  describe('Errors', function () {
+    it('appendFileAsync reports a failed write', async function () {
+      driver.fail.setItem = failure
+      await assertRejects(storage.appendFileAsync('d', 'new\n', 'utf8'), isFailure)
+    })
+
+    it('appendFileAsync reports a failed read and leaves the stored data alone', async function () {
+      driver.stored.d = 'old\n'
+      driver.fail.getItem = failure
+      await assertRejects(storage.appendFileAsync('d', 'new\n', 'utf8'), isFailure)
+      assert.equal(driver.stored.d, 'old\n')
+    })
+
+    it('writeFileAsync and crashSafeWriteFileLinesAsync report a failed write', async function () {
+      driver.fail.setItem = failure
+      await assertRejects(storage.writeFileAsync('d', 'new\n'), isFailure)
+      driver.fail.setItem = failure
+      await assertRejects(storage.crashSafeWriteFileLinesAsync('d', ['new']), isFailure)
+    })
+
+    it('readFileAsync and existsAsync report a failed read', async function () {
+      driver.fail.getItem = failure
+      await assertRejects(storage.readFileAsync('d', 'utf8'), isFailure)
+      driver.fail.getItem = failure
+      await assertRejects(storage.existsAsync('d'), isFailure)
+    })
+
+    it('unlinkAsync reports a failed removal', async function () {
+      driver.fail.removeItem = failure
+      await assertRejects(storage.unlinkAsync('d'), isFailure)
+    })
+
+    for (const method of ['getItem', 'setItem']) {
+      it(`renameAsync reports a failed ${method} and leaves the stored data alone`, async function () {
+        driver.stored = { from: 'a\n', to: 'b\n' }
+        driver.fail[method] = failure
+        await assertRejects(storage.renameAsync('from', 'to'), isFailure)
+        assert.deepEqual(driver.stored, { from: 'a\n', to: 'b\n' })
+      })
+    }
+
+    it('renameAsync reports a failed removal, whether or not there was something to rename', async function () {
+      driver.stored.from = 'a\n'
+      driver.fail.removeItem = failure
+      await assertRejects(storage.renameAsync('from', 'to'), isFailure)
+      driver.fail.removeItem = failure
+      await assertRejects(storage.renameAsync('missing', 'to'), isFailure)
+    })
+
+    it('Reports an error even if the browser gives no reason for the failure', async function () {
+      const message = "The browser's storage failed without giving a reason"
+      for (const [method, run] of [
+        ['setItem', () => storage.writeFileAsync('d', 'new\n')],
+        ['setItem', () => storage.appendFileAsync('d', 'new\n')],
+        ['getItem', () => storage.readFileAsync('d')],
+        ['getItem', () => storage.existsAsync('d')],
+        ['removeItem', () => storage.unlinkAsync('d')]
+      ]) {
+        driver.fail[method] = null
+        await assertRejects(run(), message)
+      }
+    })
+
+    it('Reports an error if no storage is available at all', async function () {
+      // No driver set, and none of the default ones work in Node.js
+      await assertRejects(requireBrowserStorage().readFileAsync('d', 'utf8'), Error)
+    })
+
+    it('Reaches the callback of a datastore operation', function (done) {
+      const db = new Datastore({ filename: 'd', autoload: true })
+      db.insert({ _id: '1' }, err => {
+        assert.isNull(err)
+        driver.fail.setItem = failure
+        db.insert({ _id: '2' }, err => {
+          assert.strictEqual(err, failure)
+          assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }])
+          done()
+        })
+      })
+    })
+
+    it('A datastore whose data cannot be read is reported, not replaced by an empty one', async function () {
+      driver.stored.d = '{"_id":"1"}\n'
+      driver.fail.getItem = failure
+      await assertRejects(openAsync(), isFailure)
+      assert.equal(driver.stored.d, '{"_id":"1"}\n')
+    })
+
+    it('A failed insert, update, remove or ensureIndex is undone in memory', async function () {
+      const db = await openAsync()
+      await db.insertAsync({ _id: '1', a: 1 })
+      const saved = driver.stored.d
+
+      for (const run of [
+        () => db.insertAsync({ _id: '2', a: 2 }),
+        () => db.updateAsync({ _id: '1' }, { $set: { a: 3 } }),
+        () => db.removeAsync({ _id: '1' }),
+        () => db.ensureIndexAsync({ fieldName: 'a' })
+      ]) {
+        driver.fail.setItem = failure
+        await assertRejects(run(), isFailure)
+        assert.deepEqual(db.getAllData(), [{ _id: '1', a: 1 }])
+        assert.sameMembers(Object.keys(db.indexes), ['_id'])
+        assert.equal(driver.stored.d, saved)
+      }
+    })
+
+    it('Loading again changes nothing if reading fails', async function () {
+      const db = await openAsync()
+      await db.ensureIndexAsync({ fieldName: 'a' })
+      await db.insertAsync({ _id: '1', a: 1 })
+      const saved = driver.stored.d
+
+      driver.fail.getItem = failure
+      await assertRejects(db.loadDatabaseAsync(), isFailure)
+      assert.deepEqual(db.getAllData(), [{ _id: '1', a: 1 }])
+      assert.sameMembers(Object.keys(db.indexes), ['_id', 'a'])
+      assert.equal(driver.stored.d, saved)
+
+      await db.insertAsync({ _id: '2', a: 2 })
+      assert.deepEqual(ids(await openAsync()), ['1', '2'])
+    })
+
+    it('Loading keeps what was read if only rewriting it fails', async function () {
+      const tab1 = await openAsync()
+      const tab2 = await openAsync()
+      await tab2.insertAsync({ _id: '1' })
+
+      driver.fail.setItem = failure
+      await assertRejects(tab1.loadDatabaseAsync(), isFailure)
+      assert.deepEqual(ids(tab1), ['1'])
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }])
+
+      await tab1.insertAsync({ _id: '2' })
+      assert.deepEqual(ids(await openAsync()), ['1', '2'])
+    })
+
+    it('dropDatabase reports data which cannot be looked up or removed', async function () {
+      for (const method of ['getItem', 'removeItem']) {
+        const db = await openAsync()
+        await db.insertAsync({ _id: method })
+        driver.fail[method] = failure
+        await assertRejects(db.dropDatabaseAsync(), isFailure)
+        assert.include(driver.stored.d, method)
+
+        await db.dropDatabaseAsync()
+        assert.deepEqual(driver.stored, {})
+      }
+    })
+  })
+
+  describe('Basic behavior', function () {
+    it('Creates, appends to, reads, renames and removes data stored as one string per datastore', async function () {
+      await storage.appendFileAsync('d', 'a\n', 'utf8')
+      await storage.appendFileAsync('d', 'b\n')
+      assert.deepEqual(driver.stored, { d: 'a\nb\n' })
+      await storage.renameAsync('d', 'e')
+      assert.deepEqual(driver.stored, { e: 'a\nb\n' })
+      assert.equal(await storage.readFileAsync('e', 'utf8'), 'a\nb\n')
+      assert.isTrue(await storage.existsAsync('e'))
+      await storage.renameAsync('missing', 'e')
+      assert.deepEqual(driver.stored, {})
+      assert.strictEqual(await storage.readFileAsync('e', 'utf8'), '')
+      assert.isFalse(await storage.existsAsync('e'))
+      await storage.writeFileAsync('f', 'c\n')
+      await storage.crashSafeWriteFileLinesAsync('g', ['d', 'e'])
+      await storage.crashSafeWriteFileLinesAsync('h', [])
+      assert.deepEqual(driver.stored, { f: 'c\n', g: 'd\ne\n', h: '' })
+      await storage.unlinkAsync('f')
+      assert.deepEqual(driver.stored, { g: 'd\ne\n', h: '' })
+    })
+
+    it('Uses the same names as 2.1.0, or its data would not be found', async function () {
+      await storage.writeFileAsync('d', '')
+      assert.include(driver.options, { name: 'NeDB', storeName: 'nedbdata' })
+      assert.deepEqual(Object.keys(driver.stored), ['d'])
+    })
+
+    it('Does not change the lines and options it is given', async function () {
+      const lines = Object.freeze(['a', 'b'])
+      const options = Object.freeze({ encoding: 'utf8', mode: undefined })
+      const modes = Object.freeze({ fileMode: undefined, dirMode: 0o755 })
+      await storage.crashSafeWriteFileLinesAsync('d', lines, modes)
+      await storage.appendFileAsync('d', 'c\n', options)
+      assert.equal(driver.stored.d, 'a\nb\nc\n')
+    })
+
+    it('Still works without the Web Locks API', async function () {
+      for (const navigator of [{}, undefined]) {
+        setNavigator(navigator)
+        driver.stored.d = '{"_id":"1"}\n'
+        const db = await openAsync()
+        await db.insertAsync({ _id: '2' })
+        assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }, { _id: '2' }])
+        await db.dropDatabaseAsync()
+        assert.deepEqual(driver.stored, {})
+      }
+    })
+  })
+
+  describe('Several tabs using the same datastore', function () {
+    it('Appends made at the same time are all kept', async function () {
+      const tabs = [new Datastore({ filename: 'd', autoload: true }), new Datastore({ filename: 'd', autoload: true })]
+
+      await Promise.all(tabs.map(async (db, tab) => {
+        for (let n = 0; n < 20; n += 1) await db.insertAsync({ tab, n })
+      }))
+      assert.equal(rows(driver.stored.d).length, 40)
+    })
+
+    it('Opening the datastore keeps what another tab appends in the meantime', async function () {
+      const tab1 = await openAsync()
+      await tab1.insertAsync({ _id: '1' })
+
+      // The other tab inserts just after this one read the data, and before it writes them back compacted
+      let insertion
+      driver.duringRead = () => { insertion = tab1.insertAsync({ _id: '2' }) }
+      await openAsync()
+      await insertion
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }, { _id: '2' }])
+    })
+
+    it('Dropping the datastore is not undone by what another tab appends in the meantime', async function () {
+      const tab1 = await openAsync()
+      await tab1.insertAsync({ _id: '1' })
+      const tab2 = await openAsync()
+
+      // The datastore is dropped just after the other tab read the data, and before it writes them back with its own line
+      let drop
+      driver.duringRead = () => { drop = tab2.dropDatabaseAsync() }
+      await tab1.insertAsync({ _id: '2' })
+      await drop
+      assert.deepEqual(driver.stored, {})
+    })
+
+    it('Compacting does not need the lock, an append which overlaps writes back all that was there', async function () {
+      const tab1 = await openAsync()
+      await tab1.insertAsync({ _id: '1' })
+      await tab1.updateAsync({ _id: '1' }, { $set: { a: 1 } })
+      const tab2 = await openAsync()
+
+      let compaction
+      driver.duringRead = () => { compaction = tab1.compactDatafileAsync() }
+      await tab2.insertAsync({ _id: '2' })
+      await compaction
+      assert.sameDeepMembers((await openAsync()).getAllData(), [{ _id: '1', a: 1 }, { _id: '2' }])
+    })
+
+    it('A tab which failed to append or to load does not block the others', async function () {
+      const tab1 = await openAsync()
+      const tab2 = await openAsync()
+      await tab1.insertAsync({ _id: '1' })
+
+      driver.fail.setItem = new Error('Failed append')
+      await assertRejects(tab1.insertAsync({ _id: '2' }), 'Failed append')
+      driver.fail.getItem = new Error('Failed load')
+      await assertRejects(openAsync(), 'Failed load')
+      await tab2.insertAsync({ _id: '3' })
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }, { _id: '3' }])
+    })
+
+    it('A serialization hook which throws during a load does not block the others', async function () {
+      let broken = false
+      const tab1 = await openAsync()
+      const tab2 = new Datastore({
+        filename: 'd',
+        testSerializationHooks: false, // That check would fail before the load takes the lock
+        afterSerialization: s => {
+          if (broken) throw new Error('Broken hook')
+          return s
+        },
+        beforeDeserialization: s => s
+      })
+
+      await tab1.insertAsync({ _id: '1' })
+      broken = true
+      await assertRejects(tab2.loadDatabaseAsync(), 'Broken hook')
+      assert.deepEqual(locks.names, ['nedb:d', 'nedb:d', 'nedb:d'])
+      await tab1.insertAsync({ _id: '2' })
+      assert.deepEqual(rows(driver.stored.d), [{ _id: '1' }, { _id: '2' }])
+    })
+
+    // ensureIndex and removeIndex can be called while a load runs. They must not wait for each other forever
+    it('Indexes can be created and removed while the datastore is being loaded', async function () {
+      const tab1 = await openAsync()
+      await tab1.ensureIndexAsync({ fieldName: 'a', unique: true })
+      await tab1.insertAsync({ _id: '1', a: 1 })
+
+      const tab2 = new Datastore({ filename: 'd' })
+      let creation
+      driver.duringRead = () => { creation = tab2.ensureIndexAsync({ fieldName: 'b' }) }
+      await Promise.all([
+        tab2.loadDatabaseAsync(),
+        tab2.ensureIndexAsync({ fieldName: 'c' }),
+        tab2.removeIndexAsync('unknown')
+      ])
+      await creation
+      await tab1.insertAsync({ _id: '2', a: 2 })
+
+      const reopened = await openAsync()
+      assert.sameMembers(Object.keys(reopened.indexes), ['_id', 'a', 'b', 'c'])
+      assert.deepEqual(ids(reopened), ['1', '2'])
+    })
+
+    it('A compaction.done listener can save to the same datastore, also during a load', async function () {
+      const tab1 = await openAsync()
+      const tab2 = new Datastore({ filename: 'd' })
+      const insertions = []
+      tab2.once('compaction.done', () => {
+        insertions.push(tab1.insertAsync({ _id: '1' }), tab2.insertAsync({ _id: '2' }))
+      })
+
+      await tab2.loadDatabaseAsync()
+      await Promise.all(insertions)
+      assert.deepEqual(ids(await openAsync()), ['1', '2'])
+    })
+
+    it('Uses one lock per datastore', async function () {
+      await storage.appendFileAsync('d', 'a\n', 'utf8')
+      await storage.appendFileAsync('e', 'a\n', 'utf8')
+      assert.deepEqual(locks.names, ['nedb:d', 'nedb:e'])
+    })
+
+    it('withLockAsync gives the result of the task', async function () {
+      assert.equal(await storage.withLockAsync('d', async () => 1), 1)
+      assert.deepEqual(locks.names, ['nedb:d'])
+    })
+
+    it('Reports an error and writes nothing if the browser refuses the lock', async function () {
+      const db = await openAsync()
+      await db.insertAsync({ _id: '1' })
+      const saved = { ...driver.stored }
+      locks.refuse = new Error('SecurityError')
+
+      for (const run of [
+        () => storage.appendFileAsync('d', 'a\n', 'utf8'),
+        () => db.insertAsync({ _id: '2' }),
+        () => db.loadDatabaseAsync(),
+        () => openAsync()
+      ]) {
+        await assertRejects(run(), 'SecurityError')
+        assert.deepEqual(driver.stored, saved)
+        assert.deepEqual(ids(db), ['1'])
+      }
+      await assertRejects(db.dropDatabaseAsync(), 'SecurityError')
+      assert.deepEqual(driver.stored, saved)
+    })
+  })
+})
