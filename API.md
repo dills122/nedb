@@ -14,22 +14,17 @@ in the one-line-per-document format) every time you load each database within
 your application.</p>
 <p>Persistence handles the compaction exposed in the Datastore [compactDatafileAsync](#Datastore+compactDatafileAsync),
 [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
-<p>Since version 3.0.0, using [Datastore.persistence](Datastore.persistence) methods manually is deprecated.</p>
-<p>Compaction takes a bit of time (not too much: 130ms for 50k
-records on a typical development machine) and no other operation can happen when
-it does, so most projects actually don't need to use it.</p>
-<p>Compaction will also immediately remove any documents whose data line has become
-corrupted, assuming that the total percentage of all corrupted documents in that
-database still falls below the specified <code>corruptAlertThreshold</code> option's value.</p>
-<p>Durability works similarly to major databases: compaction forces the OS to
-physically flush data to disk, while appends to the data file do not (the OS is
-responsible for flushing the data). That guarantees that a server crash can
-never cause complete data loss, while preserving performance. The worst that can
-happen is a crash between two syncs, causing a loss of all data between the two
-syncs. Usually syncs are 30 seconds appart so that's at most 30 seconds of
-data. <a href="http://oldblog.antirez.com/post/redis-persistence-demystified.html">This post by Antirez on Redis persistence</a>
-explains this in more details, NeDB being very close to Redis AOF persistence
-with <code>appendfsync</code> option set to <code>no</code>.</p></dd>
+<p>Since version 3.0.0, using [persistence](#Datastore+persistence) methods manually is deprecated.</p>
+<p>No other operation can happen during a compaction. Most projects don't need more
+than the one at loading.</p>
+<p>Loading leaves out lines which are corrupted, and the compaction after it removes
+them from the datafile, as long as they aren't more than the option
+<code>corruptAlertThreshold</code> allows.</p>
+<p>Compaction forces the OS to physically flush the data to disk, while appends to
+the datafile don't: the OS decides when it writes these. So a crash of the whole
+system, or a power failure, can lose the last changes, but not the ones which
+were there at the last compaction. A crash of only your program doesn't lose
+saves which were reported as successful.</p></dd>
 </dl>
 
 ## Typedefs
@@ -125,7 +120,7 @@ The <code>beforeDeserialization</code> should revert what <code>afterSerializati
         * [.skip(skip)](#Cursor+skip) ⇒ [<code>Cursor</code>](#Cursor)
         * [.sort(sortQuery)](#Cursor+sort) ⇒ [<code>Cursor</code>](#Cursor)
         * [.projection(projection)](#Cursor+projection) ⇒ [<code>Cursor</code>](#Cursor)
-        * [.exec(_callback)](#Cursor+exec)
+        * [.exec([_callback])](#Cursor+exec)
         * [.execAsync()](#Cursor+execAsync) ⇒ <code>Promise.&lt;(Array.&lt;document&gt;\|\*)&gt;</code>
     * _inner_
         * [~mapFn](#Cursor..mapFn) ⇒ <code>\*</code> \| <code>Promise.&lt;\*&gt;</code>
@@ -199,14 +194,14 @@ The <code>beforeDeserialization</code> should revert what <code>afterSerializati
 
 <a name="Cursor+exec"></a>
 
-### cursor.exec(_callback)
+### cursor.exec([_callback])
 <p>Callback version of [exec](#Cursor+exec).</p>
 
 **Kind**: instance method of [<code>Cursor</code>](#Cursor)  
 **See**: Cursor#execAsync  
 **Params**
 
-- _callback [<code>execCallback</code>](#Cursor..execCallback)
+- [_callback] [<code>execCallback</code>](#Cursor..execCallback)
 
 <a name="Cursor+execAsync"></a>
 
@@ -241,7 +236,7 @@ Will return pointers to matched elements (shallow copies), returning full copies
 
 **Kind**: global class  
 **Extends**: [<code>EventEmitter</code>](http://nodejs.org/api/events.html)  
-**Emits**: <code>Datastore#event:&quot;compaction.done&quot;</code>  
+**Emits**: <code>Datastore#event:&quot;compaction.done&quot;</code>, <code>Datastore#event:&quot;warning&quot;</code>  
 
 * [Datastore](#Datastore) ⇐ [<code>EventEmitter</code>](http://nodejs.org/api/events.html)
     * [new Datastore(options)](#new_Datastore_new)
@@ -282,6 +277,7 @@ Will return pointers to matched elements (shallow copies), returning full copies
         * [.remove(query, [options], [cb])](#Datastore+remove)
         * [.removeAsync(query, [options])](#Datastore+removeAsync) ⇒ <code>Promise.&lt;number&gt;</code>
         * ["event:compaction.done"](#Datastore+event_compaction.done)
+        * ["event:warning"](#Datastore+event_warning)
     * _inner_
         * [~countCallback](#Datastore..countCallback) : <code>function</code>
         * [~findOneCallback](#Datastore..findOneCallback) : <code>function</code>
@@ -310,35 +306,39 @@ perform crash-safe writes. Not used if <code>options.inMemoryOnly</code> is <cod
     - [.inMemoryOnly] <code>boolean</code> <code> = false</code> - <p>If set to true, no data will be written in storage. This option has
 priority over <code>options.filename</code>.</p>
     - [.modes] <code>object</code> - <p>Permissions to use for FS. Only used for Node.js storage module. Will not work on Windows.</p>
-        - [.fileMode] <code>number</code> <code> = 0o644</code> - <p>Permissions to use for database files</p>
-        - [.dirMode] <code>number</code> <code> = 0o755</code> - <p>Permissions to use for database directories</p>
+        - [.fileMode] <code>number</code> - <p>Permissions to use for database files, less what the umask removes. Without
+it, an existing datafile keeps its permissions, and a new one gets 0o644.</p>
+        - [.dirMode] <code>number</code> <code> = 0o755</code> - <p>Permissions to use for directories which NeDB creates, less what the
+umask removes.</p>
     - [.timestampData] <code>boolean</code> <code> = false</code> - <p>If set to true, createdAt and updatedAt will be created and
 populated automatically (if not specified by user)</p>
     - [.autoload] <code>boolean</code> <code> = false</code> - <p>If used, the database will automatically be loaded from the datafile
 upon creation (you don't need to call <code>loadDatabase</code>). Any command issued before load is finished is buffered and
-will be executed when load is done. When autoloading is done, you can either use the <code>onload</code> callback, or you can
-use <code>this.autoloadPromise</code> which resolves (or rejects) when autloading is done.</p>
+will be executed when load is done. To know when that is, you can either use the <code>onload</code> callback, or
+<code>this.autoloadPromise</code>, which resolves (or rejects) then.</p>
     - [.onload] [<code>NoParamCallback</code>](#NoParamCallback) - <p>If you use autoloading, this is the handler called after the <code>loadDatabase</code>. It
 takes one <code>error</code> argument. If you use autoloading without specifying this handler, and an error happens during
-load, an error will be thrown.</p>
-    - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and
+load, it is thrown as an uncaught exception, even if you handle the rejection of <code>this.autoloadPromise</code>.</p>
+    - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and
 before it is written to disk. Can be used for example to encrypt data before writing database to disk. This
-function takes a string as parameter (one line of an NeDB data file) and outputs the transformed string, <strong>which
-must absolutely not contain a <code>\n</code> character</strong> (or data will be lost).</p>
-    - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>. Make sure to include both and not
-just one, or you risk data loss. For the same reason, make sure both functions are inverses of one another. Some
+function takes a string as parameter (one line of an NeDB data file) and outputs the transformed string, which
+must not contain a <code>\n</code> character: a save or compaction which meets one fails, without writing anything.</p>
+    - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>. Make sure to include both and
+not just one, or you risk data loss. For the same reason, make sure both functions are inverses of one another. Some
 failsafe mechanisms are in place to prevent data loss if you misuse the serialization hooks: NeDB checks that never
-one is declared without the other, and checks that they are reverse of one another by testing on random strings of
-various lengths. In addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean
-you're not using the deserialization hook corresponding to the serialization hook used before.</p>
+one is declared without the other, and that they are reverse of one another (see <code>testSerializationHooks</code>). In
+addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
+deserialization hook corresponding to the serialization hook used before.</p>
     - [.corruptAlertThreshold] <code>number</code> <code> = 0.1</code> - <p>Between 0 and 1, defaults to 10%. NeDB will refuse to start
 if more than this percentage of the datafile is corrupt. 0 means you don't tolerate any corruption, 1 means you
-don't care.</p>
+don't care. A last line that was only partly written, because of a crash, is ignored and doesn't count.</p>
     - [.compareStrings] [<code>compareStrings</code>](#compareStrings) - <p>If specified, it overrides default string comparison which is not
-well adapted to non-US characters in particular accented letters. Native <code>localCompare</code> will most of the time be
+well adapted to non-US characters in particular accented letters. Native <code>localeCompare</code> will most of the time be
 the right choice.</p>
-    - [.testSerializationHooks] <code>boolean</code> <code> = true</code> - <p>Whether to test the serialization hooks or not,
-might be CPU-intensive</p>
+    - [.testSerializationHooks] <code>boolean</code> <code> = true</code> - <p>Whether the first load checks the serialization hooks, on random
+strings of 1 to 29 characters, before the datafile is touched. If they aren't reverse of one another, return a line
+break, throw or reject, the load fails with that error and nothing changes: calls which wait for a load keep waiting,
+and the next load checks again. In-memory datastores never use the hooks, so they aren't checked.</p>
 
 <a name="Datastore+inMemoryOnly"></a>
 
@@ -389,7 +389,7 @@ are performed sequentially in the database.</p>
 
 ### neDB.indexes : <code>Object.&lt;string, Index&gt;</code>
 <p>Indexed by field name, dot notation can be used.
-_id is always indexed and since _ids are generated randomly the underlying binary search tree is always well-balanced</p>
+_id is always indexed and its tree holds every document</p>
 
 **Kind**: instance property of [<code>Datastore</code>](#Datastore)  
 **Access**: protected  
@@ -412,7 +412,7 @@ seconds after which data with this index field should be removed.</p>
 
 ### neDB.compareStrings() : [<code>compareStrings</code>](#compareStrings)
 <p>Overrides default string comparison which is not well adapted to non-US characters in particular accented
-letters. Native <code>localCompare</code> will most of the time be the right choice</p>
+letters. Native <code>localeCompare</code> will most of the time be the right choice</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Access**: protected  
@@ -433,7 +433,7 @@ documents in the collection while the data file is append-only so it may grow la
 **See**: Datastore#compactDatafileAsync  
 **Params**
 
-- [callback] [<code>NoParamCallback</code>](#NoParamCallback) <code> = () &#x3D;&gt; {}</code>
+- [callback] [<code>NoParamCallback</code>](#NoParamCallback)
 
 <a name="Datastore+setAutocompactionInterval"></a>
 
@@ -485,6 +485,10 @@ preferable to instantiate a new one.</p>
 
 ### neDB.loadDatabaseAsync() ⇒ <code>Promise</code>
 <p>Load the database from the datafile, and trigger the execution of buffered commands if any.</p>
+<p>It can be called again to read a datafile that was changed by something else. If it can't be read, or if its documents
+violate a unique index, the documents and the indexes stay as they were. Then the datafile is rewritten. If only that fails,
+they are what was read, and the error is reported.</p>
+<p>Until this has succeeded for the first time, all other calls wait, except for the ones about indexes.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 <a name="Datastore+getAllData"></a>
@@ -514,7 +518,12 @@ preferable to instantiate a new one.</p>
 ### neDB.ensureIndexAsync(options) ⇒ <code>Promise.&lt;void&gt;</code>
 <p>Ensure an index is kept for this field. Same parameters as lib/indexes
 This function acts synchronously on the indexes, however the persistence of the indexes is deferred with the
-executor.</p>
+executor. If that fails, the index is not kept.</p>
+<p>If the index already exists, its options don't change. Only <code>expireAfterSeconds</code> is added if it has none. If it isn't saved
+yet, this succeeds or fails together with its creation.</p>
+<p>Before the database is loaded, nothing is written. The load saves the index, or keeps the one which the datafile already
+has. It fails if the index is unique and the documents of the datafile violate it.</p>
+<p>If <code>dropDatabase</code> was called right before, the index is only created when that has ended.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Params**
@@ -528,7 +537,8 @@ if you try to index two documents for which the field is not defined.</p>
 along with &quot;unique&quot; if you want to accept multiple documents for which it is not defined.</p>
     - [.expireAfterSeconds] <code>number</code> - <p>If set, the created index is a TTL (time to live) index, that will
 automatically remove documents when the system date becomes larger than the date on the indexed field plus
-<code>expireAfterSeconds</code>. Documents where the indexed field is not specified or not a <code>Date</code> object are ignored.</p>
+<code>expireAfterSeconds</code>. Documents where the indexed field is not specified or not a <code>Date</code> object are ignored. Can't be
+used on a compound index, and is ignored on <code>_id</code>.</p>
 
 <a name="Datastore+removeIndex"></a>
 
@@ -539,20 +549,23 @@ automatically remove documents when the system date becomes larger than the date
 **See**: Datastore#removeIndexAsync  
 **Params**
 
-- fieldName <code>string</code>
+- fieldName <code>string</code> | <code>Array.&lt;string&gt;</code>
 - [callback] [<code>NoParamCallback</code>](#NoParamCallback)
 
 <a name="Datastore+removeIndexAsync"></a>
 
 ### neDB.removeIndexAsync(fieldName) ⇒ <code>Promise.&lt;void&gt;</code>
 <p>Remove an index.</p>
+<p>It isn't used anymore as soon as this is called. Until its removal is saved, it still refuses documents which violate it. If
+that fails, the index is kept. Before the database is loaded, nothing is written, and the load removes the index. If
+<code>dropDatabase</code> was called right before, the index is only removed when that has ended.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **See**: Datastore#removeIndex  
 **Params**
 
-- fieldName <code>string</code> - <p>Field name of the index to remove. Use the dot notation to remove an index referring to a
-field in a nested document.</p>
+- fieldName <code>string</code> | <code>Array.&lt;string&gt;</code> - <p>Field name of the index to remove. Use the dot notation to remove an index referring to a
+field in a nested document. For a compound index, use an array of field names, in any order.</p>
 
 <a name="Datastore+insert"></a>
 
@@ -671,7 +684,7 @@ We return the [Cursor](#Cursor) that the user can either <code>await</code> dire
 <a name="Datastore+updateAsync"></a>
 
 ### neDB.updateAsync(query, update, [options]) ⇒ <code>Promise.&lt;{numAffected: number, affectedDocuments: (Array.&lt;document&gt;\|document\|null), upsert: boolean}&gt;</code>
-<p>Update all docs matching query.</p>
+<p>Update one document matching the query, or all of them with <code>options.multi</code>.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Returns**: <code>Promise.&lt;{numAffected: number, affectedDocuments: (Array.&lt;document&gt;\|document\|null), upsert: boolean}&gt;</code> - <ul>
@@ -695,8 +708,8 @@ We return the [Cursor](#Cursor) that the user can either <code>await</code> dire
 - query [<code>query</code>](#query) - <p>is the same kind of finding query you use with <code>find</code> and <code>findOne</code>.</p>
 - update [<code>document</code>](#document) | <code>\*</code> - <p>specifies how the documents should be modified. It is either a new document or a
 set of modifiers (you cannot use both together, it doesn't make sense!). Using a new document will replace the
-matched docs. Using a set of modifiers will create the fields they need to modify if they don't exist, and you can
-apply them to subdocs. Available field modifiers are <code>$set</code> to change a field's value, <code>$unset</code> to delete a field,
+matched docs. Using a set of modifiers will create the fields they need to modify if they don't exist (except for <code>$pop</code>
+and <code>$pull</code>, which fail without an array), and you can apply them to subdocs. Available field modifiers are <code>$set</code> to change a field's value, <code>$unset</code> to delete a field,
 <code>$inc</code> to increment a field's value and <code>$min</code>/<code>$max</code> to change field's value, only if provided value is
 less/greater than current value. To work on arrays, you have <code>$push</code>, <code>$pop</code>, <code>$addToSet</code>, <code>$pull</code>, and the special
 <code>$each</code> and <code>$slice</code>.</p>
@@ -722,12 +735,12 @@ if the update did not actually modify them.</p>
 - query [<code>query</code>](#query)
 - [options] <code>object</code> | [<code>removeCallback</code>](#Datastore..removeCallback) <code> = {}</code>
     - [.multi] <code>boolean</code> <code> = false</code>
-- [cb] [<code>removeCallback</code>](#Datastore..removeCallback) <code> = () &#x3D;&gt; {}</code>
+- [cb] [<code>removeCallback</code>](#Datastore..removeCallback)
 
 <a name="Datastore+removeAsync"></a>
 
 ### neDB.removeAsync(query, [options]) ⇒ <code>Promise.&lt;number&gt;</code>
-<p>Remove all docs matching the query.</p>
+<p>Remove one document matching the query, or all of them with <code>options.multi</code>.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Returns**: <code>Promise.&lt;number&gt;</code> - <p>How many documents were removed</p>  
@@ -735,20 +748,37 @@ if the update did not actually modify them.</p>
 
 - query [<code>query</code>](#query) - <p>MongoDB-style query</p>
 - [options] <code>object</code> <code> = {}</code> - <p>Optional options</p>
-    - [.multi] <code>boolean</code> <code> = false</code> - <p>If true, can update multiple documents</p>
+    - [.multi] <code>boolean</code> <code> = false</code> - <p>If true, can remove multiple documents</p>
 
 <a name="Datastore+event_compaction.done"></a>
 
 ### "event:compaction.done"
 <p>Compaction event. Happens when the Datastore's Persistence has been compacted.
-It happens when calling [compactDatafileAsync](#Datastore+compactDatafileAsync), which is called periodically if you have called
-[setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
+It happens after loading, and when calling [compactDatafileAsync](#Datastore+compactDatafileAsync), which is called periodically if you have
+called [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
 
 **Kind**: event emitted by [<code>Datastore</code>](#Datastore)  
+<a name="Datastore+event_warning"></a>
+
+### "event:warning"
+<p>Warning event. Happens when there is a problem which has no callback or promise to go to. If nobody listens, it is printed.</p>
+
+**Kind**: event emitted by [<code>Datastore</code>](#Datastore)  
+**Properties**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| type | <code>string</code> | <p><code>unhandled-error</code> if a call without a callback failed, or if an expired document couldn't be removed. <code>index-dropped</code> if loading left out an index which can't be used anymore.</p> |
+| message | <code>string</code> | <p>Never contains values of documents.</p> |
+| filename | <code>string</code> | <p>The datafile, <code>null</code> if the datastore is in memory only.</p> |
+| [operation] | <code>string</code> | <p>With <code>unhandled-error</code>, the name of the function, or <code>expire</code>.</p> |
+| [error] | <code>Error</code> | <p>With <code>unhandled-error</code>, the error. It can contain values of documents.</p> |
+| [indexName] | <code>string</code> | <p>With <code>index-dropped</code>, the name of the index.</p> |
+
 <a name="Datastore..countCallback"></a>
 
 ### Datastore~countCallback : <code>function</code>
-<p>Callback for [Datastore#countCallback](Datastore#countCallback).</p>
+<p>Callback for [countAsync](#Datastore+countAsync).</p>
 
 **Kind**: inner typedef of [<code>Datastore</code>](#Datastore)  
 **Params**
@@ -803,27 +833,24 @@ in the one-line-per-document format) every time you load each database within
 your application.</p>
 <p>Persistence handles the compaction exposed in the Datastore [compactDatafileAsync](#Datastore+compactDatafileAsync),
 [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
-<p>Since version 3.0.0, using [Datastore.persistence](Datastore.persistence) methods manually is deprecated.</p>
-<p>Compaction takes a bit of time (not too much: 130ms for 50k
-records on a typical development machine) and no other operation can happen when
-it does, so most projects actually don't need to use it.</p>
-<p>Compaction will also immediately remove any documents whose data line has become
-corrupted, assuming that the total percentage of all corrupted documents in that
-database still falls below the specified <code>corruptAlertThreshold</code> option's value.</p>
-<p>Durability works similarly to major databases: compaction forces the OS to
-physically flush data to disk, while appends to the data file do not (the OS is
-responsible for flushing the data). That guarantees that a server crash can
-never cause complete data loss, while preserving performance. The worst that can
-happen is a crash between two syncs, causing a loss of all data between the two
-syncs. Usually syncs are 30 seconds appart so that's at most 30 seconds of
-data. <a href="http://oldblog.antirez.com/post/redis-persistence-demystified.html">This post by Antirez on Redis persistence</a>
-explains this in more details, NeDB being very close to Redis AOF persistence
-with <code>appendfsync</code> option set to <code>no</code>.</p>
+<p>Since version 3.0.0, using [persistence](#Datastore+persistence) methods manually is deprecated.</p>
+<p>No other operation can happen during a compaction. Most projects don't need more
+than the one at loading.</p>
+<p>Loading leaves out lines which are corrupted, and the compaction after it removes
+them from the datafile, as long as they aren't more than the option
+<code>corruptAlertThreshold</code> allows.</p>
+<p>Compaction forces the OS to physically flush the data to disk, while appends to
+the datafile don't: the OS decides when it writes these. So a crash of the whole
+system, or a power failure, can lose the last changes, but not the ones which
+were there at the last compaction. A crash of only your program doesn't lose
+saves which were reported as successful.</p>
 
 **Kind**: global class  
 
 * [Persistence](#Persistence)
     * [new Persistence()](#new_Persistence_new)
+    * [.isLoaded](#Persistence+isLoaded) : <code>boolean</code>
+    * [.waitingDrops](#Persistence+waitingDrops) : <code>number</code>
     * ~~[.compactDatafile([callback])](#Persistence+compactDatafile)~~
     * ~~[.setAutocompactionInterval()](#Persistence+setAutocompactionInterval)~~
     * ~~[.stopAutocompaction()](#Persistence+stopAutocompaction)~~
@@ -837,12 +864,29 @@ with <code>appendfsync</code> option set to <code>no</code>.</p>
 
     - .db [<code>Datastore</code>](#Datastore)
     - [.corruptAlertThreshold] <code>Number</code> - <p>Optional, threshold after which an alert is thrown if too much data is corrupt</p>
-    - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and before it is written to disk.</p>
-    - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>.</p>
+    - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and
+before it is written to disk. It must not return a line break (<code>\n</code>), or the save fails.</p>
+    - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>.</p>
+    - [.testSerializationHooks] <code>boolean</code> <code> = true</code> - <p>Whether the first load checks on random strings that one hook is
+the inverse of the other. If it isn't, the load fails without touching the datafile, and the next one checks again.</p>
     - [.modes] <code>object</code> - <p>Modes to use for FS permissions. Will not work on Windows.</p>
-        - [.fileMode] <code>number</code> <code> = 0o644</code> - <p>Mode to use for files.</p>
+        - [.fileMode] <code>number</code> - <p>Mode to use for files, less what the umask removes. Without it, an existing
+datafile keeps its permissions, and a new one gets 0o644.</p>
         - [.dirMode] <code>number</code> <code> = 0o755</code> - <p>Mode to use for directories.</p>
 
+<a name="Persistence+isLoaded"></a>
+
+### persistence.isLoaded : <code>boolean</code>
+<p>Whether what the datafile holds is known, since a load has succeeded and the database wasn't dropped after that. Unlike
+<code>executor.ready</code>, it only changes when it is the turn of <code>dropDatabase</code>. Without a datafile, it is always <code>true</code>.</p>
+
+**Kind**: instance property of [<code>Persistence</code>](#Persistence)  
+<a name="Persistence+waitingDrops"></a>
+
+### persistence.waitingDrops : <code>number</code>
+<p>How many calls of dropDatabaseAsync wait for their turn.</p>
+
+**Kind**: instance property of [<code>Persistence</code>](#Persistence)  
 <a name="Persistence+compactDatafile"></a>
 
 ### ~~persistence.compactDatafile([callback])~~
@@ -1029,4 +1073,5 @@ The <code>beforeDeserialization</code> should revert what <code>afterSerializati
 | fieldName | <code>string</code> | 
 | [unique] | <code>boolean</code> | 
 | [sparse] | <code>boolean</code> | 
+| [expireAfterSeconds] | <code>number</code> | 
 

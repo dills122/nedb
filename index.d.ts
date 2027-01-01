@@ -1,5 +1,5 @@
-// Type definitions for @seald-io/nedb 2.1.0
-// Project: https://github.com/seald/nedb forked from https://github.com/louischatriot/nedb
+// Type definitions for @dills1220/nedb 3.0.0
+// Project: https://github.com/dills122/nedb, built on https://github.com/seald/nedb and https://github.com/louischatriot/nedb
 // Definitions by: Timothée Rebours <https://gihub.com/tex0l>
 //                 Mehdi Kouhen <https://github.com/arantes555>
 //                 Stefan Steinhart <https://github.com/reppners>

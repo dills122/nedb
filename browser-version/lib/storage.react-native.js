@@ -254,7 +254,8 @@ const crashSafeWriteFileLines = callbackify(crashSafeWriteFileLinesAsync)
 const ensureParentDirectoryExistsAsync = async (file, mode) => Promise.resolve()
 
 /**
- * Shim for {@link module:storageBrowser.withLockAsync}, only runs the task: the storage belongs to a single app.
+ * Shim for {@link module:storageBrowser.withLockAsync}, only runs the task: the storage belongs to a single app. Two
+ * datastores with the same filename in that app can still overwrite each other's changes.
  * @param {string} filename
  * @param {AsyncFunction} task
  * @return {Promise<*>} Result of the task

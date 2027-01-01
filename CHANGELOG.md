@@ -2,23 +2,129 @@
 
 ## [3.0.0] - unreleased
 
-Based on @seald-io/nedb 4.1.2 (84b6fc9). Their history is in CHANGELOG-seald.md.
+This version is built on [@seald-io/nedb](https://github.com/seald/nedb) 4.1.2 (84b6fc9). Their history is in
+[CHANGELOG-seald.md](CHANGELOG-seald.md). The callbacks work as in 2.1.0, and the datafiles of all older versions open as
+they are.
+
+### Changed
+
+Please read these before you upgrade. The README has more about each of them, in "Upgrading from 2.x".
+
+Calls:
+
+- A call which fails without a callback is reported with a `warning` event, or printed if nobody listens. Before, the error
+  was lost.
+- After a successful `update`, the callback always gets four arguments, with `null` and `false` for what doesn't apply.
+  Before, these were left out.
+- `new Datastore('path/to/datafile')`, and `compactDatafile`, `setAutocompactionInterval` and `stopAutocompaction` of
+  `db.persistence` are deprecated. They still work, but print a warning. Use `{ filename: 'path/to/datafile' }`, and the
+  functions of the datastore itself.
+- `setAutocompactionInterval` throws an error if the interval isn't a number. Before, it took 5 seconds.
+- The option `nodeWebkitAppName` is gone. Give the full path as `filename`, or your app starts with an empty datafile.
+- Some error messages have other words. `errorType` is the same.
+
+Indexes:
+
+- The names of indexed fields can't contain a comma. Loading leaves out an existing index on such a field, and reports it
+  with the warning `index-dropped`. The documents stay as they are.
+- `ensureIndex` and `removeIndex` don't write anything before the datastore is loaded. Loading saves the changes.
+- `removeIndex` takes a list of fields for an index over several fields. Before, such a list was the path to one field. An
+  index which 2.x created with a list is loaded as an index on that path. Once 2.x has compacted the datafile, it is loaded
+  as an index over several fields.
+- An insert called right before `removeIndex`, without waiting for it, can still be refused by that index.
+- In a datastore which is in memory only, `ensureIndex` and `removeIndex` never call back before they return.
+
+Documents:
+
+- `NaN` and invalid dates count as equal to `null` in sorting, unique indexes and `$addToSet`, because they are saved as
+  `null`.
+- `remove` counts a document once if its `_id` is an array. Before, it counted it once for each element.
+
+Files:
+
+- Serialization hooks are checked by the first load, which fails if they don't fit together. Before, the constructor threw
+  the error. They aren't checked anymore if the datastore is in memory only.
+- A new datafile gets the permissions `0o644`, and a new folder `0o755`, less the umask. Before, it was `0o666` and `0o777`.
+
+Code which goes deeper:
+
+- The files for browsers need Chrome or Edge 85, Firefox 79, Safari 14, or newer.
+- `Datastore` is a class, so `Datastore.call(this)` doesn't work anymore. Use `class MyDatastore extends Datastore`.
+- Cursors can be awaited. So if an `async` function returns one, its caller gets the documents.
+- Internal functions, such as `db.getCandidates`, have other names.
+
+### Added
+
+- Promises: every function which takes a callback has a second version ending in `Async`, such as `insertAsync`. You can
+  also `await` a cursor.
+- TypeScript types.
+- Indexes over several fields: `ensureIndex({ fieldName: ['a', 'b'] })`.
+- `dropDatabase` removes all documents and indexes, and the datafile.
+- `compactDatafile`, which takes a callback, `setAutocompactionInterval` and `stopAutocompaction` are functions of the
+  datastore now.
+- The event `warning` for problems which have no callback to go to.
+- Serialization hooks can return a promise, for example to use `crypto.subtle`. `testSerializationHooks: false` switches off
+  their check.
+- The option `modes` sets the permissions of the datafile and its folder.
+- Datafiles larger than 512 MB can be loaded.
+- `autoloadPromise`, to wait for a datastore with `autoload`.
+- Storage for React Native, with AsyncStorage. It is only tested with a small replacement for it.
 
 ### Fixed
 
-- Loading and compacting keep the permissions of an existing datafile, and its owner and group if possible, unless
-  `modes.fileMode` is given. Before, every datafile became readable by everyone (`0o644`). If the group can't be kept,
-  the new one only gets the permissions which everyone has.
-- `modes.fileMode` and `modes.dirMode` can be given one without the other in TypeScript.
-- An error while flushing or closing a file is reported with its cause, and a folder which can't be flushed is ignored,
-  instead of failing with a `TypeError`.
-- Documents don't come back after `dropDatabase` because of a `<datafile>~` left by a failed or stopped rewrite: it is
-  removed too, and a failed rewrite removes it.
-- A datafile which can't be looked for, e.g. because of an I/O error or a network drive which is gone for a moment, is no
-  longer taken for missing: before, loading could put an empty file or an old `<datafile>~` in its place, and
-  `dropDatabase` reported success although the file was still there. Loading and `dropDatabase` fail now.
-- In browsers and React Native, storage errors reach the caller, and the failed change is undone in memory. Before, they
-  were only printed: a failed save looked like a success, and a datastore which couldn't be read opened empty, which
-  then replaced the saved data.
-- Several browser tabs can load, change and drop the same datastore at the same time without losing each other's changes,
-  if the browser has the Web Locks API. They take turns with tabs which still run 2.1.0.
+Documents which were lost or hidden:
+
+- If loading again failed, the datastore was empty, and the next compaction also emptied the datafile. Now it keeps its
+  documents.
+- If looking for the datafile failed, for example because of an I/O error, loading replaced it with an empty one. Now loading
+  fails.
+- If a file with a single line wasn't a datafile, loading emptied it. Now loading fails, and the file stays as it is.
+- The first document was lost if the datafile starts with a byte order mark, as some editors on Windows add it.
+- A document was lost if `afterSerialization` returned a line break. Now the save fails.
+- After a document was removed or updated, a search using an index could miss another one, if the first one had two equal
+  objects in the indexed array.
+- `NaN` in an indexed field could hide other documents.
+
+Datafiles which couldn't be opened:
+
+- After `ensureIndex` or `removeIndex` before loading, if the last line was only partly written.
+- After `NaN` and `null` were saved in a field with a unique index.
+- If the process stopped between a refused insert and a `removeIndex` called right after it.
+
+Others:
+
+- Loading and compacting made the datafile readable for everyone. Now it keeps its permissions, and its owner and group if
+  possible.
+
+### Improved
+
+- Loading and searching by `_id` are faster, and the documents need less memory. Single inserts take about 5% longer.
+- `nedb.min.js` has 37 KB when compressed with gzip, instead of 66 KB.
+- The sorted tree of the indexes is now [sorted-btree](https://github.com/qwertie/btree-typescript), which is maintained.
+
+### If you come from @seald-io/nedb
+
+Against their version 4.1.2, these have changed:
+
+- Changes which can't be saved are undone in memory and in the datafile. In browsers and React Native, storage errors reach
+  the caller.
+- Several browser tabs can use the same datastore. They take turns when they load, save and drop, if the browser has the Web
+  Locks API. But don't use `compactDatafile` or `setAutocompactionInterval` then: a compaction deletes what the other tabs have
+  saved since the last load. If two tabs update the same document, the last one wins.
+- Documents whose `_id` is `0`, `''`, `false` or `null`, or which contain U+2028, U+2029 or U+0085, are no longer lost, and
+  the `_id`s `1` and `'1'` are different.
+- `expireAfterSeconds` is saved with the index, works for fields of nested objects, and can be added to an existing index. It
+  is refused for an index over several fields, where it never had an effect.
+- A sparse index contains dates and empty objects. If documents violate a unique one because of that, loading leaves it out
+  and reports it with the warning `index-dropped`.
+- All operations run in the order they were called, also the ones from before loading.
+- A failed call without a callback, or an error while reading the datafile, no longer stops the process.
+- A half-written last line doesn't count as damage, so small datafiles can be opened after a crash.
+- Serialization hooks are checked again, now when loading, and can still return promises.
+- `dropDatabase` also removes `<datafile>~`, which could bring the documents back.
+- `removeIndex` takes a list of fields, in any order.
+- The callbacks of `loadDatabase`, `ensureIndex` and `removeIndex` don't get an extra `undefined` anymore, and a failed
+  `update` only passes on the error.
+- Most of what is under "Fixed" above also applies to their version. [docs/seald-bug-report.md](https://github.com/dills122/nedb/blob/master/docs/seald-bug-report.md)
+  has a script for each problem.
+- Node.js 22.12.0 or newer is needed.

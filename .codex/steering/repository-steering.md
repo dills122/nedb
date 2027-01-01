@@ -5,7 +5,7 @@ This repository builds `@dills1220/nedb`, a maintained NeDB-compatible embedded 
 Primary deliverables:
 
 - an in-memory and file-backed datastore for Node.js
-- browser-compatible persistence through the browser-specific adapters
+- persistence in browsers and React Native through their own storage adapters
 - the documented MongoDB-like query, update, indexing, and cursor API
 
 Core priorities:
@@ -18,8 +18,9 @@ Core priorities:
 ## Active Boundaries
 
 - `lib/datastore.js`, `lib/cursor.js`, and `lib/model.js` own public datastore and query behavior.
-- `lib/persistence.js`, `lib/storage.js`, and `lib/executor.js` own durable storage and serialized execution.
-- `browser-version/` owns browser-specific substitutions and distribution sources.
+- `lib/indexes.js` and `lib/tree.js` own the indexes, and `lib/warnings.js` the `warning` event.
+- `lib/persistence.js`, `lib/storage.js`, `lib/lines.js`, and `lib/executor.js` own durable storage and serialized execution.
+- `browser-version/lib/` owns the substitutions for browsers and React Native, and `browser-version/out/` the generated files.
 - `test/` and `integration/` own regression and package-level verification.
 
 ## Safe Refactor Boundaries
