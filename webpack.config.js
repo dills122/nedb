@@ -37,8 +37,7 @@ module.exports = (env, argv) => {
       })
     ],
     entry: {
-      Nedb: path.join(__dirname, 'lib', 'datastore.js'),
-      testUtils: path.join(__dirname, 'test', 'utils.test.js')
+      Nedb: path.join(__dirname, 'lib', 'datastore.js')
     },
     output: {
       path: path.join(__dirname, 'browser-version/out'),

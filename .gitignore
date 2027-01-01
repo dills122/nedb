@@ -24,6 +24,8 @@ browser-version/node_modules
 *~
 *.swo
 
-browser-version/out
 test-results
 typings-tests.js
+
+.nyc_output/
+coverage/
