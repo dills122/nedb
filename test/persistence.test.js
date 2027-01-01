@@ -1540,6 +1540,106 @@ describe('Persistence', function () {
     })
   })
 
+  describe('Leftover temporary file', function () {
+    const { open, rename, rm } = fs.promises
+    const file = 'workspace/leftover.db'
+
+    const clean = () => { for (const name of [file, file + '~']) fs.rmSync(name, { force: true }) }
+    beforeEach(clean)
+    afterEach(() => {
+      Object.assign(fs.promises, { open, rename, rm })
+      clean()
+    })
+
+    const load = async () => {
+      const db = new Datastore({ filename: file })
+      await db.loadDatabaseAsync()
+      return db
+    }
+    const ioError = async () => { throw new Error('EIO') }
+    const failRename = () => { fs.promises.rename = ioError }
+    const failFlushingTempFile = () => {
+      fs.promises.open = (name, ...args) => name === file + '~' ? ioError() : open(name, ...args)
+    }
+
+    it('A rewrite which fails before the rename removes it, and leaves the datafile unchanged', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      await db.removeAsync({ a: 1 })
+      await db.insertAsync({ a: 2 })
+      const contents = fs.readFileSync(file, 'utf8')
+      for (const fail of [failRename, failFlushingTempFile]) {
+        fail()
+        await assertRejects(db.compactDatafileAsync(), 'EIO')
+        Object.assign(fs.promises, { open, rename })
+        assert.isFalse(fs.existsSync(file + '~'))
+        assert.equal(fs.readFileSync(file, 'utf8'), contents)
+      }
+    })
+
+    it('The error of the rewrite is reported if it can\'t be removed', async function () {
+      const db = await load()
+      failRename()
+      fs.promises.rm = async (...args) => {
+        if (fs.existsSync(file + '~')) throw new Error('EBUSY')
+        return rm(...args)
+      }
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+    })
+
+    it('It is kept if there is no datafile', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.unlinkSync(file)
+      failRename()
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+      fs.promises.rename = rename
+      assert.equal((await load()).getAllData().length, 1)
+    })
+
+    it('No document comes back after a failed compaction and dropDatabase', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      failRename()
+      await assertRejects(db.compactDatafileAsync(), 'EIO')
+      fs.promises.rename = rename
+      await db.dropDatabaseAsync()
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('No document comes back after dropDatabase if an earlier process left it', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.copyFileSync(file, file + '~')
+      await db.dropDatabaseAsync()
+      assert.isFalse(fs.existsSync(file + '~'))
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('dropDatabase also removes it if there is no datafile', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.renameSync(file, file + '~')
+      await db.dropDatabaseAsync()
+      assert.deepEqual((await load()).getAllData(), [])
+    })
+
+    it('dropDatabase removes it before the datafile, so that stopping in between brings nothing back', async function () {
+      const db = await load()
+      await db.insertAsync({ a: 1 })
+      fs.writeFileSync(file + '~', '{"_id":"old"}\n')
+      const { unlinkAsync } = storage
+      const removed = []
+      storage.unlinkAsync = async name => { removed.push(name); return unlinkAsync(name) }
+      try {
+        await db.dropDatabaseAsync()
+      } finally {
+        storage.unlinkAsync = unlinkAsync
+      }
+      assert.deepEqual(removed, [file + '~', file])
+    })
+  })
+
   describe('Partial writes', function () {
     const { appendFile, stat, truncate } = fs.promises
     const diskFull = new Error('ENOSPC: no space left on device')

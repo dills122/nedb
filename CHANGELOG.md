@@ -10,3 +10,5 @@ Based on @seald-io/nedb 4.1.2 (84b6fc9). Their history is in CHANGELOG-seald.md.
   `modes.fileMode` is given. Before, every datafile became readable by everyone (`0o644`).
 - An error while flushing or closing a file is reported with its cause, and a folder which can't be flushed is ignored,
   instead of failing with a `TypeError`.
+- Documents don't come back after `dropDatabase` because of a `<datafile>~` left by a failed or stopped rewrite: it is
+  removed too, and a failed rewrite removes it.
