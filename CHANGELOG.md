@@ -57,6 +57,8 @@
 - A list with holes, such as `new Array(2)`, can be in an indexed field, also if an update leaves the holes there, as
   `$set: { 'list.5': 1 }` on a short list does.
 - `$unset` and projections which omit fields do nothing if their path goes through `null`. Before, they failed.
+- A projection leaves out paths through `__proto__`, which no document has. Through an array, such as `{ 'list.__proto__': 1 }`,
+  it failed.
 - An error which a listener of `compaction.done` throws is an uncaught exception, as for callbacks. Before, loading or compacting
   failed with it, although the datafile was already rewritten.
 

@@ -531,5 +531,17 @@ describe('Cursor Async', function () {
         [{ 'text.length': 0, 'list.a': 0, 'nothing.a': 0, 'date.getTime': 0, 'nested.a.b': 0, 'nested.c.d': 0 }, { ...doc, nested: { a: {}, c: 1 } }]
       ]) assert.deepStrictEqual(await d.findOneAsync({ _id: 1 }, projection), expected)
     })
+
+    it('Paths through __proto__ are left out, since no document has such a field', async () => {
+      const doc = { _id: 1, list: [{ a: 1 }], nested: { b: 2 } }
+      await d.insertAsync(doc)
+
+      for (const [projection, expected] of [
+        [{ 'list.__proto__': 1 }, { _id: 1 }],
+        [{ 'list.__proto__.x': 1, 'nested.b': 1 }, { _id: 1, nested: { b: 2 } }],
+        [JSON.parse('{ "__proto__": 1, "nested.__proto__": 1 }'), { _id: 1 }],
+        [{ 'list.__proto__': 0, 'nested.__proto__': 0 }, doc]
+      ]) assert.deepStrictEqual(await d.findOneAsync({}, projection), expected)
+    })
   }) // ==== End of 'Projections' ====
 })
