@@ -228,7 +228,7 @@ it('A line removed or moved by hand does not affect the others')
 | A save, and the file is gone | Written again from memory, with the warning. The file is ours again | Only the save is written, with the warning |
 | `compactDatafile` | Fails with `errorType: 'datafileChanged'` | The same |
 | Automatic compaction | Skipped. The same single warning | Skipped, with one warning |
-| The rewrite of a load | Read again, up to 5 times, then fails with `datafileChanged` | Can't happen under the lock. Otherwise the same |
+| The rewrite of a load | Read again. After the third time, succeeds without rewriting, and the file counts as changed (the spec says why) | Can't happen under the lock. Otherwise the same |
 
 Once changed, the file counts as changed until a load succeeds, whatever our own saves do. The error says what the choices are: load again to continue with what is in the file, or move the file away to keep what is in memory.
 

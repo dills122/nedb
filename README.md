@@ -292,8 +292,9 @@ file since, such as another program, or a second datastore with the same
 - If a save has to rewrite the datafile, since an earlier one
   [failed](#if-a-save-fails) or a [damaged file](#if-the-datafile-is-damaged)
   couldn't be repaired, it fails with this error, too, and nothing is changed.
-- **Loading** reads the file again if it changes before the compaction at the end,
-  up to 5 times. Then it fails with this error.
+- **Loading** reads the file again if it changes before the compaction at the end.
+  After the third time, it succeeds without compacting or repairing the file, which
+  counts as changed then.
 
 This goes on until you choose what you want to keep:
 

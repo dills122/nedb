@@ -200,8 +200,8 @@ describe('React Native storage', function () {
     assert.deepEqual(rows(), [{ _id: '3' }, { _id: '4' }, { _id: '5' }])
   })
 
-  it('A load reads the data again if they change before it rewrites them, up to 5 times', async function () {
-    for (const nbChanges of [5, 6]) {
+  it('A load reads the data again if they change before it rewrites them, at most 3 times', async function () {
+    for (const nbChanges of [2, 3]) {
       stored.set('d', '{"_id":"old"}\n{"_id":"old"}\n')
       let count = 0
       const { crashSafeWriteFileLinesAsync } = usedStorage
@@ -210,10 +210,11 @@ describe('React Native storage', function () {
         if (count <= nbChanges) stored.set('d', `${stored.get('d')}{"_id":"other${count}"}\n`)
         return crashSafeWriteFileLinesAsync(...args)
       }
-      const err = await openAsync().then(() => null, err => err)
+      const db = await openAsync()
       usedStorage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-      assert.equal(err?.errorType, nbChanges > 5 ? 'datafileChanged' : undefined)
-      assert.equal(count, 6)
+      assert.equal(count, 3)
+      assert.lengthOf(db.getAllData(), 3)
+      assert.equal((await db.compactDatafileAsync().catch(err => err))?.errorType, nbChanges === 3 ? 'datafileChanged' : undefined)
       assert.lengthOf((await openAsync()).getAllData(), 1 + nbChanges)
     }
   })

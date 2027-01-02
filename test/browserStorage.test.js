@@ -611,9 +611,9 @@ describe('Browser storage', function () {
         assert.deepEqual(ids(await openAsync()), ['1', '2', '3'])
       })
 
-      it('Without the Web Locks API, a load reads again, or fails if that never ends', async function () {
+      it('Without the Web Locks API, a load reads again, at most 3 times', async function () {
         setNavigator({})
-        for (const nbChanges of [5, 6]) {
+        for (const nbChanges of [2, 3]) {
           driver.stored.d = '{"_id":"old"}\n{"_id":"old"}\n'
           let count = 0
           const { crashSafeWriteFileLinesAsync } = usedStorage
@@ -622,12 +622,13 @@ describe('Browser storage', function () {
             if (count <= nbChanges) driver.stored.d += `{"_id":"other${count}"}\n`
             return crashSafeWriteFileLinesAsync(...args)
           }
-          const db = new Datastore({ filename: 'd' })
-          if (nbChanges > 5) await assertRefusedAsync(db.loadDatabaseAsync())
-          else await db.loadDatabaseAsync()
+          const db = await openAsync()
           usedStorage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
-          assert.equal(count, 6)
-          assert.lengthOf(ids(await openAsync()), 1 + nbChanges)
+          assert.equal(count, 3)
+          assert.lengthOf(ids(db), 3)
+          await db.insertAsync({ _id: 'saved' })
+          if (nbChanges === 3) await assertRefusedAsync(db.compactDatafileAsync())
+          assert.lengthOf(ids(await openAsync()), 2 + nbChanges)
         }
       })
 
