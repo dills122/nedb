@@ -500,6 +500,22 @@ async function testResults () {
   const insertedAny = await db.insertAsync(JSON.parse('{}'))
   is<typeof insertedAny, any>(true)
 
+  // Errors have a type
+  db2.insert(doc, err => { is<typeof err, Datastore.DatastoreError | null>(true) })
+  db2.compactDatafile(err => { if (err?.errorType === 'datafileChanged') db2.loadDatabase() })
+  db2.ensureIndex({ fieldName: 'n' }, err => { if (err?.errorType === 'uniqueViolated') console.log(err.key) })
+  db2.find({}).exec(err => { is<string | undefined, NonNullable<typeof err>['errorType']>(true) })
+  new Datastore({ onload: err => { is<typeof err, Datastore.DatastoreError | null>(true) } })
+  // As before, they can be any `Error`
+  const onError = (err: Error | null) => {}
+  db2.compactDatafile(onError)
+  db2.insert(doc, onError)
+  db2.find({}, onError)
+  db2.find({}).exec(onError)
+  db2.update({}, {}, {}, onError)
+  new Datastore({ onload: onError })
+  db2.remove({}, (err: NodeJS.ErrnoException | null, n: number) => {})
+
   db2.persistence.compactDatafile(err => {})
   // @ts-expect-error
   db2.persistence.compactDatafileAsync() // doesn't exist

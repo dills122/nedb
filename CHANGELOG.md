@@ -88,6 +88,7 @@ Several programs, or browser tabs, with the same datafile:
 - Lists with holes, such as `new Array(2)`, were refused in an indexed field, also if an update had left the holes, as
   `$set: { 'list.5': 1 }` does in a short list.
 - `$unset`, and projections which omit fields, failed if their path goes through `null`. Now they do nothing.
+- In TypeScript, the errors which callbacks get have the optional fields `errorType` and `key`.
 - If a listener of `compaction.done` threw an error, loading or compacting failed, although the datafile was already rewritten. Now
   it is an uncaught exception, as for callbacks.
 
