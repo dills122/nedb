@@ -4206,7 +4206,7 @@ describe('Persistence', function () {
   }) // ==== End of 'Loading again' ====
 
   describe('Something else changes the datafile', function () {
-    const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync } = storage
+    const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync, readFileStream } = storage
     const { appendFile, open, rename, stat, truncate } = fs.promises
     const { createReadStream } = fs
     const temp = testDb + '~'
@@ -4262,7 +4262,7 @@ describe('Persistence', function () {
     afterEach(function () {
       clock?.restore()
       clock = null
-      Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync })
+      Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync, readFileStream })
       Object.assign(fs.promises, { appendFile, open, rename, stat, truncate })
       fs.createReadStream = createReadStream
       for (const name of [temp, other, ...findOwnFiles()]) fs.rmSync(name, { force: true })
@@ -4744,6 +4744,40 @@ describe('Persistence', function () {
         await assertRefusedAsync(a.compactDatafileAsync())
         await a.insertAsync({ _id: 'a1', n: 3 })
         assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+      })
+
+      it('The same if it can not be read again, and only the temporary file of another program was in the way', async function () {
+        for (const [line, types] of [['{"_id":"external"}\n', []], ['{"_id":"external"}\ngarbage\n', ['damaged']]]) { // The first reading finds it
+          fs.writeFileSync(testDb, '{"_id":"old"}\n')
+          a = await openAsync({ corruptAlertThreshold: 1 })
+          fs.appendFileSync(testDb, line)
+          const contents = fs.readFileSync(testDb, 'utf8')
+          let reads = 0
+          storage.readFileStream = (...args) => {
+            reads += 1
+            if (reads === 2) throw new Error('EIO')
+            return readFileStream(...args)
+          }
+          fs.promises.rename = async (from, to) => {
+            if (from === temp) fs.rmSync(temp)
+            return rename(from, to)
+          }
+          await assertRejects(a.loadDatabaseAsync(), 'EIO')
+          assert.equal(reads, 2)
+          Object.assign(storage, { readFileStream })
+          Object.assign(fs.promises, { rename })
+
+          // Memory doesn't have what the first reading has found
+          assert.deepEqual(idsOf(a), ['old'])
+          await assertRefusedAsync(a.compactDatafileAsync())
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          await a.insertAsync({ _id: 'a1' })
+          assert.deepEqual(await readIdsAsync({ corruptAlertThreshold: 1 }), ['a1', 'external', 'old'])
+          fs.rmSync(testDb)
+          await a.insertAsync({ _id: 'a2' })
+          assert.deepEqual(await typesOf(a), [...types, 'changed-elsewhere', 'changed-elsewhere'])
+          assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'old'])
+        }
       })
 
       const garbage = 'x'.repeat(8) + '\n'
