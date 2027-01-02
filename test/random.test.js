@@ -11,7 +11,7 @@ const copyDb = 'workspace/random-copy.db'
 const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
 
 describe('Random programs', function () {
-  const { appendFile, open, rename, truncate, writeFile } = fs.promises
+  const { appendFile, open, rename, truncate } = fs.promises
   const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync } = storage
 
   const removeFiles = () => {
@@ -27,7 +27,7 @@ describe('Random programs', function () {
   })
 
   afterEach(function () {
-    Object.assign(fs.promises, { appendFile, open, rename, truncate, writeFile })
+    Object.assign(fs.promises, { appendFile, open, rename, truncate })
     Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync })
     removeFiles()
   })
@@ -39,25 +39,19 @@ describe('Random programs', function () {
     let failsToFlush = false
     Object.assign(fs.promises, {
       appendFile: async (filename, data, options) => {
-        if (!fails()) return appendFile(filename, data, options)
+        if (!fails('append')) return appendFile(filename, data, options)
         await appendFile(filename, data.slice(0, data.length / 2), options)
         throw diskError()
       },
       truncate: async (...args) => {
-        if (!fails()) return truncate(...args)
+        if (!fails('truncate')) return truncate(...args)
         disk.hadUnknownEnd = true
         throw diskError()
       },
-      writeFile: async (filename, pieces, options) => {
-        if (!fails()) return writeFile(filename, pieces, options)
-        const { value = '' } = await pieces.next()
-        await writeFile(filename, value.slice(0, value.length / 2), options)
-        throw diskError()
-      },
       rename: async (...args) => {
-        if (fails()) throw diskError()
+        if (fails('replace')) throw diskError()
         await rename(...args)
-        failsToFlush = fails() // The datafile is already replaced then, or the copy has its name
+        failsToFlush = fails('flush') // The datafile is already replaced then, or the copy has its name. Or the look at a new file fails
       },
       open: async (filename, ...args) => {
         if (failsToFlush) {
@@ -65,9 +59,16 @@ describe('Random programs', function () {
           throw diskError()
         }
         const file = await open(filename, ...args)
-        if (filename.includes('.damaged-') && fails()) {
+        if (filename.includes('.damaged-') && fails('copy')) {
           file.writeFile = async () => {
             await file.write('{"_id')
+            throw diskError()
+          }
+        } else if (filename === `${testDb}~` && args[0] === 'wx') {
+          const write = file.write.bind(file)
+          file.write = async bytes => {
+            if (!fails('rewrite')) return write(bytes)
+            await write(bytes.subarray(0, bytes.length / 2))
             throw diskError()
           }
         }
@@ -92,12 +93,12 @@ describe('Random programs', function () {
       crashSafeWriteFileLinesAsync: (...args) => { callOthers(); return crashSafeWriteFileLinesAsync(...args) },
       readFileStream: (...args) => {
         callOthers()
-        if (fails()) throw diskError()
+        if (fails('read')) throw diskError()
         return readFileStream(...args)
       },
       unlinkAsync: async (...args) => {
         callOthers()
-        if (fails()) throw diskError()
+        if (fails('delete')) throw diskError()
         return unlinkAsync(...args)
       }
     })
@@ -118,7 +119,7 @@ describe('Random programs', function () {
     return db
   }
 
-  const runProgramAsync = async (seed, waits) => {
+  const runProgramAsync = async (seed, waits, reached) => {
     const random = createRandom(seed)
     const oneOf = values => values[random(values.length)]
     const d = new Datastore({ filename: testDb })
@@ -206,7 +207,12 @@ describe('Random programs', function () {
 
     let canFail = random(3) > 0
     let isReplacing = false
-    const disk = useDisk(() => canFail && !isReplacing && random(6) === 0, () => {
+    const fails = place => {
+      const isFailing = canFail && !isReplacing && random(6) === 0
+      if (isFailing) reached.add(place)
+      return isFailing
+    }
+    const disk = useDisk(fails, () => {
       if (waits || isReplacing) return
       while (program.length > 0 && random(3) === 0) call(program.shift())
     }, problems)
@@ -279,15 +285,18 @@ describe('Random programs', function () {
   for (const waits of [true, false]) {
     it(`The datafile holds what was confirmed, ${waits ? 'waiting for each call' : 'without waiting'}`, async function () {
       this.timeout(60000)
+      const reached = new Set()
       for (let seed = 1; seed <= 150; seed += 1) {
         removeFiles()
         try {
-          await runProgramAsync(seed, waits)
+          await runProgramAsync(seed, waits, reached)
         } catch (err) {
           err.message = `Seed ${seed}: ${err.message}`
           throw err
         }
       }
+      // Otherwise a change of the storage could go unnoticed here. Only few programs copy or delete the datafile
+      assert.includeMembers([...reached], ['append', 'truncate', 'rewrite', 'replace', 'flush', 'read'])
     })
   }
 
