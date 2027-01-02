@@ -1,4 +1,4 @@
-// Type definitions for @dills1220/nedb 3.0.0
+// Type definitions for @dills1220/nedb 3.1.0
 // Project: https://github.com/dills122/nedb, built on https://github.com/seald/nedb and https://github.com/louischatriot/nedb
 // Definitions by: Timothée Rebours <https://gihub.com/tex0l>
 //                 Mehdi Kouhen <https://github.com/arantes555>
