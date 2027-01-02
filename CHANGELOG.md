@@ -48,8 +48,8 @@ Datafiles:
 Several programs, or browser tabs, with the same datafile:
 
 - If something else has changed the datafile, `compactDatafile` fails with the `errorType` `datafileChanged`, until you call
-  `loadDatabase`. In browsers, that is the case once another tab has saved something. Automatic compactions are skipped then. See
-  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
+  `loadDatabase`. In browsers, that is the case once another tab has saved something, or has loaded the datastore. Automatic
+  compactions are skipped then. See [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
 - If the datafile is deleted or emptied while your program is running, the next save writes all documents from memory again. Before,
   the file only had what was saved after that. To remove everything, use `dropDatabase`.
 

@@ -569,7 +569,7 @@ describe('Browser storage', function () {
         for (const _id of ['3', '4']) await tab2.insertAsync({ _id })
         assert.deepEqual(rows(driver.stored.d), [{ _id: '3' }, { _id: '4' }])
         assert.deepEqual(await typesOf(tab2), ['changed-elsewhere'])
-        assert.include(tab2.warnings[0].message, 'missing or empty')
+        assert.include(tab2.warnings[0].message, 'was missing')
         await assertRefusedAsync(tab2.compactDatafileAsync())
 
         await tab2.loadDatabaseAsync()
@@ -577,6 +577,16 @@ describe('Browser storage', function () {
         await tab2.insertAsync({ _id: '5' })
         await tab2.compactDatafileAsync()
         assert.deepEqual(await typesOf(tab2), ['changed-elsewhere'])
+      })
+
+      it('If a tab has removed the last document and compacted the datastore, this is no drop', async function () {
+        await tab1.removeAsync({}, { multi: true })
+        await tab1.loadDatabaseAsync()
+        assert.equal(driver.stored.d, '')
+        await tab2.insertAsync({ _id: '2' })
+        assert.deepEqual(rows(driver.stored.d), [{ _id: '2' }])
+        assert.deepEqual(await typesOf(tab2), [])
+        await assertRefusedAsync(tab2.compactDatafileAsync()) // It still has the removed documents
       })
 
       it('Automatic compactions are skipped, with one warning', async function () {

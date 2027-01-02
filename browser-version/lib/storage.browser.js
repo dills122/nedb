@@ -134,10 +134,11 @@ const isUnchangedAsync = async (filename, { size, crc }) => {
 const appendFileAsync = (filename, toAppend, { expected } = {}) => withLockAsync(filename, async () => {
   const contents = await readFileAsync(filename)
   const isChanged = expected !== undefined && contents.length !== expected.size
+  const isGone = isChanged && contents === '' && !await existsAsync(filename) // It is also empty without any documents
   const startsLine = isChanged && contents !== '' && !contents.endsWith('\n') && !toAppend.startsWith('\n')
   const end = startsLine ? '\n' + toAppend : toAppend
   await writeFileAsync(filename, contents + end)
-  return { size: contents.length + end.length, id: null, crc: crc32(end, expected?.crc), isChanged, isGone: isChanged && contents === '' }
+  return { size: contents.length + end.length, id: null, crc: crc32(end, expected?.crc), isChanged, isGone }
 })
 
 /**

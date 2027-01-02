@@ -186,6 +186,16 @@ describe('React Native storage', function () {
     await wait(5)
     assert.deepEqual(warnings, [])
 
+    // Without any document, the item is empty, but not gone
+    await other.loadDatabaseAsync()
+    await other.removeAsync({}, { multi: true })
+    await other.compactDatafileAsync()
+    assert.equal(stored.get('d'), '')
+    await db.insertAsync({ _id: '2b' })
+    assert.deepEqual(rows(), [{ _id: '2b' }])
+    await wait(5)
+    assert.deepEqual(warnings, [])
+
     await other.dropDatabaseAsync()
     await assertRefusedAsync(db.compactDatafileAsync())
     assert.equal(stored.size, 0)

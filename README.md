@@ -953,8 +953,9 @@ Each tab still works with its own copy of the documents:
 - If two tabs update the same document, the last one wins, for the whole document.
 - **To compact, call `loadDatabaseAsync`.** It includes the changes of the other tabs.
   `compactDatafileAsync` only writes what its own tab knows, so it fails with the
-  `errorType` `datafileChanged` once another tab has changed something. Automatic
-  compactions are skipped then, with one [warning](#warnings) `changed-elsewhere`.
+  `errorType` `datafileChanged` once another tab has saved something, or has loaded
+  the datastore, since that compacts it, too. Automatic compactions are skipped then,
+  with one [warning](#warnings) `changed-elsewhere`.
 - If a tab drops the datastore, the others don't bring it back. What they save after
   that is the only thing in it, and the first of these saves emits this warning. Load
   again in these tabs, or close them.
