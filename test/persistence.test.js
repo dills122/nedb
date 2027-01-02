@@ -4847,6 +4847,24 @@ describe('Persistence', function () {
         })
       }
 
+      it('A datafile can have a name of 254 bytes, which is the longest one that leaves a byte for the temporary file', async function () {
+        for (const name of ['n'.repeat(254), '€'.repeat(84) + 'nn', '😀'.repeat(63) + 'nn']) {
+          const filename = `workspace/${name}`
+          assert.equal(Buffer.byteLength(name), 254)
+          try {
+            fs.writeFileSync(filename, '{"_id":"1"}\n{"_id":"1"}\n')
+            const db = new Datastore({ filename })
+            await db.loadDatabaseAsync()
+            await db.insertAsync({ _id: '2' })
+            await db.compactDatafileAsync()
+            assert.equal(withoutCheckLines(fs.readFileSync(filename, 'utf8')), '{"_id":"1"}\n{"_id":"2"}\n')
+            assert.deepEqual(fs.readdirSync('workspace').filter(other => other.startsWith(name.slice(0, 40))), [name])
+          } finally {
+            fs.rmSync(filename, { force: true })
+          }
+        }
+      })
+
       it('If something fails after that, no file is left', async function () {
         const error = new Error('EIO')
         for (const isOursAsync of [async () => true, async () => { if (findOwnFiles().length > 0) throw error; return true }]) {
@@ -4877,7 +4895,7 @@ describe('Persistence', function () {
         }
         for (let i = 0; i < 2; i += 1) await a.compactDatafileAsync()
         const [, first, from, to, , second] = names
-        assert.match(first, /^workspace\/test\.db~\w{8}~$/)
+        assert.match(first, /^workspace[\\/]test\.db~\w{8}~$/)
         assert.deepEqual([from, to], [first, testDb])
         assert.notEqual(second, first)
         assert.throws(() => new Datastore({ filename: first }), 'end with a ~')
