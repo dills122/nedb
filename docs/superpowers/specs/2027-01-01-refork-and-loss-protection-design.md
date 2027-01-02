@@ -1,6 +1,6 @@
 # Re-fork from seald and strengthen loss protection
 
-Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). 3.0.0 is built and merged. Dylan approved three changes to 3.1.0 on the same day, after it was tried against the finished 3.0.0: [files are only rewritten if needed](#when-loading-rewrites-the-file), [a datastore deleted in a browser stays deleted](#noticing-other-programs), and [memory holds what the file will hold](#memory-holds-what-the-file-will-hold). 3.1.0 and 3.2.0 aren't built.
+Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). 3.0.0 is built and merged. Dylan approved three changes to 3.1.0 on the same day, after it was tried against the finished 3.0.0: [files are only rewritten if needed](#when-loading-rewrites-the-file), [a datastore deleted in a browser stays deleted](#noticing-other-programs), and [memory holds what the file will hold](#memory-holds-what-the-file-will-hold). 3.1.0 is built, 3.2.0 isn't.
 
 ## What and why
 

@@ -157,7 +157,8 @@ The options are:
 * **filename**: path of the datafile. Without it, the datastore is in memory
   only. It can't end with a `~`, because NeDB uses `<datafile>~` while it
   rewrites the file. If your program crashes or the disk fails right then, a file
-  such as `<datafile>~k3Xd81Qz~` can be left, which you can delete.
+  such as `<datafile>~k3Xd81Qz~` can be left, which you can delete. It contains your
+  documents, and `dropDatabase` doesn't delete it.
 * **inMemoryOnly** (default `false`): don't save anything, even if there is a
   `filename`.
 * **autoload** (default `false`) and **onload**: see above.
@@ -236,6 +237,10 @@ If it can't be cut off either, the next save rewrites the whole datafile. If you
 program ends before that, the save which has failed can be there again after
 loading.
 
+If another program has written to the file meanwhile, the part stays there, and
+counts as [damage](#if-the-datafile-is-damaged). In a small file, that can be too much
+for loading it. Then set `corruptAlertThreshold` to `1` once.
+
 If your program stops in the middle of a save, the next load leaves out all of it,
 with the [warning](#warnings) `incomplete-save`. So if you were saving several
 documents at once, you never find only some of them. What was saved before stays.
@@ -288,7 +293,9 @@ file since, such as another program, or a second datastore with the same
 - **Saves** are added to the end of the file. The first one emits the
   [warning](#warnings) `changed-elsewhere`.
 - **`compactDatafileAsync`** fails, and the `errorType` of the error is
-  `datafileChanged`. Automatic compactions are skipped, with the same warning.
+  `datafileChanged`. Automatic compactions are skipped, with the same warning. It is
+  enough if another program only loads the file to read it, since that compacts it,
+  too. So to compact, call `loadDatabaseAsync` in this case.
 - If a save has to rewrite the datafile, since an earlier one
   [failed](#if-a-save-fails) or a [damaged file](#if-the-datafile-is-damaged)
   couldn't be repaired, it fails with this error, too, and nothing is changed.

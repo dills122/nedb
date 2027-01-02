@@ -48,8 +48,9 @@ Datafiles:
 Several programs, or browser tabs, with the same datafile:
 
 - If something else has changed the datafile, `compactDatafile` fails with the `errorType` `datafileChanged`, until you call
-  `loadDatabase`. In browsers, that is the case once another tab has saved something, or has loaded the datastore. Automatic
-  compactions are skipped then. See [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
+  `loadDatabase`. Automatic compactions are skipped then. It is enough if another program, or another browser tab, has only loaded
+  the file, since that compacts it. So if one program writes and another one reads, call `loadDatabase` to compact the file. See
+  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
 - If the datafile is deleted or emptied while your program is running, the next save writes all documents from memory again. Before,
   the file only had what was saved after that. To remove everything, use `dropDatabase`.
 
@@ -59,8 +60,9 @@ Several programs, or browser tabs, with the same datafile:
   new warning `incomplete-save`. Before, you could find some of the documents which you had saved with one call, and others not.
 - Damage in the datafile is reported with the new warning `damaged`, also if lines were changed or are missing. Before, lines which
   couldn't be read vanished without a word. If a unique index refuses the documents of a damaged file, the error says so.
-- Changes of other programs aren't overwritten anymore. Before, the next compaction of one program deleted what another one had
-  saved, without a word. Now there is the new warning `changed-elsewhere`, and saves are still added to the file.
+- Changes of other programs aren't overwritten anymore, with a few exceptions, see
+  [What can still be lost](README.md#what-can-still-be-lost). Before, the next compaction of one program deleted what another one
+  had saved, without a word. Now there is the new warning `changed-elsewhere`, and saves are still added to the file.
 - Loading a compact datafile takes a quarter to a half less time. But if the file has to be rewritten, loading takes 16 to 28%
   longer with documents of 20 KB or more, and about 13% longer after many single saves. In browsers, such a load takes about 50%
   longer, and compacting 50,000 documents took 125 ms instead of 50 ms.
