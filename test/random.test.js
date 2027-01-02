@@ -12,6 +12,7 @@ const diskError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO'
 
 describe('Random programs', function () {
   const { appendFile, open, rename, truncate } = fs.promises
+  const { createReadStream } = fs
   const { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync } = storage
 
   const removeFiles = () => {
@@ -28,6 +29,7 @@ describe('Random programs', function () {
 
   afterEach(function () {
     Object.assign(fs.promises, { appendFile, open, rename, truncate })
+    fs.createReadStream = createReadStream
     Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, getStateAsync, readFileStream, unlinkAsync })
     removeFiles()
   })
@@ -37,6 +39,12 @@ describe('Random programs', function () {
   const useDisk = (fails, callOthers, problems) => {
     const disk = { hadUnknownEnd: false }
     let failsToFlush = false
+    const openStreams = new Set()
+    fs.createReadStream = (...args) => {
+      const stream = createReadStream(...args)
+      openStreams.add(stream)
+      return stream.once('close', () => openStreams.delete(stream))
+    }
     Object.assign(fs.promises, {
       appendFile: async (filename, data, options) => {
         if (!fails('append')) return appendFile(filename, data, options)
@@ -49,6 +57,7 @@ describe('Random programs', function () {
         throw diskError()
       },
       rename: async (...args) => {
+        if (openStreams.size > 0) problems.push(new Error('Windows could not replace the file, since one is still open'))
         if (fails('replace')) throw diskError()
         await rename(...args)
         failsToFlush = fails('flush') // The datafile is already replaced then, or the copy has its name. Or the look at a new file fails

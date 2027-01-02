@@ -2515,6 +2515,33 @@ describe('Persistence', function () {
       })
     }
 
+    it('copyFileAsync closes the original before it fails, since Windows can not replace an open file', async function () {
+      fs.writeFileSync(from, 'a'.repeat(200000))
+      const { createReadStream } = fs
+      let original
+      fs.createReadStream = (...args) => {
+        original = createReadStream(...args)
+        return original
+      }
+      try {
+        // The first one fails after a part, and the second one before it reads anything
+        for (const writeFileAsync of [() => original[Symbol.asyncIterator]().next(), async () => {}]) {
+          fs.promises.open = async (...args) => {
+            const handle = await open(...args)
+            handle.writeFile = async () => {
+              await writeFileAsync()
+              throw new Error('ENOSPC')
+            }
+            return handle
+          }
+          await assertRejects(storage.copyFileAsync(from, to), 'ENOSPC')
+          assert.isTrue(original.closed)
+        }
+      } finally {
+        fs.createReadStream = createReadStream
+      }
+    })
+
     it('copyFileAsync reports the first error if the copy can not be closed either', async function () {
       fs.writeFileSync(from, 'a')
       fs.promises.open = async (...args) => {
@@ -4852,6 +4879,91 @@ describe('Persistence', function () {
         assert.deepEqual([from, to], [first, testDb])
         assert.notEqual(second, first)
         assert.throws(() => new Datastore({ filename: first }), 'end with a ~')
+      })
+
+      describe('On Windows, where a virus scanner can keep a file open for a moment', function () {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+        const originalSetTimeout = global.setTimeout
+        let pauses
+
+        beforeEach(function () {
+          Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+          pauses = []
+          global.setTimeout = (callback, ms) => {
+            pauses.push(ms)
+            return originalSetTimeout(callback, 0)
+          }
+        })
+
+        afterEach(function () {
+          Object.defineProperty(process, 'platform', platform)
+          global.setTimeout = originalSetTimeout
+        })
+
+        const failRenames = (concerns, count, code, change = () => {}) => {
+          fs.promises.rename = async (from, to) => {
+            if (!concerns(from, to) || count === 0) return rename(from, to)
+            count -= 1
+            change()
+            throw Object.assign(new Error(code), { code })
+          }
+        }
+        const isTemp = from => from === temp
+        const isLast = (from, to) => to === testDb
+
+        for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+          it(`Renaming the files of a rewrite is tried again after ${code}`, async function () {
+            for (const concerns of [isTemp, isLast]) {
+              pauses.length = 0
+              failRenames(concerns, 3, code)
+              assert.isNull(await rewriteAsync())
+              assert.equal(fs.readFileSync(testDb, 'utf8'), '12345678\n')
+              assert.deepEqual(findOwnFiles(), [])
+              assert.deepEqual(pauses, [16, 32, 64])
+            }
+          })
+        }
+
+        it('It fails after about a second, and leaves nothing behind', async function () {
+          const contents = fs.readFileSync(testDb, 'utf8')
+          for (const concerns of [isTemp, isLast]) {
+            pauses.length = 0
+            failRenames(concerns, Infinity, 'EPERM')
+            assert.equal((await rewriteAsync()).code, 'EPERM')
+            assert.equal(pauses.reduce((sum, ms) => sum + ms), 1008)
+            assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+            assert.isFalse(fs.existsSync(temp))
+            assert.deepEqual(findOwnFiles(), [])
+          }
+        })
+
+        it('Other errors are reported at once, and so are these on other systems', async function () {
+          for (const [value, code] of [['win32', 'EIO'], ['linux', 'EPERM']]) {
+            Object.defineProperty(process, 'platform', { ...platform, value })
+            failRenames(isLast, Infinity, code)
+            assert.equal((await rewriteAsync()).code, code)
+          }
+          assert.deepEqual(pauses, [])
+        })
+
+        it('What something else saves meanwhile is not lost', async function () {
+          failRenames(isLast, 2, 'EPERM', () => fs.appendFileSync(testDb, '{"_id":"external"}\n'))
+          await assertRefusedAsync(a.compactDatafileAsync())
+          assert.deepEqual(pauses, [16])
+          assert.deepEqual(findOwnFiles(), [])
+          assert.deepEqual(await readIdsAsync(), ['external', 'old', 'é€😀'])
+        })
+
+        it('The same for the copy of a damaged datafile, and for what an interrupted rewrite has left', async function () {
+          failRenames(from => from.endsWith('~'), 3, 'EBUSY')
+          await storage.copyFileAsync(testDb, other)
+          assert.equal(fs.readFileSync(other, 'utf8'), fs.readFileSync(testDb, 'utf8'))
+          assert.deepEqual(pauses, [16, 32, 64])
+
+          fs.renameSync(testDb, temp)
+          failRenames(isTemp, 3, 'EBUSY')
+          assert.deepEqual(await readIdsAsync(), ['old', 'é€😀'])
+        })
       })
 
       it('Two loads with slow hooks at the same time never cut the datafile', async function () {
