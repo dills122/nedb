@@ -11,7 +11,6 @@ const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const { execFile, fork } = require('child_process')
 const { promisify } = require('util')
-const { ensureFileDoesntExistAsync } = require('../lib/storage')
 const { once } = require('events')
 const { wait } = require('./utils.test')
 const Readable = require('stream').Readable
@@ -446,7 +445,7 @@ describe('Persistence async', function () {
 
     it('Declaring only one hook will throw an exception to prevent data loss', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       await fs.writeFile(hookTestFilename, 'Some content', 'utf8')
       assert.throws(() => {
         // eslint-disable-next-line no-new
@@ -473,7 +472,7 @@ describe('Persistence async', function () {
 
     it('A serialization hook can be used to transform data before writing new state to disk', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -541,7 +540,7 @@ describe('Persistence async', function () {
 
     it('Use serialization hook when persisting cached database or compacting', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -592,7 +591,7 @@ describe('Persistence async', function () {
 
     it('Deserialization hook is correctly used when loading data', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -628,7 +627,7 @@ describe('Persistence async', function () {
 
     it('afterSerialization hook can throw synchronously without triggering an uncaught exception', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const error = new Error('should reject, not throw')
       const d = new Datastore({
         filename: hookTestFilename,
@@ -643,7 +642,7 @@ describe('Persistence async', function () {
 
     it('beforeDeserialization hooks can throw synchronously without triggering an uncaught exception', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
 
       const error = new Error('should reject, not throw')
 
@@ -854,8 +853,8 @@ describe('Persistence async', function () {
     it('Persistence works as expected when everything goes fine', async () => {
       const dbFile = 'workspace/test2.db'
 
-      await storage.ensureFileDoesntExistAsync(dbFile)
-      await storage.ensureFileDoesntExistAsync(dbFile + '~')
+      await fs.rm(dbFile, { force: true })
+      await fs.rm(dbFile + '~', { force: true })
 
       const theDb = new Datastore({ filename: dbFile })
       await theDb.loadDatabaseAsync()
@@ -959,21 +958,6 @@ describe('Persistence async', function () {
     })
   }) // ==== End of 'Prevent dataloss when persisting data' ====
 
-  describe('ensureFileDoesntExist', function () {
-    it('Doesnt do anything if file already doesnt exist', async () => {
-      await storage.ensureFileDoesntExistAsync('workspace/nonexisting')
-      assert.equal(await exists('workspace/nonexisting'), false)
-    })
-
-    it('Deletes file if it stat', async () => {
-      await fs.writeFile('workspace/existing', 'hello world', 'utf8')
-      assert.equal(await exists('workspace/existing'), true)
-
-      await storage.ensureFileDoesntExistAsync('workspace/existing')
-      assert.equal(await exists('workspace/existing'), false)
-    })
-  }) // ==== End of 'ensureFileDoesntExist' ====
-
   describe('dropDatabase', function () {
     it('deletes data in memory', async () => {
       const inMemoryDB = new Datastore({ inMemoryOnly: true })
@@ -1020,7 +1004,7 @@ describe('Persistence async', function () {
     })
 
     it('check that we can dropDatatabase if the file is already deleted', async () => {
-      await ensureFileDoesntExistAsync(testDb)
+      await fs.rm(testDb, { force: true })
       assert.equal(await exists(testDb), false)
       await d.dropDatabaseAsync()
       assert.equal(await exists(testDb), false)

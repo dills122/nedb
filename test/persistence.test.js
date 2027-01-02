@@ -13,7 +13,6 @@ const storage = require('../lib/storage')
 const { execFile, fork, spawnSync } = require('child_process')
 const { callbackify } = require('util')
 const { existsCallback, wait } = require('./utils.test')
-const { ensureFileDoesntExistAsync } = require('../lib/storage')
 const Readable = require('stream').Readable
 
 const { assert } = chai
@@ -909,7 +908,7 @@ describe('Persistence', function () {
 
     it('Declaring only one hook will throw an exception to prevent data loss', function (done) {
       const hookTestFilename = 'workspace/hookTest.db'
-      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+      fs.rm(hookTestFilename, { force: true }, function () {
         fs.writeFileSync(hookTestFilename, 'Some content', 'utf8');
 
         (function () {
@@ -942,7 +941,7 @@ describe('Persistence', function () {
 
     it('Use serialization hook when persisting cached database or compacting', function (done) {
       const hookTestFilename = 'workspace/hookTest.db'
-      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+      fs.rm(hookTestFilename, { force: true }, function () {
         const d = new Datastore({
           filename: hookTestFilename,
           autoload: true,
@@ -1002,7 +1001,7 @@ describe('Persistence', function () {
 
     it('Deserialization hook is correctly used when loading data', function (done) {
       const hookTestFilename = 'workspace/hookTest.db'
-      callbackify(storage.ensureFileDoesntExistAsync)(hookTestFilename, function () {
+      fs.rm(hookTestFilename, { force: true }, function () {
         const d = new Datastore({
           filename: hookTestFilename,
           autoload: true,
@@ -1416,8 +1415,8 @@ describe('Persistence', function () {
       let theDb, theDb2, doc1, doc2
 
       waterfall([
-        apply(callbackify(storage.ensureFileDoesntExistAsync), dbFile),
-        apply(callbackify(storage.ensureFileDoesntExistAsync), dbFile + '~'),
+        apply(fs.rm, dbFile, { force: true }),
+        apply(fs.rm, dbFile + '~', { force: true }),
         function (cb) {
           theDb = new Datastore({ filename: dbFile })
           theDb.loadDatabase(cb)
@@ -6411,7 +6410,7 @@ describe('Persistence', function () {
     })
 
     it('check that we can dropDatatabase if the file is already deleted', done => {
-      callbackify(ensureFileDoesntExistAsync)(testDb, err => {
+      fs.rm(testDb, { force: true }, err => {
         if (err) return done(err)
         existsCallback(testDb, bool => {
           assert.equal(bool, false)

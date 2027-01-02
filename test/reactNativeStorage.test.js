@@ -235,7 +235,7 @@ describe('React Native storage', function () {
   })
 
   it('Has the same functions as the one of Node.js, except for what only that one needs', function () {
-    const onlyInNode = ['ensureFileDoesntExistAsync', 'flushToStorageAsync', 'readFileStream', 'writeFileLinesAsync']
+    const onlyInNode = ['flushToStorageAsync', 'readFileStream', 'writeFileLinesAsync']
     assert.sameMembers([...Object.keys(storage), ...onlyInNode], nodeFunctions)
   })
 
