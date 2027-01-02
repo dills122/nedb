@@ -1823,7 +1823,7 @@ describe('Persistence', function () {
           let file
           fs.promises.open = async (name, flags, ...args) => {
             const handle = await openFile(name, flags, ...args)
-            if (name !== testDb + '~' || flags !== 'w') return handle
+            if (name !== testDb + '~' || flags !== 'wx') return handle
             file = handle
             isRewriting = true
             if (failsIn === 'write') handle.write = async () => { throw errors.write }
@@ -2931,7 +2931,7 @@ describe('Persistence', function () {
       } finally {
         fs.promises.rename = rename
       }
-      assert.deepEqual(calls, ['flush workspace', `flush ${testDb}`, `flush ${testDb}~`, 'rename', 'flush workspace'])
+      assert.deepEqual(calls, ['flush workspace', `flush ${testDb}`, `flush ${testDb}~`, 'rename', 'rename', 'flush workspace'])
     })
 
     it('A folder that can\'t be opened for flushing is ignored', async function () {
@@ -4183,6 +4183,8 @@ describe('Persistence', function () {
     const { appendFile, open, rename, stat, truncate } = fs.promises
     const { createReadStream } = fs
     const temp = testDb + '~'
+    // While it replaces the datafile, a rewrite has a file with such a name
+    const findOwnFiles = () => fs.readdirSync('workspace').filter(name => /^test\.db~.+~$/.test(name)).map(name => `workspace/${name}`)
     const other = 'workspace/other.db'
     let a, b, clock
 
@@ -4236,7 +4238,7 @@ describe('Persistence', function () {
       Object.assign(storage, { appendFileAsync, copyFileAsync, crashSafeWriteFileLinesAsync, existsAsync })
       Object.assign(fs.promises, { appendFile, open, rename, stat, truncate })
       fs.createReadStream = createReadStream
-      for (const name of [temp, other]) fs.rmSync(name, { force: true })
+      for (const name of [temp, other, ...findOwnFiles()]) fs.rmSync(name, { force: true })
     })
 
     describe('A change is noticed', function () {
@@ -4625,6 +4627,115 @@ describe('Persistence', function () {
         }
       })
 
+      // Runs `change` before the call number `n` of a function of `fs.promises` which gets the temporary file as its first argument
+      const beforeCall = (name, n, change) => {
+        const original = fs.promises[name]
+        let count = 0
+        fs.promises[name] = async (filename, ...args) => {
+          if (filename === temp) count += 1
+          if (filename === temp && count === n) await change()
+          return original(filename, ...args)
+        }
+      }
+      const rewriteAsync = (lines = ['12345678']) => storage.crashSafeWriteFileLinesAsync(testDb, lines, {}, async () => true).then(() => null, err => err)
+
+      for (const [what, contents] of [['another size', 'x\n'], ['the same size', garbage], ['nothing in it yet', '']]) {
+        it(`The same if it comes right before the rename, with ${what}`, async function () {
+          fs.writeFileSync(testDb, 'before\n')
+          beforeCall('rename', 1, () => {
+            fs.rmSync(temp)
+            fs.writeFileSync(temp, contents)
+          })
+          assert.equal((await rewriteAsync()).errorType, 'datafileChanged')
+          assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
+          assert.equal(fs.readFileSync(temp, 'utf8'), contents) // That program still needs it
+          assert.deepEqual(findOwnFiles(), [])
+        })
+      }
+
+      it('The same if it comes even later', async function () {
+        fs.writeFileSync(testDb, 'before\n')
+        fs.promises.rename = (from, to) => {
+          if (to === testDb) fs.writeFileSync(temp, 'x')
+          return rename(from, to)
+        }
+        assert.isNull(await rewriteAsync())
+        assert.equal(fs.readFileSync(testDb, 'utf8'), '12345678\n')
+        assert.equal(fs.readFileSync(temp, 'utf8'), 'x')
+      })
+
+      it('Two rewrites never write to the same file', async function () {
+        fs.writeFileSync(testDb, 'before\n')
+        fs.writeFileSync(temp, 'left over')
+        beforeCall('open', 1, () => fs.writeFileSync(temp, 'x'))
+        assert.equal((await rewriteAsync()).errorType, 'datafileChanged')
+        assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
+        assert.equal(fs.readFileSync(temp, 'utf8'), 'x')
+      })
+
+      // For checking the permissions, twice, for changing them, for flushing, and for giving it another name
+      for (const [name, n] of [['stat', 1], ['stat', 2], ['chmod', 1], ['open', 2], ['rename', 1]]) {
+        it(`The same if another program has deleted the file before ${name} (${n}), and writes the same again`, async function () {
+          const original = fs.promises[name]
+          fs.chmodSync(testDb, 0o640)
+          const contents = fs.readFileSync(testDb, 'utf8')
+          let count = 0
+          fs.promises[name] = async (filename, ...args) => {
+            if (filename === temp) count += 1
+            if (filename !== temp || count !== n) return original(filename, ...args)
+            fs.rmSync(temp)
+            try {
+              return await original(filename, ...args)
+            } finally {
+              fs.writeFileSync(temp, '12345678\n')
+            }
+          }
+          try {
+            assert.equal((await rewriteAsync()).errorType, 'datafileChanged')
+          } finally {
+            fs.promises[name] = original
+          }
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          assert.isTrue(fs.existsSync(temp))
+        })
+      }
+
+      it('If something fails after that, no file is left', async function () {
+        const error = new Error('EIO')
+        for (const isOursAsync of [async () => true, async () => { if (findOwnFiles().length > 0) throw error; return true }]) {
+          fs.promises.rename = (from, to) => to === testDb ? Promise.reject(error) : rename(from, to)
+          const contents = fs.readFileSync(testDb, 'utf8')
+          assert.strictEqual(await storage.crashSafeWriteFileLinesAsync(testDb, ['a'], {}, isOursAsync).catch(err => err), error)
+          assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
+          assert.isFalse(fs.existsSync(temp))
+          assert.deepEqual(findOwnFiles(), [])
+        }
+
+        // The file of another program can't get its name back either. That program makes a new one
+        fs.promises.rename = (from, to) => to === temp ? Promise.reject(error) : rename(from, to)
+        const withOther = async function * () {
+          yield 'a'
+          fs.rmSync(temp)
+          fs.writeFileSync(temp, 'x')
+        }
+        assert.isNotNull(await rewriteAsync(withOther()))
+        assert.deepEqual(findOwnFiles(), [])
+      })
+
+      it('What a crash leaves while the datafile is replaced can not be taken for a datafile', async function () {
+        const names = []
+        fs.promises.rename = (from, to) => {
+          names.push(from, to)
+          return rename(from, to)
+        }
+        for (let i = 0; i < 2; i += 1) await a.compactDatafileAsync()
+        const [, first, from, to, , second] = names
+        assert.match(first, /^workspace\/test\.db~\w{8}~$/)
+        assert.deepEqual([from, to], [first, testDb])
+        assert.notEqual(second, first)
+        assert.throws(() => new Datastore({ filename: first }), 'end with a ~')
+      })
+
       it('Two loads with slow hooks at the same time never cut the datafile', async function () {
         const docs = Array.from({ length: 2500 }, (_, i) => ({ _id: `k${i}` }))
         await a.insertAsync(docs)
@@ -4696,14 +4807,15 @@ describe('Persistence', function () {
           fs.writeFileSync(testDb, 'before\n')
           const calls = []
           const isOursAsync = async () => {
-            calls.push(fs.existsSync(temp) ? fs.readFileSync(temp, 'utf8') : null)
+            calls.push([temp, ...findOwnFiles()].filter(name => fs.existsSync(name)).map(name => fs.readFileSync(name, 'utf8')))
             return calls.length <= nbAnswers
           }
           const err = await storage.crashSafeWriteFileLinesAsync(testDb, ['a'], {}, isOursAsync).catch(err => err)
           assert.equal(err.errorType, 'datafileChanged')
-          assert.deepEqual(calls, [null, 'a\n'].slice(0, nbAnswers + 1))
+          assert.deepEqual(calls, [[], ['a\n']].slice(0, nbAnswers + 1))
           assert.equal(fs.readFileSync(testDb, 'utf8'), 'before\n')
           assert.isFalse(fs.existsSync(temp))
+          assert.deepEqual(findOwnFiles(), [])
         }
         await storage.crashSafeWriteFileLinesAsync(testDb, ['a'], {}, async () => true)
         assert.equal(fs.readFileSync(testDb, 'utf8'), 'a\n')

@@ -156,7 +156,8 @@ The options are:
 
 * **filename**: path of the datafile. Without it, the datastore is in memory
   only. It can't end with a `~`, because NeDB uses `<datafile>~` while it
-  rewrites the file.
+  rewrites the file. If your program crashes right then, a file such as
+  `<datafile>~k3Xd81Qz~` can be left, which you can delete.
 * **inMemoryOnly** (default `false`): don't save anything, even if there is a
   `filename`.
 * **autoload** (default `false`) and **onload**: see above.
