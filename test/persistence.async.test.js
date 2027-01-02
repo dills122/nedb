@@ -4,7 +4,7 @@ const { promises: fs } = require('fs')
 const path = require('path')
 const assert = require('assert').strict
 const sinon = require('sinon')
-const { exists, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
+const { exists, expectWarnings, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
@@ -770,6 +770,7 @@ describe('Persistence async', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -791,6 +792,7 @@ describe('Persistence async', function () {
     })
 
     it('After a persistCachedDatabase, there should be no temp or old filename', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -813,6 +815,7 @@ describe('Persistence async', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state even if there is a temp datafile', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -1183,6 +1186,7 @@ describe('permissions', function () {
       await db.loadDatabaseAsync()
       assert.equal(await getMode(testDb), 0o644)
 
+      expectWarnings(db)
       await fs.unlink(testDb)
       await db.insertAsync({ a: 1 }) // Appending
       assert.equal(await getMode(testDb), 0o644)

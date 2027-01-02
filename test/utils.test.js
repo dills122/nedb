@@ -56,6 +56,9 @@ const createRandom = seed => limit => {
 // The message has to be equal to a string, or match a regular expression
 const assertRejects = (promise, message) => rejects(promise, typeof message === 'string' ? { message } : message)
 
+// For tests in which a datastore warns. They would be printed otherwise, and one which shouldn't come wouldn't be noticed among them
+const expectWarnings = (db, type = 'changed-elsewhere') => db.on('warning', warning => assert.equal(warning.type, type))
+
 // Have the datastore use another storage module, like the browser and react-native fields of package.json do. Returns a
 // function which undoes that
 const replaceStorage = replacement => {
@@ -101,6 +104,7 @@ const removeCopies = filename => {
 
 module.exports.assertRejects = assertRejects
 module.exports.createRandom = createRandom
+module.exports.expectWarnings = expectWarnings
 module.exports.findCopies = findCopies
 module.exports.removeCopies = removeCopies
 module.exports.replaceStorage = replaceStorage

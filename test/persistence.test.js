@@ -1309,6 +1309,7 @@ describe('Persistence', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state', function (done) {
+      expectWarnings(d)
       d.insert({ hello: 'world' }, function () {
         // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
@@ -1336,6 +1337,7 @@ describe('Persistence', function () {
     })
 
     it('After a persistCachedDatabase, there should be no temp or old filename', function (done) {
+      expectWarnings(d)
       d.insert({ hello: 'world' }, function () {
         // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
@@ -1364,6 +1366,7 @@ describe('Persistence', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state even if there is a temp datafile', function (done) {
+      expectWarnings(d)
       d.insert({ hello: 'world' }, function () {
         // eslint-disable-next-line n/handle-callback-err
         d.find({}, function (err, docs) {
@@ -3086,6 +3089,7 @@ describe('Persistence', function () {
 
     it('It is removed if there is no datafile too, so that no later rewrite has to delete the only copy', async function () {
       const db = await load()
+      expectWarnings(db)
       await db.insertAsync([{ _id: '1' }, { _id: '2' }])
       fs.unlinkSync(file)
       failRename()
@@ -3573,6 +3577,7 @@ describe('Persistence', function () {
     })
 
     it('A load that fails leaves the datastore as it was, and compacting does not erase the datafile', async () => {
+      expectWarnings(d)
       await d.insertAsync(Array.from({ length: 20 }, (_, i) => ({ _id: 'k' + i })))
       await d.ensureIndexAsync({ fieldName: 'a' })
       const contents = fs.readFileSync(testDb, 'utf8')
@@ -3607,6 +3612,7 @@ describe('Persistence', function () {
     }
     for (const [reason, { prepare, check }] of Object.entries(failures)) {
       it(`Nothing changes and nothing is lost if ${reason}`, async function () {
+        expectWarnings(d)
         await d.insertAsync(Array.from({ length: 20 }, (_, i) => ({ _id: 'k' + i, a: i, at: new Date() })))
         await d.ensureIndexAsync({ fieldName: 'a', unique: true })
         await d.ensureIndexAsync({ fieldName: 'at', expireAfterSeconds: 3600 })
@@ -3686,6 +3692,7 @@ describe('Persistence', function () {
       for (const isFirst of [true, false]) {
         fs.writeFileSync(testDb, old)
         const db = isFirst ? new Datastore({ filename: testDb }) : d
+        expectWarnings(db)
         if (isFirst) await db.loadDatabaseAsync()
         fs.writeFileSync(testDb, old)
         failRewrite()
@@ -3738,6 +3745,7 @@ describe('Persistence', function () {
     })
 
     it('An index which such a load has dropped is gone with the next save, which could violate it', async function () {
+      expectWarnings(d, 'index-dropped')
       const at = { $$date: 1 }
       fs.writeFileSync(testDb, [{ _id: '1', at }, { _id: '2', at }, { $$indexCreated: { fieldName: 'at', unique: true, sparse: true } }].map(line => JSON.stringify(line) + '\n').join(''))
       failRewrite()
@@ -3834,6 +3842,7 @@ describe('Persistence', function () {
         })
 
         it(`The same if the load was refused, after ${count} documents`, async function () {
+          expectWarnings(d)
           await d.ensureIndexAsync({ fieldName: 'a', unique: true })
           await d.insertAsync(Array.from({ length: count }, (_, i) => ({ _id: 'k' + i, a: i })))
           fs.appendFileSync(testDb, '{"_id":"external","a":0}')
@@ -3849,6 +3858,7 @@ describe('Persistence', function () {
       }
 
       it('An index change starts a new line, too', async function () {
+        expectWarnings(d)
         fs.writeFileSync(testDb, garbage + external)
         await assertRejects(d.loadDatabaseAsync(), /corrupt/)
         await d.ensureIndexAsync({ fieldName: 'a' })
@@ -3858,6 +3868,7 @@ describe('Persistence', function () {
       const docs = Array.from({ length: 20 }, (_, i) => `{"_id":"${i}"}\n`).join('')
 
       it('A line which was only partly written stays as it is, also if it ends within a character', async function () {
+        expectWarnings(d)
         const line = Buffer.from('{"_id":"€"}')
         for (const length of [3, 9, 10, 11]) { // 9 and 10 end within the character
           const contents = Buffer.concat([Buffer.from(garbage + docs), line.subarray(0, length)])
@@ -3882,6 +3893,7 @@ describe('Persistence', function () {
         ['deletes the datafile', () => fs.unlinkSync(testDb), []]
       ]) {
         it(`Nothing is lost if something else ${what} before the next write`, async function () {
+          expectWarnings(d)
           fs.writeFileSync(testDb, garbage + docs + '{"_id":"ex')
           await assertRejects(d.loadDatabaseAsync(), /corrupt/)
           change()
@@ -3893,6 +3905,7 @@ describe('Persistence', function () {
       }
 
       it('Compacting ends this, and a failed read does not', async function () {
+        expectWarnings(d)
         for (const [before, error] of [[garbage, /corrupt/], ['', /EIO/]]) {
           const loadAsync = async () => {
             fs.writeFileSync(testDb, before + external)
@@ -4053,6 +4066,7 @@ describe('Persistence', function () {
     })
 
     it('Index changes called right after a load which is refused are saved, so that the next one can work', async function () {
+      expectWarnings(d)
       await d.ensureIndexAsync({ fieldName: 'b', unique: true })
       fs.writeFileSync(testDb, [
         '{"$$indexCreated":{"fieldName":"b","unique":true}}', '{"_id":"1","b":1,"at":1}', '{"_id":"2","b":1,"at":2}',
@@ -5988,6 +6002,7 @@ describe('Persistence', function () {
     })
 
     it('A unique index which the documents of the datafile violate makes the load fail, and is not written', async function () {
+      expectWarnings(d)
       writeLines(...duplicates)
       const contents = fs.readFileSync(testDb, 'utf8')
       const db = open()
@@ -6078,6 +6093,7 @@ describe('Persistence', function () {
       })
 
       it('An index over several fields is kept, also if one of them is in a list, or if it is already in memory', async function () {
+        expectWarnings(d)
         const index = { $$indexCreated: { fieldName: 'list.a,owner', unique: true, sparse: false } }
         writeLines({ _id: 1, list: [{ a: 1 }, {}], owner: 1 }, { _id: 2, list: [], owner: 2 }, index)
         const db = await load()

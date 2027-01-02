@@ -3,7 +3,7 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const sinon = require('sinon')
-const { apply, assertRejects, createRandom, each, removeCopies, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
+const { apply, assertRejects, createRandom, each, expectWarnings, removeCopies, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -891,6 +891,7 @@ describe('Database', function () {
     })
 
     it('An index change called during a write which fails comes after undoing it', async function () {
+      expectWarnings(d)
       await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
       for (const change of [() => d.removeAsync({ _id: '2' }), () => d.updateAsync({ _id: '2' }, { $set: { b: 2 } })]) {
         let creations
@@ -1186,6 +1187,7 @@ describe('Database', function () {
       })
 
       it('An expiry which is asked for while the index is being saved is added after it, or not at all', async function () {
+        expectWarnings(d)
         for (const fails of [true, false]) {
           let second
           storage.appendFileAsync = async (...args) => {
@@ -4167,6 +4169,7 @@ describe('Database', function () {
     })
 
     it('Without a value that can be saved, an _id is chosen or null', async function () {
+      expectWarnings(d)
       for (const _id of [undefined, () => 1]) assert.lengthOf((await d.insertAsync({ _id }))._id, 16)
 
       for (const _id of [Infinity, NaN]) {
