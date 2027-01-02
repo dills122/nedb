@@ -1150,8 +1150,8 @@ describe('permissions', function () {
       await fs.rm(path.dirname(testDb), { recursive: true, force: true })
     })
 
-    const writeDatafile = async (filename, mode) => {
-      await fs.writeFile(filename, '{"_id":"1"}\n')
+    const writeDatafile = async (filename, mode, contents = '{"_id":"1"}\n') => {
+      await fs.writeFile(filename, contents)
       await fs.chmod(filename, mode) // Not subject to the umask
     }
 
@@ -1276,10 +1276,10 @@ describe('permissions', function () {
     })
 
     it('The copy of a damaged datafile has its permissions, but only those which a fileMode allows', async function () {
-      for (const mode of [0o600, 0o664, 0o440]) {
+      // Only root can rewrite a datafile which its owner may not write to
+      for (const mode of [0o600, 0o664, ...process.getuid() === 0 ? [0o440] : []]) {
         for (const fileMode of [undefined, 0o640]) {
-          await writeDatafile(testDb, mode)
-          await fs.appendFile(testDb, '{"_id":"2"')
+          await writeDatafile(testDb, mode, '{"_id":"1"}\n{"_id":"2"')
           const db = new Datastore({ filename: testDb, modes: { fileMode } })
           db.on('warning', () => {})
           await db.loadDatabaseAsync()

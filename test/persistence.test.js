@@ -2461,9 +2461,9 @@ describe('Persistence', function () {
       fs.promises.open = async (name, ...args) => {
         const handle = await open(name, ...args)
         const sync = handle.sync.bind(handle)
-        handle.sync = async () => {
-          await sync()
+        handle.sync = () => { // Windows refuses this for a folder
           calls.push(['flush', name, [to, temp].filter(name => fs.existsSync(name))])
+          return sync()
         }
         return handle
       }
@@ -4401,7 +4401,8 @@ describe('Persistence', function () {
       })
 
       it('A compaction notices it also if the file system does not know when a file was created', async function () {
-        changeStats(stats => Object.assign(stats, { ino: 1n, birthtimeNs: 0n }))
+        // Windows doesn't need that time, since it never gives the number of a file to another one
+        changeStats(stats => Object.assign(stats, { birthtimeNs: 0n }, process.platform === 'win32' ? {} : { ino: 1n }))
         await a.loadDatabaseAsync()
         fs.writeFileSync(other, fs.readFileSync(testDb, 'utf8').replaceAll('old', 'new'))
         fs.renameSync(other, testDb)
@@ -4821,6 +4822,7 @@ describe('Persistence', function () {
       // For checking the permissions, twice, for changing them, for flushing, and for giving it another name
       for (const [name, n] of [['stat', 1], ['stat', 2], ['chmod', 1], ['open', 2], ['rename', 1]]) {
         it(`The same if another program has deleted the file before ${name} (${n}), and writes the same again`, async function () {
+          if (process.platform === 'win32' && name === 'chmod') this.skip() // It has no permissions which could be kept
           const original = fs.promises[name]
           fs.chmodSync(testDb, 0o640)
           const contents = fs.readFileSync(testDb, 'utf8')
