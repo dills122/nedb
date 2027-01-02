@@ -4923,6 +4923,25 @@ describe('Persistence', function () {
         }
       })
 
+      it('The own name is in the folder of the datafile, also if its path goes up from a link', async function () {
+        if (process.platform === 'win32') this.skip() // There, `link/..` is the folder which has the link
+        const folder = 'workspace/linked'
+        try {
+          fs.mkdirSync(`${folder}/releases/1`, { recursive: true })
+          fs.mkdirSync(`${folder}/releases/shared`)
+          fs.symlinkSync('releases/1', `${folder}/current`)
+          fs.writeFileSync(`${folder}/releases/shared/data.db`, '{"_id":"1"}\n{"_id":"1"}\n')
+          const db = new Datastore({ filename: `${folder}/current/../shared/data.db` })
+          await db.loadDatabaseAsync()
+          await db.insertAsync({ _id: '2' })
+          await db.compactDatafileAsync()
+          assert.equal(withoutCheckLines(fs.readFileSync(`${folder}/releases/shared/data.db`, 'utf8')), '{"_id":"1"}\n{"_id":"2"}\n')
+          assert.deepEqual(fs.readdirSync(`${folder}/releases/shared`), ['data.db'])
+        } finally {
+          fs.rmSync(folder, { recursive: true, force: true })
+        }
+      })
+
       it('If something fails after that, no file is left', async function () {
         const error = new Error('EIO')
         for (const isOursAsync of [async () => true, async () => { if (findOwnFiles().length > 0) throw error; return true }]) {
