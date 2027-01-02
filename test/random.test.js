@@ -313,7 +313,7 @@ describe('Random programs', function () {
     const sides = []
     for (let i = 0; i < 2; i += 1) {
       const db = new Datastore({ filename: testDb, corruptAlertThreshold: 1 })
-      const side = { db, name: 'ab'[i], isChanged: false, hasSeenChange: false, isWarned: false, expectedWarnings: 0, warnings: 0 }
+      const side = { db, name: 'ab'[i], isChanged: false, hasSeenChange: false, isKept: false, isWarned: false, expectedWarnings: 0, warnings: 0 }
       db.on('warning', ({ type }) => { if (type === 'changed-elsewhere') side.warnings += 1 })
       await db.loadDatabaseAsync()
       sides.push(side)
@@ -350,6 +350,7 @@ describe('Random programs', function () {
       side.found = read()
       side.isDisturbed = false
       const { _mustRewrite } = db.persistence
+      const wasChanged = side.isChanged || side.isKept
       const err = await run().then(() => null, err => err)
       running = previous
       if (isSave && ids.length === 0) return assert.isNull(err) // There was nothing to save
@@ -357,7 +358,7 @@ describe('Random programs', function () {
       // Another load can also have removed what a failed save has left
       const isDifferent = ![side.expected, side.confirmed].includes(side.found)
       // All documents can have been removed. Then an empty file is left, which can't be told from one which something has emptied
-      const isGone = side.found === '' && (side.expected !== '' || _mustRewrite)
+      const isGone = side.found === '' && (side.expected !== '' || wasChanged || _mustRewrite)
       if (err?.code !== 'EIO') side.isChanged = side.isChanged || isDifferent // Otherwise the next save looks again
       const hadContents = side.confirmed !== '' // Without what a failed save has left
       if (!err || (err.code === 'EIO' && !isDifferent)) side.expected = read()
@@ -366,8 +367,8 @@ describe('Random programs', function () {
         docs.clear()
         unsure.clear()
         confirm(db.getAllData().map(({ _id }) => _id), db)
-        if (hadContents) side.expectedWarnings += 1
-        Object.assign(side, { isChanged: false, hasSeenChange: false, isWarned: false })
+        if (hadContents || wasChanged) side.expectedWarnings += 1
+        Object.assign(side, { isChanged: false, hasSeenChange: false, isKept: false, isWarned: false })
         return
       }
       if (err) {
@@ -379,12 +380,18 @@ describe('Random programs', function () {
         if (err.code !== 'EIO') return
         for (const id of ids) unsure.add(id)
         side.hasSeenChange = side.hasSeenChange || isDifferent
+        // If the rest of the failed save is still there, the datastore remembers what it has seen before that save
+        side.isKept = side.isKept || (!side.isCut && ![side.expected, side.confirmed].includes(side.foundBefore))
         return
       }
       confirm(ids, db)
       if (operation === 'compact') assert.isTrue(!side.isChanged || side.found === '', 'The compaction should have been refused')
-      if (!isSave) Object.assign(side, { isChanged: false, hasSeenChange: false, isWarned: false })
-      else if (side.isChanged && !side.isWarned) {
+      if (!isSave) {
+        // After the third time, a load succeeds without a rewrite. What the other one has changed then still counts
+        const isChanged = operation === 'load' && !side.isReplaced && side.hasRead !== side.expected
+        if (isChanged) side.expected = side.confirmed = side.hasRead
+        Object.assign(side, { isChanged, hasSeenChange: isChanged, isKept: false, isWarned: false })
+      } else if (side.isChanged && !side.isWarned) {
         side.isWarned = true
         side.expectedWarnings += 1
       }
@@ -397,13 +404,18 @@ describe('Random programs', function () {
       if (!side || side.isInner || nbOthers === 0 || random(3) > 0) return
       nbOthers -= 1
       const other = otherOf(side)
+      const contents = read()
       other.isInner = true
       await runAsync(other, oneOf(operations))
       other.isInner = false
       side.isDisturbed = true
-      side.found = read()
+      if (read() !== contents) side.found = read() // Otherwise it can have a part of a save which is just failing
     }
     Object.assign(storage, {
+      readFileStream: (...args) => {
+        if (running) Object.assign(running, { hasRead: read(), isReplaced: false })
+        return readFileStream(...args)
+      },
       appendFileAsync: async (...args) => {
         await callOtherAsync()
         return appendFileAsync(...args)
@@ -419,23 +431,29 @@ describe('Random programs', function () {
           yield * lines
           await callOtherAsync()
         }
-        return crashSafeWriteFileLinesAsync(filename, pieces(), ...args)
+        const side = running
+        const state = await crashSafeWriteFileLinesAsync(filename, pieces(), ...args)
+        if (side) side.isReplaced = true
+        return state
       }
     })
     Object.assign(fs.promises, {
       appendFile: async (filename, data, options) => {
         if (!hasFailures || random(6) > 0) return appendFile(filename, data, options)
+        Object.assign(running, { foundBefore: running.found, isCut: false })
         await appendFile(filename, data.subarray(0, oneOf([0, data.length / 2, data.length])), options)
+        await callOtherAsync()
         throw diskError()
       },
       truncate: async (...args) => {
-        if (random(2) === 0) return truncate(...args)
-        throw diskError()
+        if (random(2) === 0) throw diskError()
+        await truncate(...args)
+        running.isCut = true
       }
     })
 
     for (let i = 5 + random(25); i > 0; i -= 1) {
-      nbOthers = random(4) // At most three, so that no load gives up
+      nbOthers = random(5)
       await runAsync(oneOf(sides), oneOf(operations))
     }
     Object.assign(fs.promises, { appendFile, truncate })

@@ -4444,6 +4444,25 @@ describe('Persistence', function () {
         assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'old', 'é€😀'])
       })
 
+      it('The same if it was empty at the last load', async function () {
+        for (const remove of Object.values(ways)) {
+          fs.writeFileSync(testDb, '')
+          await a.loadDatabaseAsync()
+          a.warnings.length = 0
+          b = await openAsync()
+          await b.insertAsync({ _id: 'b1' })
+          await assertRefusedAsync(a.compactDatafileAsync())
+          remove()
+          await a.insertAsync({ _id: 'a1' })
+          await a.compactDatafileAsync()
+          await a.insertAsync({ _id: 'a2' })
+          await a.compactDatafileAsync()
+          assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+          assert.include(a.warnings[0].message, 'missing or empty')
+          assert.deepEqual(await readIdsAsync(), ['a1', 'a2'])
+        }
+      })
+
       it('If it can not be written again, the save fails, and the next one tries again', async function () {
         fs.rmSync(testDb)
         const failure = new Error('EIO')
@@ -5018,6 +5037,39 @@ describe('Persistence', function () {
         await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
         assert.deepEqual(await readIdsAsync(), ['failed€', 'old', 'é€😀'])
       })
+
+      for (const [what, nbBytes, external] of [
+        ['saved before anything of it was written', 0, '{"_id":"external"}\n'],
+        ['saved something longer', 10, `\n{"_id":"external","text":"${'x'.repeat(100)}"}\n`],
+        ['saved something shorter', 10, '\n{"_id":"external"}\n'],
+        ['saved after all of it was written', undefined, '{"_id":"external"}\n'],
+        ['removed documents and compacted the datafile', 10, null]
+      ]) {
+        it(`A failed save is not cut off if something else has ${what}`, async function () {
+          a = await openAsync({ corruptAlertThreshold: 1 })
+          const contents = external ? fs.readFileSync(testDb, 'utf8') : ''
+          const end = external ?? '{"_id":"external"}\n'
+          fs.promises.appendFile = async (filename, data) => {
+            fs.promises.appendFile = appendFile
+            fs.appendFileSync(filename, data.slice(0, nbBytes))
+            if (external) fs.appendFileSync(filename, external)
+            else fs.writeFileSync(filename, end)
+            throw new Error('EIO')
+          }
+          await assertRejects(a.insertAsync({ _id: 'failed', text: 'x'.repeat(50) }), 'EIO')
+          const found = fs.readFileSync(testDb, 'utf8')
+          assert.isTrue(found.startsWith(contents + (external ? '' : end)))
+          assert.isTrue(found.endsWith(end))
+          for (let i = 0; i < 2; i += 1) await assertRefusedAsync(a.insertAsync({ _id: 'a1' }))
+          assert.deepEqual(idsOf(a), ['old', 'é€😀'])
+          assert.equal(fs.readFileSync(testDb, 'utf8'), found)
+
+          await a.loadDatabaseAsync()
+          await a.insertAsync({ _id: 'a1' })
+          // In one case, all of the failed save is there, and nobody can tell that it has failed
+          assert.deepEqual((await readIdsAsync()).filter(id => id !== 'failed'), external ? ['a1', 'external', 'old', 'é€😀'] : ['a1', 'external'])
+        })
+      }
 
       it('If another load has removed what was left, this is not a change, and the file is not gone', async function () {
         const contents = fs.readFileSync(testDb, 'utf8')
