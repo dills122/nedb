@@ -632,10 +632,11 @@ describe('Browser storage', function () {
             if (count <= nbChanges) driver.stored.d += `{"_id":"other${count}"}\n`
             return crashSafeWriteFileLinesAsync(...args)
           }
-          const db = await openAsync()
+          const db = await openWithWarningsAsync()
           usedStorage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
           assert.equal(count, 3)
           assert.lengthOf(ids(db), 3)
+          assert.deepEqual(await typesOf(db), nbChanges === 3 ? ['changed-elsewhere'] : [])
           await db.insertAsync({ _id: 'saved' })
           if (nbChanges === 3) await assertRefusedAsync(db.compactDatafileAsync())
           assert.lengthOf(ids(await openAsync()), 2 + nbChanges)

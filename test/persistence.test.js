@@ -4611,6 +4611,8 @@ describe('Persistence', function () {
           changeDuringRewrites(Infinity, when)
           await a.loadDatabaseAsync()
           assert.deepEqual(idsOf(a), ['b1', 'b2', 'external1', 'external2', 'external3', 'old', 'é€😀'])
+          assert.deepEqual(await typesOf(a), ['changed-elsewhere']) // Also without a save
+          assert.include(a.warnings[0].message, 'saves are added to the file, but it isn\'t compacted')
 
           storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
           await b.loadDatabaseAsync()
@@ -4625,8 +4627,9 @@ describe('Persistence', function () {
         b = await openAsync({ corruptAlertThreshold: 1 })
         const copies = findCopies(testDb)
         assert.lengthOf(copies, 3)
-        assert.deepEqual((await typesOf(b)), ['damaged', 'damaged', 'damaged'])
-        for (const { copy, message } of b.warnings) {
+        assert.deepEqual((await typesOf(b)), ['damaged', 'damaged', 'damaged', 'changed-elsewhere'])
+        assert.include(b.warnings[3].message, 'saves fail, and it isn\'t compacted')
+        for (const { copy, message } of b.warnings.slice(0, 3)) {
           assert.include(copies, copy)
           assert.include(message, copy)
           assert.include(message, 'This load didn\'t repair it, since something else has changed it meanwhile.')
@@ -4637,7 +4640,7 @@ describe('Persistence', function () {
         assert.deepEqual(idsOf(b), ['external1', 'external2', 'old', 'é€😀'])
         assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
         assert.deepEqual(findCopies(testDb), copies)
-        assert.lengthOf(await typesOf(b), 3)
+        assert.lengthOf(await typesOf(b), 4)
 
         storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
         await b.loadDatabaseAsync()
@@ -4661,7 +4664,7 @@ describe('Persistence', function () {
         fs.createReadStream = createReadStream
         assert.equal(nbChanges, 3)
         assert.deepEqual(findCopies(testDb), [])
-        assert.deepEqual(await typesOf(b), ['damaged'])
+        assert.deepEqual(await typesOf(b), ['damaged', 'changed-elsewhere'])
         assert.isNull(b.warnings[0].copy)
         assert.include(b.warnings[0].message, 'This load didn\'t repair it, since something else has changed it meanwhile.')
         await assertRefusedAsync(b.insertAsync({ _id: 'b1' }))
@@ -4671,9 +4674,13 @@ describe('Persistence', function () {
       it('The same if an index could not be saved', async function () {
         changeDuringRewrites(Infinity, 'before')
         b = new Datastore({ filename: testDb })
+        b.warnings = []
+        b.on('warning', warning => b.warnings.push(warning))
         b.ensureIndex({ fieldName: 'n' })
         await b.loadDatabaseAsync()
         storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+        assert.deepEqual(await typesOf(b), ['changed-elsewhere'])
+        assert.include(b.warnings[0].message, 'saves fail, and it isn\'t compacted')
         await assertRefusedAsync(b.insertAsync({ _id: 'b1' }))
         assert.deepEqual(idsOf(b), ['external1', 'external2', 'old', 'é€😀'])
         await b.loadDatabaseAsync()
@@ -4683,7 +4690,7 @@ describe('Persistence', function () {
         assert.deepEqual(idsOf(b), ['b1', 'external1', 'external2', 'external3', 'old', 'é€😀'])
       })
 
-      it('If another program only writes its temporary file each time, the datafile does not count as changed', async function () {
+      it('If another program only writes its temporary file each time, there is a warning, but the datafile does not count as changed', async function () {
         fs.appendFileSync(testDb, '{"_id":"external"}\n')
         let count = 0
         fs.promises.rename = async (from, to) => {
@@ -4699,7 +4706,7 @@ describe('Persistence', function () {
         assert.equal(count, 3)
         await b.insertAsync({ _id: 'b1' })
         await b.compactDatafileAsync()
-        assert.deepEqual(await typesOf(b), [])
+        assert.deepEqual(await typesOf(b), ['changed-elsewhere'])
         assert.deepEqual(await readIdsAsync(), ['b1', 'external', 'old', 'é€😀'])
       })
 

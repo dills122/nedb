@@ -220,8 +220,13 @@ describe('React Native storage', function () {
         if (count <= nbChanges) stored.set('d', `${stored.get('d')}{"_id":"other${count}"}\n`)
         return crashSafeWriteFileLinesAsync(...args)
       }
-      const db = await openAsync()
+      const db = new Datastore({ filename: 'd' })
+      const warnings = []
+      db.on('warning', ({ type }) => warnings.push(type))
+      await db.loadDatabaseAsync()
       usedStorage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+      await wait(5)
+      assert.deepEqual(warnings, nbChanges === 3 ? ['changed-elsewhere'] : [])
       assert.equal(count, 3)
       assert.lengthOf(db.getAllData(), 3)
       assert.equal((await db.compactDatafileAsync().catch(err => err))?.errorType, nbChanges === 3 ? 'datafileChanged' : undefined)

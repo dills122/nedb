@@ -294,7 +294,7 @@ file since, such as another program, or a second datastore with the same
   couldn't be repaired, it fails with this error, too, and nothing is changed.
 - **Loading** reads the file again if it changes before the compaction at the end.
   After the third time, it succeeds without compacting or repairing the file, which
-  counts as changed then.
+  counts as changed then. It emits the same warning.
 
 This goes on until you choose what you want to keep:
 
@@ -386,7 +386,8 @@ const db = new Datastore({
 - `afterSerialization` must not return a line break (`\n`), or the save fails.
 - With them, every load rewrites the datafile. So if you begin to encrypt it, and
   `beforeDeserialization` can read your old lines, too, nothing in it stays
-  unencrypted after the next load.
+  unencrypted after the next load, unless that emits the [warning](#warnings)
+  `changed-elsewhere`.
 - The first load tests them with random strings, before it touches the datafile.
   If the same string doesn't come back, loading fails with
   `beforeDeserialization is not the reverse of afterSerialization`.
