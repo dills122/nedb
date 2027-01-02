@@ -448,8 +448,8 @@ another browser tab, has only loaded the datafile, since that compacts it.</p>
 <a name="Datastore+setAutocompactionInterval"></a>
 
 ### neDB.setAutocompactionInterval(interval)
-<p>Set automatic compaction every <code>interval</code> ms. If something else has changed the datafile, it is skipped, with a
-[Datastore#event:"warning"](Datastore#event:"warning") which comes once until the next load.</p>
+<p>Set automatic compaction every <code>interval</code> ms. If something else has changed the datafile, it is skipped, with the warning
+<code>changed-elsewhere</code>, which comes once until the next load.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Params**
