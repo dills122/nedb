@@ -359,6 +359,16 @@ describe('Random programs', function () {
       }
     }
     const otherOf = side => sides.find(other => other !== side)
+    const isCompactAsync = async contents => {
+      const previous = running
+      running = null
+      fs.writeFileSync(copyDb, contents)
+      const db = new Datastore({ filename: copyDb, corruptAlertThreshold: 1 })
+      db.on('warning', () => {})
+      await db.loadDatabaseAsync()
+      running = previous
+      return fs.readFileSync(copyDb, 'utf8') === contents
+    }
     const runAsync = async (side, operation) => {
       const { db } = side
       const previous = running
@@ -408,7 +418,10 @@ describe('Random programs', function () {
         // After the third time, a load succeeds without a rewrite. What the other one has changed then still counts
         const isChanged = operation === 'load' && !side.isReplaced && side.hasRead !== side.expected
         if (isChanged) side.expected = side.confirmed = side.hasRead
-        Object.assign(side, { isChanged, hasSeenChange: isChanged, isKept: false, isWarned: false })
+        // It warns then, unless there was nothing to rewrite
+        const isWarned = operation === 'load' && !side.isReplaced && !await isCompactAsync(side.hasRead)
+        if (isWarned) side.expectedWarnings += 1
+        Object.assign(side, { isChanged, hasSeenChange: isChanged, isKept: false, isWarned })
       } else if (side.isChanged && !side.isWarned) {
         side.isWarned = true
         side.expectedWarnings += 1
