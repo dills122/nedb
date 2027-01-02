@@ -4,7 +4,7 @@ const testDb = 'workspace/test.db'
 const fs = require('fs')
 const zlib = require('zlib')
 const sinon = require('sinon')
-const { apply, assertRejects, findCopies, removeCopies, waterfall, withoutCheckLines } = require('./utils.test.js')
+const { apply, assertRejects, expectWarnings, findCopies, removeCopies, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -1851,7 +1851,10 @@ describe('Persistence', function () {
   describe('Reading check lines', function () {
     const { crashSafeWriteFileLinesAsync, isUnchangedAsync, readFileStream } = storage
 
-    afterEach(function () { Object.assign(storage, { crashSafeWriteFileLinesAsync, isUnchangedAsync, readFileStream }) })
+    afterEach(function () {
+      Object.assign(storage, { crashSafeWriteFileLinesAsync, isUnchangedAsync, readFileStream })
+      sinon.restore()
+    })
 
     const blockDocs = [{ _id: 'k1', name: 'Ada' }, { _id: 'k2', name: 'Grace' }, { _id: 'k3', name: 'Zoë' }]
     const single = { _id: 'k4', name: 'Alan' }
@@ -2086,7 +2089,8 @@ describe('Persistence', function () {
       assert.deepEqual(warnings, [])
     })
 
-    it('Zero bytes which a hook ignores do not hide that lines are gone', async function () {
+    it('Zero bytes which a hook ignores do not hide that lines are gone, also without replaceAll, which Chrome 80 does not have', async function () {
+      sinon.stub(String.prototype, 'replaceAll').value(undefined)
       const text = toFile([single, ...batchDocs].map(doc => ['$$batch', [doc]]), base64.afterSerialization)
       const lines = text.match(/.*\n/g)
       for (const [first, next, docs] of [
