@@ -1,12 +1,106 @@
 # Changelog
 
-## [Unreleased]
+## [3.1.0]
+
+This version protects your documents better: against saves which were cut short, damaged datafiles, and other programs which use the
+same file. It also fixes a known [security problem](#security), CVE-2021-23395.
+
+### Changed
+
+Please read these before you update.
+
+Values and calls:
+
+- With a datafile, inserting and updating change the values which can't be saved. `NaN`, `Infinity`, invalid dates, and `undefined`
+  in an array become `null`, and fields which are `undefined` are left out. Before, that only happened with the next load. So a
+  search for `Infinity` finds nothing, and an upsert with `Infinity` in its query inserts a new document each time. If you use
+  `$min` or `$max` on a field, leave it out at first, and don't start with `Infinity`. Datastores which are in memory only keep
+  these values.
+- What can't be saved at all is refused with an error, also in a datastore which is in memory only. Before, most of these calls
+  succeeded, but what they changed was lost, or the datafile couldn't be loaded anymore:
+  - Documents which aren't objects, such as `insert([[doc]])`, and updates with a date or an array.
+  - An `_id` which is an empty array.
+  - Modifiers with a path through anything else than objects and arrays, such as `$set: { 'createdAt.by': 'me' }`. With
+    `multi: true`, one such document stops the change for all of them.
+  - Modifiers with a name in an array which isn't a position, such as `list.length`, or with a position more than 1,500,000 beyond
+    its end, or one which would make it longer than 100,000,000.
+- `ensureIndex` and `removeIndex` take effect in the order of your calls, like all other operations. Before, they changed the
+  index right away, so a new unique index could refuse an insert which you had called before it. Before loading, they still
+  don't wait.
+- `db.indexes` and `db.ttlIndexes` inherit nothing anymore, so `db.indexes.hasOwnProperty('a')` fails. Use
+  `Object.hasOwn(db.indexes, 'a')`.
+
+Datafiles:
+
+- The datafile contains lines with checksums, `{"$$batch":[...]}` before each save and `{"$$block":[...]}` in a compacted file.
+  Serialization hooks get them, too. If another program of yours reads the file, it has to skip them. Older versions of NeDB do.
+  They take 25 bytes for a save of one document, and about 11 bytes per document in a compacted file.
+- If a datafile is damaged or ends with an unfinished save, loading keeps a copy of it, such as
+  `<datafile>.damaged-2027-01-01T14-54-56-446Z`. NeDB doesn't delete these copies, also not with `dropDatabase`, so do that yourself.
+- If a damaged datafile can't be copied and repaired, for example because the disk is full, loading succeeds, but every save fails
+  until both work.
+- With `corruptAlertThreshold: 0`, loading also fails if lines were changed or are missing. Otherwise, only lines which can't be read
+  count, as before.
+- Loading doesn't rewrite the datafile if it is compact already, unless there are serialization hooks or a `fileMode`.
+  `compaction.done` is still emitted. If your backups are hard links to the datafile, copy it instead now, since your next saves
+  change the same file.
+
+Several programs, or browser tabs, with the same datafile:
+
+- If something else has changed the datafile, `compactDatafile` fails with the `errorType` `datafileChanged`, until you call
+  `loadDatabase`. Automatic compactions are skipped then. It is enough if another program, or another browser tab, has only loaded
+  the file, since that compacts it. So if one program writes and another one reads, call `loadDatabase` to compact the file. See
+  [If something else changes the datafile](README.md#if-something-else-changes-the-datafile).
+- If the datafile is deleted or emptied while your program is running, the next save writes all documents from memory again. Before,
+  the file only had what was saved after that. To remove everything, use `dropDatabase`.
 
 ### Improved
 
-- The sorted tree of the indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
-  With 100,000 documents, inserting, updating and removing take less than half the time, and `findOne` about a third less.
-  Searching for ranges takes as long as before. `nedb.min.js` is about 5 KB larger when compressed with gzip.
+- A save is loaded completely or not at all. If a crash or a power cut has cut the last one short, all of it is left out, with the
+  new warning `incomplete-save`. Before, you could find some of the documents which you had saved with one call, and others not.
+- Damage in the datafile is reported with the new warning `damaged`, also if lines were changed or are missing. Before, lines which
+  couldn't be read vanished without a word. If a unique index refuses the documents of a damaged file, the error says so.
+- Changes of other programs aren't overwritten anymore, with a few exceptions, see
+  [What can still be lost](README.md#what-can-still-be-lost). Before, the next compaction of one program deleted what another one
+  had saved, without a word. Now there is the new warning `changed-elsewhere`, and saves are still added to the file.
+- Loading a compact datafile takes a quarter to a half less time. But if the file has to be rewritten, loading takes 16 to 28%
+  longer with documents of 20 KB or more, and about 13% longer after many single saves. In browsers, such a load takes about 50%
+  longer, and compacting 50,000 documents took 125 ms instead of 50 ms.
+- Compacting needs far less memory: for a datafile of 200 MB less than 30 MB, and not 300 MB. In browsers and React Native, the whole
+  file still has to be in memory.
+- Inserting, updating or removing 100,000 documents with one call takes a fifth to a half less time, since the sorted tree of the
+  indexes is now [tree-of-bee](https://github.com/Shrimpworks/tree-of-bee), and no longer sorted-btree.
+- `nedb.min.js` has 37 KB when compressed with gzip, instead of 27 KB.
+
+### Fixed
+
+- If a save failed and what was written of it couldn't be cut off again, it could be there after loading. Now the next save
+  rewrites the datafile.
+- If loading again couldn't rewrite the datafile, an index which was left out or removed could come back with the next load, and then
+  the file couldn't be loaded anymore.
+- If two programs loaded the same datafile at the same time, loading could fail with `ENOENT`, or cut the file short.
+- A unique index accepted values which are the same once they are saved, such as `Infinity` next to `null`, or `{ a: undefined }`
+  next to `{}`. Then the datafile couldn't be loaded anymore. With such `_id`s, only one of the documents was left after loading.
+- `ensureIndex` did nothing for a field such as `constructor` or `toString`, so `unique` wasn't enforced. If your documents already
+  have duplicates there, `ensureIndex` fails now.
+- After `removeIndex('_id')`, every insert or load failed. Now it is refused with an error.
+- `$addToSet` added values such as `Infinity` or `{ a: undefined }` again after loading.
+- An array of a class of its own, such as `class List extends Array`, could be something else after loading, if the class has a
+  function `toJSON`. Now it is saved as an array.
+- Lists with holes, such as `new Array(2)`, were refused in an indexed field, also if an update had left the holes, as
+  `$set: { 'list.5': 1 }` does in a short list.
+- `$unset`, and projections which omit fields, failed if their path goes through `null`. Now they do nothing.
+- In TypeScript, the errors which callbacks get have the optional fields `errorType` and `key`.
+- If a listener of `compaction.done` threw an error, loading or compacting failed, although the datafile was already rewritten. Now
+  it is an uncaught exception, as for callbacks.
+
+### Security
+
+- Updates and projections can't change the prototype of all objects anymore. This problem is known as CVE-2021-23395 for the package
+  `nedb`, which has no fixed version. Before, `$set: { '__proto__.x': 1 }` or `$set: { 'constructor.prototype.x': 1 }` gave every
+  object in your program a field `x`, and a projection could remove functions such as `toString` from them. If your app passes on
+  modifiers or projections from outside, please update. Modifiers and indexes with a path through `__proto__` are refused now, and
+  projections leave it out.
 
 ## [3.0.0]
 

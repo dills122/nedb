@@ -3,7 +3,7 @@ const chai = require('chai')
 const testDb = 'workspace/test.db'
 const fs = require('fs')
 const sinon = require('sinon')
-const { apply, assertRejects, each, wait, waterfall } = require('./utils.test.js')
+const { apply, assertRejects, createRandom, each, expectWarnings, removeCopies, wait, waterfall, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Index = require('../lib/indexes')
@@ -11,7 +11,7 @@ const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const util = require('util')
 const { callbackify } = util
-const { rejects } = require('assert')
+const { deepStrictEqual, rejects } = require('assert')
 const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 const { assert } = chai
@@ -259,7 +259,7 @@ describe('Database', function () {
         fs.writeFileSync(testDb, lines.join('\n') + '\n')
         await d.loadDatabaseAsync()
         assert.deepEqual(d.getAllData(), [{ _id: 'id1', $$indexCreated: 1 }, { _id: 'id2', $$indexRemoved: 'a' }])
-        assert.equal(fs.readFileSync(testDb, 'utf8'), lines.slice(0, 2).join('\n') + '\n')
+        assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), lines.slice(0, 2).join('\n') + '\n')
       })
 
       it('Searching with a projection still works if a document in the datafile has one', async function () {
@@ -311,7 +311,7 @@ describe('Database', function () {
           docs.find(function (doc) { return doc.a === 42 }).b.should.equal('world')
 
           // The data has been persisted correctly
-          const data = fs.readFileSync(testDb, 'utf8').split('\n').filter(function (line) { return line.length > 0 })
+          const data = withoutCheckLines(fs.readFileSync(testDb, 'utf8')).split('\n').filter(function (line) { return line.length > 0 })
           data.length.should.equal(2)
           model.deserialize(data[0]).a.should.equal(5)
           model.deserialize(data[0]).b.should.equal('hello')
@@ -333,7 +333,7 @@ describe('Database', function () {
           // eslint-disable-next-line n/handle-callback-err
           d.find({}, function (err, docs) {
             // Datafile only contains index definition
-            const datafileContents = model.deserialize(fs.readFileSync(testDb, 'utf8'))
+            const datafileContents = model.deserialize(withoutCheckLines(fs.readFileSync(testDb, 'utf8')))
             assert.deepStrictEqual(datafileContents, { $$indexCreated: { fieldName: 'a', unique: true } })
 
             docs.length.should.equal(0)
@@ -694,7 +694,7 @@ describe('Database', function () {
 
                   d.on('compaction.done', function () {
                     // After compaction, no more mention of the document, correctly removed
-                    const datafileContents = fs.readFileSync(testDb, 'utf8')
+                    const datafileContents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
                     datafileContents.split('\n').length.should.equal(2)
                     assert.isNull(datafileContents.match(/world/))
 
@@ -837,10 +837,13 @@ describe('Database', function () {
       try {
         for (let i = 1; i <= lines.length; i += 1) {
           fs.writeFileSync(copy, lines.slice(0, i).join('\n') + '\n')
-          await new Datastore({ filename: copy }).loadDatabaseAsync()
+          const db = new Datastore({ filename: copy })
+          db.on('warning', () => {}) // If it ends within a save
+          await db.loadDatabaseAsync()
         }
       } finally {
         fs.rmSync(copy, { force: true })
+        removeCopies(copy) // NeDB has copied each file which ends within a save
       }
     }
 
@@ -887,100 +890,23 @@ describe('Database', function () {
       await checkNothingChanged()
     })
 
-    describe('With an index created meanwhile', function () {
-      const docsWithB = [{ _id: '1', a: 1, b: 1 }, { _id: '2', a: 2, b: 1 }]
-      const uniqueB = { fieldName: 'b', unique: true }
-
-      // ensureIndex changes the memory right away, so it can add a constraint that the previous state violates while a write
-      // is pending. The outcome of each call is its error or null. They are handled here, since they can fail before the test
-      // gets to them
-      let outcomes
-      const failAppendDuring = (...indexChanges) => {
+    it('An index change called during a write which fails comes after undoing it', async function () {
+      expectWarnings(d)
+      await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
+      for (const change of [() => d.removeAsync({ _id: '2' }), () => d.updateAsync({ _id: '2' }, { $set: { b: 2 } })]) {
+        let creations
         storage.appendFileAsync = async () => {
           repairDisk()
-          outcomes = Promise.all(indexChanges.map(change => change().then(() => null, e => e)))
+          creations = Promise.all([{ fieldName: 'b', unique: true }, { fieldName: 'b' }]
+            .map(options => d.ensureIndexAsync(options).then(() => null, e => e.errorType)))
           throw diskFull
         }
-      }
-
-      it('The write error is still returned if a unique index created meanwhile prevents undoing a remove', async function () {
-        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
-        failAppendDuring(() => d.ensureIndexAsync({ ...uniqueB, expireAfterSeconds: 3600 }))
-        await failsWith(d.removeAsync({ _id: '2' }), diskFull)
-
-        // Keeping the index would lose the document, or make the datafile impossible to load
-        const [error] = await outcomes
-        assert.equal(error.errorType, 'uniqueViolated')
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        assert.deepEqual(d.ttlIndexes, {})
-        await checkNothingChanged(docsWithB)
-      })
-
-      it('The write error is still returned if a unique index created meanwhile prevents undoing an update', async function () {
-        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
-        failAppendDuring(() => d.ensureIndexAsync(uniqueB))
-        await failsWith(d.updateAsync({ _id: '2' }, { $set: { b: 2 } }), diskFull)
-
-        const [error] = await outcomes
-        assert.equal(error.errorType, 'uniqueViolated')
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        await checkNothingChanged(docsWithB)
-      })
-
-      it('An index that fits the previous state is kept, without the changes that were undone', async function () {
-        failAppendDuring(() => d.ensureIndexAsync({ fieldName: 'b' }))
-        await failsWith(d.insertAsync({ _id: 'ghost', a: 3, b: 1 }), diskFull)
-
-        assert.deepEqual(await outcomes, [null])
+        await failsWith(change(), diskFull)
+        assert.deepEqual(await creations, ['uniqueViolated', null])
         assert.deepEqual(ids(d.indexes.b.getAll()), ['1', '2'])
-        await checkNothingChanged()
-      })
-
-      it('An index that was created and removed meanwhile is not saved', async function () {
-        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
-
-        for (const change of [() => d.removeAsync({ _id: '2' }), () => d.updateAsync({ _id: '2' }, { $set: { b: 2 } })]) {
-          failAppendDuring(() => d.ensureIndexAsync(uniqueB), () => d.removeIndexAsync('b'))
-          await failsWith(change(), diskFull)
-
-          assert.deepEqual(await outcomes, [null, null])
-          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-          await loadsAfterEveryLine()
-        }
-        await checkNothingChanged(docsWithB)
-      })
-
-      it('An index that was created, removed and created again meanwhile is only saved if it fits', async function () {
-        await d.updateAsync({}, { $set: { b: 1 } }, { multi: true })
-
-        failAppendDuring(() => d.ensureIndexAsync(uniqueB), () => d.removeIndexAsync('b'), () => d.ensureIndexAsync(uniqueB))
-        await failsWith(d.removeAsync({ _id: '2' }), diskFull)
-        const [first, removal, second] = await outcomes
-        assert.deepEqual([first, removal], [null, null])
-        assert.equal(second.errorType, 'uniqueViolated')
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        await loadsAfterEveryLine()
-
-        failAppendDuring(() => d.ensureIndexAsync(uniqueB), () => d.removeIndexAsync('b'), () => d.ensureIndexAsync({ fieldName: 'b' }))
-        await failsWith(d.removeAsync({ _id: '2' }), diskFull)
-        assert.deepEqual(await outcomes, [null, null, null])
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
-        await loadsAfterEveryLine()
-        await checkNothingChanged(docsWithB)
-      })
-
-      it('An index removed before its turn is not saved without a failed write either', async function () {
-        await d.removeAsync({}, { multi: true })
-        await d.insertAsync(docsWithB[0])
-        await Promise.all([
-          d.insertAsync(docsWithB[1]),
-          d.ensureIndexAsync(uniqueB),
-          d.removeIndexAsync('b')
-        ])
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        await loadsAfterEveryLine()
-        await checkNothingChanged(docsWithB)
-      })
+        await checkNothingChanged([{ _id: '1', a: 1, b: 1 }, { _id: '2', a: 2, b: 1 }])
+        await d.removeIndexAsync('b')
+      }
     })
 
     it('Undoing a remove also works when the query matches several values of an indexed array', async function () {
@@ -1028,27 +954,6 @@ describe('Database', function () {
       for (const index of Object.values(d.indexes)) assert.sameMembers(index.getAll(), docs)
       assert.equal((await d.findAsync({})).length, 3)
       assert.equal(await removal(), 2)
-    })
-
-    it('Undoing never drops a saved index that is given an expiry meanwhile, even if it refuses the documents now', async function () {
-      await d.updateAsync({ _id: '1' }, { $set: { k: 1 } })
-      await d.updateAsync({ _id: '2' }, { $set: { k: 2 } })
-      await d.ensureIndexAsync({ fieldName: 'k', unique: true })
-      // Again two documents under one key
-      const docs = d.getAllData()
-      docs[0].k = 2
-      d.indexes.k.reset()
-      d.indexes.k.restore(docs)
-
-      let expiry
-      storage.appendFileAsync = async () => {
-        expiry = d.ensureIndexAsync({ fieldName: 'k', expireAfterSeconds: 3600 })
-        repairDisk()
-        throw diskFull
-      }
-      await failsWith(d.removeAsync({}, { multi: true }), diskFull)
-      await expiry
-      assert.sameMembers(d.indexes.k.getAll(), docs)
     })
 
     it('If the query of a remove throws on a document, the ones matched before it stay in memory', async function () {
@@ -1143,7 +1048,7 @@ describe('Database', function () {
       const failAppends = (...fails) => {
         storage.appendFileAsync = async (...args) => {
           if (fails.shift()) throw diskFull
-          await appendFileAsync(...args)
+          return appendFileAsync(...args)
         }
       }
       const outcome = promise => promise.then(() => null, e => e.errorType || e)
@@ -1173,12 +1078,10 @@ describe('Database', function () {
         await checkReloaded()
       })
 
-      it('An index whose removal could not be persisted is kept, with the documents changed in the meantime', async function () {
+      it('An index whose removal could not be persisted is kept, with the documents inserted right before', async function () {
         await d.ensureIndexAsync({ fieldName: 'b', sparse: true, expireAfterSeconds: 3600 })
         const insertion = d.insertAsync({ _id: '3', a: 3, b: 5 })
         const removal = d.removeIndexAsync('b')
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        assert.deepEqual(d.ttlIndexes, {})
         failAppends(false, true)
 
         await insertion
@@ -1189,31 +1092,26 @@ describe('Database', function () {
         await checkReloaded()
       })
 
-      it('If an index is removed and created again, failing to persist the removal does not undo the creation', async function () {
-        failAppends(true)
-        const removal = d.removeIndexAsync('a')
-        const creation = d.ensureIndexAsync({ fieldName: 'a', unique: false })
-        await failsWith(removal, diskFull)
-        await creation
-        assert.equal(d.indexes.a.unique, false)
-        await checkReloaded()
-      })
-
-      it('If an index is removed and created again and both fail, the removed one is back', async function () {
+      it('If removing an index fails, creating it again right after finds the one which is still there', async function () {
         await d.ensureIndexAsync({ ...uniqueB, sparse: true, expireAfterSeconds: 3600 })
-        for (const changes of [
-          () => [d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'b' })],
-          () => [d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')],
-          () => [d.removeIndexAsync('b'), d.removeIndexAsync('b')]
+        for (const [changes, expected] of [
+          [() => [d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'b' })], [diskFull, null]],
+          [() => [d.removeIndexAsync('b'), d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')], [diskFull, null, diskFull]],
+          [() => [d.removeIndexAsync('b'), d.removeIndexAsync('b')], [diskFull, diskFull]]
         ]) {
           breakDisk()
-          const results = await outcomes(...changes())
-          assert.strictEqual(results[0], diskFull)
-          assert.strictEqual(results.pop(), diskFull)
+          assert.deepEqual(await outcomes(...changes()), expected)
           repairDisk()
           assert.deepEqual(d._getIndexOptions('b'), { fieldName: 'b', unique: true, sparse: true, expireAfterSeconds: 3600 })
           await checkReloaded()
         }
+      })
+
+      it('If an index is removed and only creating it again fails, it is removed', async function () {
+        failAppends(false, true)
+        assert.deepEqual(await outcomes(d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'a' })), [null, diskFull])
+        assert.deepEqual(Object.keys(d.indexes), ['_id'])
+        await checkReloaded()
       })
 
       it('A confirmed expiry is kept if the index is removed after it and that fails', async function () {
@@ -1222,16 +1120,6 @@ describe('Database', function () {
         assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.removeIndexAsync('b')), [null, diskFull])
         assert.deepEqual(d.ttlIndexes, { b: 3600 })
         await checkReloaded()
-      })
-
-      it('Creating and removing an index without waiting succeeds even if nothing can be written', async function () {
-        const contents = fs.readFileSync(testDb, 'utf8')
-        breakDisk()
-        assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')), [null, null])
-        repairDisk()
-        assert.deepEqual(await outcomes(d.ensureIndexAsync({ fieldName: 'b' }), d.removeIndexAsync('b')), [null, null])
-        assert.equal(fs.readFileSync(testDb, 'utf8'), contents)
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
       })
 
       it('If an index is removed twice and only the first time fails, it is removed', async function () {
@@ -1280,50 +1168,32 @@ describe('Database', function () {
         await checkReloaded()
       })
 
-      it('ensureIndex for an index that is not saved yet succeeds or fails together with its creation', async function () {
+      it('Each call of ensureIndex tries to create the index until it is there', async function () {
         const twice = () => [d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync({ fieldName: 'b' })]
         breakDisk()
         assert.deepEqual(await outcomes(...twice()), [diskFull, diskFull])
         assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
 
-        // While the creation is being written
-        let second
-        storage.appendFileAsync = async () => {
-          second = outcome(d.ensureIndexAsync({ fieldName: 'b' }))
-          throw diskFull
+        for (const fails of [true, false]) {
+          failAppends(fails)
+          assert.deepEqual(await outcomes(...twice()), [fails ? diskFull : null, null])
+          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
+          assert.equal(fs.readFileSync(testDb, 'utf8').split('"b"').length - 1, 1)
+          await checkReloaded()
+          await d.loadDatabaseAsync() // The other datastore has compacted the file
+          await d.removeIndexAsync('b')
+          await d.compactDatafileAsync()
         }
-        assert.strictEqual(await outcome(d.ensureIndexAsync({ fieldName: 'b' })), diskFull)
-        assert.strictEqual(await second, diskFull)
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-
-        repairDisk()
-        assert.deepEqual(await outcomes(...twice(), d.removeIndexAsync('b')), [null, null, null])
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        assert.deepEqual(await outcomes(...twice()), [null, null])
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
-        assert.equal(fs.readFileSync(testDb, 'utf8').split('$$indexCreated').length - 1, 2)
-        await checkReloaded()
       })
 
-      it('An expiry added to an index that is not saved yet is saved with it, or not at all', async function () {
-        const both = () => [d.ensureIndexAsync({ fieldName: 'b' }), d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 })]
-        breakDisk()
-        assert.deepEqual(await outcomes(...both()), [diskFull, diskFull])
-        assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-        assert.deepEqual(d.ttlIndexes, {})
-        repairDisk()
-        assert.deepEqual(await outcomes(...both()), [null, null])
-        assert.deepEqual(d.ttlIndexes, { b: 3600 })
-        await checkReloaded()
-        await d.removeIndexAsync('b')
-
-        // While the creation is being written, it can only be saved after it
+      it('An expiry which is asked for while the index is being saved is added after it, or not at all', async function () {
+        expectWarnings(d)
         for (const fails of [true, false]) {
           let second
           storage.appendFileAsync = async (...args) => {
             second = outcome(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }))
             failAppends(fails)
-            await appendFileAsync(...args)
+            return appendFileAsync(...args)
           }
           await d.ensureIndexAsync({ fieldName: 'b' })
           assert.strictEqual(await second, fails ? diskFull : null)
@@ -1338,22 +1208,22 @@ describe('Database', function () {
         storage.appendFileAsync = async (...args) => {
           others = outcomes(d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }), d.ensureIndexAsync({ fieldName: 'b' }))
           failAppends(true)
-          await appendFileAsync(...args)
+          return appendFileAsync(...args)
         }
         await d.ensureIndexAsync({ fieldName: 'b' })
         assert.deepEqual(await others, [diskFull, null])
         await checkReloaded()
       })
 
-      it('If an expiry can not be saved, ensureIndex only fails for the calls which ask for one', async function () {
+      it('If an expiry can not be saved, only that call fails, and the next one which asks for an expiry saves its own', async function () {
         await d.ensureIndexAsync({ fieldName: 'b' })
         failAppends(true)
         assert.deepEqual(await outcomes(
           d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }),
           d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 7200 }),
           d.ensureIndexAsync({ fieldName: 'b' })
-        ), [diskFull, diskFull, null])
-        assert.deepEqual(d.ttlIndexes, {})
+        ), [diskFull, null, null])
+        assert.deepEqual(d.ttlIndexes, { b: 7200 })
         await checkReloaded()
       })
 
@@ -1362,65 +1232,12 @@ describe('Database', function () {
 
         afterEach(function () { fs.promises.open = open })
 
-        // Runs when the compaction is done, before anything else has its turn
-        const onceCompacted = change => new Promise(resolve => {
-          d.once('compaction.done', () => resolve(change()))
-        })
-
-        it('An index that waited to be created is saved by the compaction, and refuses documents until its removal is', async function () {
-          const removal = onceCompacted(() => d.removeIndexAsync('b'))
+        it('Index changes called before and after a compaction are all made', async function () {
           assert.deepEqual(await outcomes(
-            d.compactDatafileAsync(), d.ensureIndexAsync({ ...uniqueB, sparse: true }), d.insertAsync(duplicates), removal, d.insertAsync(duplicates)
-          ), [null, null, 'uniqueViolated', null, 'uniqueViolated'])
-          await d.insertAsync(duplicates)
+            d.ensureIndexAsync({ ...uniqueB, sparse: true }), d.compactDatafileAsync(), d.insertAsync(duplicates), d.removeIndexAsync('b'),
+            d.insertAsync(duplicates), d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'a' })
+          ), [null, null, 'uniqueViolated', null, null, null, null])
           assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-          await checkReloaded()
-        })
-
-        it('An index saved by the compaction is kept if nothing can be written after it', async function () {
-          breakDisk()
-          const removal = onceCompacted(() => d.removeIndexAsync('b'))
-          assert.deepEqual(await outcomes(d.compactDatafileAsync(), d.ensureIndexAsync({ ...uniqueB, sparse: true }), removal), [null, null, diskFull])
-          repairDisk()
-          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
-          await checkReloaded()
-        })
-
-        it('An index that waited to be removed is not in the file anymore, so its removal does not have to be written', async function () {
-          await d.ensureIndexAsync({ ...uniqueB, sparse: true })
-          failAppends(false, true)
-          assert.deepEqual(await outcomes(
-            d.compactDatafileAsync(), d.insertAsync(duplicates), d.removeIndexAsync('b')
-          ), [null, null, null])
-          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-          await checkReloaded()
-        })
-
-        it('A removal succeeds if the compaction has replaced the index, even if the new one is removed too and that fails', async function () {
-          breakDisk()
-          const removal = onceCompacted(() => d.removeIndexAsync('a'))
-          assert.deepEqual(await outcomes(
-            d.compactDatafileAsync(), d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'a' }), removal
-          ), [null, null, null, diskFull])
-          repairDisk()
-          assert.equal(d.indexes.a.unique, false)
-          await checkReloaded()
-        })
-
-        it('The creation of an index that the compaction saved succeeds, even if an expiry it was given since can not be saved', async function () {
-          breakDisk()
-          const expiry = onceCompacted(() => d.ensureIndexAsync({ fieldName: 'b', expireAfterSeconds: 3600 }))
-          assert.deepEqual(await outcomes(d.compactDatafileAsync(), d.ensureIndexAsync({ fieldName: 'b' }), expiry), [null, null, diskFull])
-          repairDisk()
-          assert.deepEqual(d._getIndexOptions('b'), { fieldName: 'b', unique: false, sparse: false })
-          await checkReloaded()
-        })
-
-        it('An index that was removed and created again is saved by the compaction, and the removal does not delete it', async function () {
-          assert.deepEqual(await outcomes(
-            d.compactDatafileAsync(), d.removeIndexAsync('a'), d.ensureIndexAsync({ fieldName: 'a' })
-          ), [null, null, null])
-          assert.notInclude(fs.readFileSync(testDb, 'utf8'), '$$indexRemoved')
           assert.equal(d.indexes.a.unique, false)
           await checkReloaded()
         })
@@ -1428,9 +1245,9 @@ describe('Database', function () {
         it('Indexes can change while a compaction runs', async function () {
           await d.ensureIndexAsync({ fieldName: 'c' })
           let changes
-          fs.promises.open = async (filename, ...args) => {
-            // The new content has been written, and doesn't replace the datafile yet
-            if (filename === testDb + '~') {
+          fs.promises.open = async (filename, flags, ...args) => {
+            // To flush it: the new content has been written, and doesn't replace the datafile yet
+            if (filename === testDb + '~' && flags === 'r+') {
               changes = outcomes(
                 d.removeIndexAsync('a'),
                 d.insertAsync({ _id: '3', a: 1 }),
@@ -1438,7 +1255,7 @@ describe('Database', function () {
                 d.ensureIndexAsync({ ...uniqueB, sparse: true })
               )
             }
-            return open(filename, ...args)
+            return open(filename, flags, ...args)
           }
           await d.compactDatafileAsync()
           assert.deepEqual(await changes, [null, null, null, null])
@@ -1449,34 +1266,15 @@ describe('Database', function () {
           await d.ensureIndexAsync({ ...uniqueB, sparse: true })
           await d.insertAsync(duplicates[0])
           fs.promises.open = async (filename, ...args) => {
-            if (filename === testDb + '~') throw diskFull
-            return open(filename, ...args)
+            if (filename !== testDb + '~') return open(filename, ...args)
+            fs.promises.open = open // The next save rewrites the datafile, too
+            throw diskFull
           }
           const load = d.loadDatabaseAsync()
           assert.deepEqual(await outcomes(
             load, d.insertAsync(duplicates[1]), d.removeIndexAsync('b'), d.insertAsync(duplicates[1])
           ), [diskFull, 'uniqueViolated', null, null])
-          fs.promises.open = open
           assert.deepEqual(Object.keys(d.indexes), ['_id', 'a'])
-          await checkReloaded()
-        })
-
-        it('An index is also saved if the compaction fails after it has replaced the datafile', async function () {
-          // The folder is flushed before and after the datafile is replaced
-          let flushes = 0
-          fs.promises.open = async (filename, ...args) => {
-            if (filename === 'workspace') flushes += 1
-            if (flushes === 2) throw diskFull
-            return open(filename, ...args)
-          }
-          const compaction = d.compactDatafileAsync()
-          const creation = d.ensureIndexAsync({ ...uniqueB, sparse: true })
-          const removal = compaction.catch(e => { assert.strictEqual(e, diskFull) }).then(() => d.removeIndexAsync('b'))
-          breakDisk()
-          assert.deepEqual(await outcomes(creation, removal), [null, diskFull])
-          fs.promises.open = open
-          repairDisk()
-          assert.deepEqual(Object.keys(d.indexes), ['_id', 'a', 'b'])
           await checkReloaded()
         })
       })
@@ -2940,16 +2738,17 @@ describe('Database', function () {
 
             assert.deepStrictEqual(Object.keys(d.indexes), ['_id'])
 
-            d.ensureIndex({ fieldName: 'z' })
-            d.indexes.z.fieldName.should.equal('z')
-            d.indexes.z.unique.should.equal(false)
-            d.indexes.z.sparse.should.equal(false)
-            d.indexes.z.tree.getNumberOfKeys().should.equal(3)
-            d.indexes.z.tree.search('1')[0].should.equal(d.getAllData()[0])
-            d.indexes.z.tree.search('2')[0].should.equal(d.getAllData()[1])
-            d.indexes.z.tree.search('3')[0].should.equal(d.getAllData()[2])
+            d.ensureIndex({ fieldName: 'z' }, function () {
+              d.indexes.z.fieldName.should.equal('z')
+              d.indexes.z.unique.should.equal(false)
+              d.indexes.z.sparse.should.equal(false)
+              d.indexes.z.tree.getNumberOfKeys().should.equal(3)
+              d.indexes.z.tree.search('1')[0].should.equal(d.getAllData()[0])
+              d.indexes.z.tree.search('2')[0].should.equal(d.getAllData()[1])
+              d.indexes.z.tree.search('3')[0].should.equal(d.getAllData()[2])
 
-            done()
+              done()
+            })
           })
         })
       })
@@ -3089,31 +2888,32 @@ describe('Database', function () {
                   d.update({ z: '1' }, { $set: { yes: 'yep' } }, {}, function () {
                     assert.deepStrictEqual(Object.keys(d.indexes), ['_id'])
 
-                    d.ensureIndex({ fieldName: 'z' })
-                    d.indexes.z.fieldName.should.equal('z')
-                    d.indexes.z.unique.should.equal(false)
-                    d.indexes.z.sparse.should.equal(false)
-                    d.indexes.z.tree.getNumberOfKeys().should.equal(3)
+                    d.ensureIndex({ fieldName: 'z' }, function () {
+                      d.indexes.z.fieldName.should.equal('z')
+                      d.indexes.z.unique.should.equal(false)
+                      d.indexes.z.sparse.should.equal(false)
+                      d.indexes.z.tree.getNumberOfKeys().should.equal(3)
 
-                    // The pointers in the _id and z indexes are the same
-                    d.indexes.z.tree.search('1')[0].should.equal(d.indexes._id.getMatching('aaa')[0])
-                    d.indexes.z.tree.search('12')[0].should.equal(d.indexes._id.getMatching(newDoc1._id)[0])
-                    d.indexes.z.tree.search('14')[0].should.equal(d.indexes._id.getMatching(newDoc2._id)[0])
+                      // The pointers in the _id and z indexes are the same
+                      d.indexes.z.tree.search('1')[0].should.equal(d.indexes._id.getMatching('aaa')[0])
+                      d.indexes.z.tree.search('12')[0].should.equal(d.indexes._id.getMatching(newDoc1._id)[0])
+                      d.indexes.z.tree.search('14')[0].should.equal(d.indexes._id.getMatching(newDoc2._id)[0])
 
-                    // The data in the z index is correct
-                    // eslint-disable-next-line n/handle-callback-err
-                    d.find({}, function (err, docs) {
-                      const doc0 = docs.find(function (doc) { return doc._id === 'aaa' })
-                      const doc1 = docs.find(function (doc) { return doc._id === newDoc1._id })
-                      const doc2 = docs.find(function (doc) { return doc._id === newDoc2._id })
+                      // The data in the z index is correct
+                      // eslint-disable-next-line n/handle-callback-err
+                      d.find({}, function (err, docs) {
+                        const doc0 = docs.find(function (doc) { return doc._id === 'aaa' })
+                        const doc1 = docs.find(function (doc) { return doc._id === newDoc1._id })
+                        const doc2 = docs.find(function (doc) { return doc._id === newDoc2._id })
 
-                      docs.length.should.equal(3)
+                        docs.length.should.equal(3)
 
-                      assert.deepStrictEqual(doc0, { _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12], yes: 'yep' })
-                      assert.deepStrictEqual(doc1, { _id: newDoc1._id, z: '12', yes: 'yes' })
-                      assert.deepStrictEqual(doc2, { _id: newDoc2._id, z: '14', nope: 'nope' })
+                        assert.deepStrictEqual(doc0, { _id: 'aaa', z: '1', a: 2, ages: [1, 5, 12], yes: 'yep' })
+                        assert.deepStrictEqual(doc1, { _id: newDoc1._id, z: '12', yes: 'yes' })
+                        assert.deepStrictEqual(doc2, { _id: newDoc2._id, z: '14', nope: 'nope' })
 
-                      done()
+                        done()
+                      })
                     })
                   })
                 })
@@ -3265,6 +3065,30 @@ describe('Database', function () {
         assert.deepEqual(Object.keys(reloaded.indexes), ['_id'])
       })
 
+      it('removeIndex refuses the index of _id, before and after loading, and changes nothing', async () => {
+        const message = 'The index of _id cannot be removed'
+        await d.insertAsync({ _id: '1' })
+        const contents = withoutCheckLines(fs.readFileSync(testDb, 'utf8'))
+        const db = new Datastore({ filename: testDb })
+        for (const isLoaded of [false, true]) {
+          if (isLoaded) await db.loadDatabaseAsync()
+          for (const fieldName of ['_id', ['_id']]) {
+            await assertRejects(db.removeIndexAsync(fieldName), message)
+            const err = await new Promise(resolve => { db.removeIndex(fieldName, resolve) })
+            assert.equal(err.message, message)
+          }
+          assert.deepEqual(Object.keys(db.indexes), ['_id'])
+          assert.equal(withoutCheckLines(fs.readFileSync(testDb, 'utf8')), contents)
+        }
+        await assertRejects(db.insertAsync({ _id: '1' }), /unique/)
+        await db.insertAsync({ _id: '2' })
+
+        // Other indexes can include it
+        await db.ensureIndexAsync({ fieldName: ['_id', 'a'] })
+        await db.removeIndexAsync(['_id', 'a'])
+        assert.deepEqual(Object.keys(db.indexes), ['_id'])
+      })
+
       it('expireAfterSeconds is refused on an index over several fields', async () => {
         await assertRejects(d.ensureIndexAsync({ fieldName: ['a', 'b'], expireAfterSeconds: 1 }),
           'expireAfterSeconds can only be used on an index over a single field')
@@ -3286,91 +3110,95 @@ describe('Database', function () {
 
     describe('Indexing newly inserted documents', function () {
       it('Newly inserted documents are indexed', function (done) {
-        d.ensureIndex({ fieldName: 'z' })
-        d.indexes.z.tree.getNumberOfKeys().should.equal(0)
-
-        // eslint-disable-next-line n/handle-callback-err
-        d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
-          d.indexes.z.tree.getNumberOfKeys().should.equal(1)
-          assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
+        d.ensureIndex({ fieldName: 'z' }, function () {
+          d.indexes.z.tree.getNumberOfKeys().should.equal(0)
 
           // eslint-disable-next-line n/handle-callback-err
-          d.insert({ a: 5, z: 'nope' }, function (err, newDoc) {
-            d.indexes.z.tree.getNumberOfKeys().should.equal(2)
-            assert.deepStrictEqual(d.indexes.z.getMatching('nope'), [newDoc])
+          d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
+            d.indexes.z.tree.getNumberOfKeys().should.equal(1)
+            assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
 
-            done()
+            // eslint-disable-next-line n/handle-callback-err
+            d.insert({ a: 5, z: 'nope' }, function (err, newDoc) {
+              d.indexes.z.tree.getNumberOfKeys().should.equal(2)
+              assert.deepStrictEqual(d.indexes.z.getMatching('nope'), [newDoc])
+
+              done()
+            })
           })
         })
       })
 
       it('If multiple indexes are defined, the document is inserted in all of them', function (done) {
         d.ensureIndex({ fieldName: 'z' })
-        d.ensureIndex({ fieldName: 'ya' })
-        d.indexes.z.tree.getNumberOfKeys().should.equal(0)
-
-        // eslint-disable-next-line n/handle-callback-err
-        d.insert({ a: 2, z: 'yes', ya: 'indeed' }, function (err, newDoc) {
-          d.indexes.z.tree.getNumberOfKeys().should.equal(1)
-          d.indexes.ya.tree.getNumberOfKeys().should.equal(1)
-          assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
-          assert.deepStrictEqual(d.indexes.ya.getMatching('indeed'), [newDoc])
+        d.ensureIndex({ fieldName: 'ya' }, function () {
+          d.indexes.z.tree.getNumberOfKeys().should.equal(0)
 
           // eslint-disable-next-line n/handle-callback-err
-          d.insert({ a: 5, z: 'nope', ya: 'sure' }, function (err, newDoc2) {
-            d.indexes.z.tree.getNumberOfKeys().should.equal(2)
-            d.indexes.ya.tree.getNumberOfKeys().should.equal(2)
-            assert.deepStrictEqual(d.indexes.z.getMatching('nope'), [newDoc2])
-            assert.deepStrictEqual(d.indexes.ya.getMatching('sure'), [newDoc2])
+          d.insert({ a: 2, z: 'yes', ya: 'indeed' }, function (err, newDoc) {
+            d.indexes.z.tree.getNumberOfKeys().should.equal(1)
+            d.indexes.ya.tree.getNumberOfKeys().should.equal(1)
+            assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
+            assert.deepStrictEqual(d.indexes.ya.getMatching('indeed'), [newDoc])
 
-            done()
+            // eslint-disable-next-line n/handle-callback-err
+            d.insert({ a: 5, z: 'nope', ya: 'sure' }, function (err, newDoc2) {
+              d.indexes.z.tree.getNumberOfKeys().should.equal(2)
+              d.indexes.ya.tree.getNumberOfKeys().should.equal(2)
+              assert.deepStrictEqual(d.indexes.z.getMatching('nope'), [newDoc2])
+              assert.deepStrictEqual(d.indexes.ya.getMatching('sure'), [newDoc2])
+
+              done()
+            })
           })
         })
       })
 
       it('Can insert two docs at the same key for a non unique index', function (done) {
-        d.ensureIndex({ fieldName: 'z' })
-        d.indexes.z.tree.getNumberOfKeys().should.equal(0)
-
-        // eslint-disable-next-line n/handle-callback-err
-        d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
-          d.indexes.z.tree.getNumberOfKeys().should.equal(1)
-          assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
+        d.ensureIndex({ fieldName: 'z' }, function () {
+          d.indexes.z.tree.getNumberOfKeys().should.equal(0)
 
           // eslint-disable-next-line n/handle-callback-err
-          d.insert({ a: 5, z: 'yes' }, function (err, newDoc2) {
+          d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
             d.indexes.z.tree.getNumberOfKeys().should.equal(1)
-            assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc, newDoc2])
+            assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
 
-            done()
+            // eslint-disable-next-line n/handle-callback-err
+            d.insert({ a: 5, z: 'yes' }, function (err, newDoc2) {
+              d.indexes.z.tree.getNumberOfKeys().should.equal(1)
+              assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc, newDoc2])
+
+              done()
+            })
           })
         })
       })
 
       it('If the index has a unique constraint, an error is thrown if it is violated and the data is not modified', function (done) {
-        d.ensureIndex({ fieldName: 'z', unique: true })
-        d.indexes.z.tree.getNumberOfKeys().should.equal(0)
+        d.ensureIndex({ fieldName: 'z', unique: true }, function () {
+          d.indexes.z.tree.getNumberOfKeys().should.equal(0)
 
-        // eslint-disable-next-line n/handle-callback-err
-        d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
-          d.indexes.z.tree.getNumberOfKeys().should.equal(1)
-          assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
-
-          d.insert({ a: 5, z: 'yes' }, function (err) {
-            err.errorType.should.equal('uniqueViolated')
-            err.key.should.equal('yes')
-
-            // Index didn't change
+          // eslint-disable-next-line n/handle-callback-err
+          d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
             d.indexes.z.tree.getNumberOfKeys().should.equal(1)
             assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
 
-            // Data didn't change
-            assert.deepStrictEqual(d.getAllData(), [newDoc])
-            d.loadDatabase(function () {
-              d.getAllData().length.should.equal(1)
-              assert.deepStrictEqual(d.getAllData()[0], newDoc)
+            d.insert({ a: 5, z: 'yes' }, function (err) {
+              err.errorType.should.equal('uniqueViolated')
+              err.key.should.equal('yes')
 
-              done()
+              // Index didn't change
+              d.indexes.z.tree.getNumberOfKeys().should.equal(1)
+              assert.deepStrictEqual(d.indexes.z.getMatching('yes'), [newDoc])
+
+              // Data didn't change
+              assert.deepStrictEqual(d.getAllData(), [newDoc])
+              d.loadDatabase(function () {
+                d.getAllData().length.should.equal(1)
+                assert.deepStrictEqual(d.getAllData()[0], newDoc)
+
+                done()
+              })
             })
           })
         })
@@ -3405,26 +3233,27 @@ describe('Database', function () {
       })
 
       it('Unique indexes prevent you from inserting two docs where the field is undefined except if theyre sparse', function (done) {
-        d.ensureIndex({ fieldName: 'zzz', unique: true })
-        d.indexes.zzz.tree.getNumberOfKeys().should.equal(0)
+        d.ensureIndex({ fieldName: 'zzz', unique: true }, function () {
+          d.indexes.zzz.tree.getNumberOfKeys().should.equal(0)
 
-        // eslint-disable-next-line n/handle-callback-err
-        d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
-          d.indexes.zzz.tree.getNumberOfKeys().should.equal(1)
-          assert.deepStrictEqual(d.indexes.zzz.getMatching(undefined), [newDoc])
+          // eslint-disable-next-line n/handle-callback-err
+          d.insert({ a: 2, z: 'yes' }, function (err, newDoc) {
+            d.indexes.zzz.tree.getNumberOfKeys().should.equal(1)
+            assert.deepStrictEqual(d.indexes.zzz.getMatching(undefined), [newDoc])
 
-          d.insert({ a: 5, z: 'other' }, function (err) {
-            err.errorType.should.equal('uniqueViolated')
-            assert.isUndefined(err.key)
+            d.insert({ a: 5, z: 'other' }, function (err) {
+              err.errorType.should.equal('uniqueViolated')
+              assert.isUndefined(err.key)
 
-            d.ensureIndex({ fieldName: 'yyy', unique: true, sparse: true })
+              d.ensureIndex({ fieldName: 'yyy', unique: true, sparse: true })
 
-            d.insert({ a: 5, z: 'other', zzz: 'set' }, function (err) {
-              assert.isNull(err)
-              d.indexes.yyy.getAll().length.should.equal(0) // Nothing indexed
-              d.indexes.zzz.getAll().length.should.equal(2)
+              d.insert({ a: 5, z: 'other', zzz: 'set' }, function (err) {
+                assert.isNull(err)
+                d.indexes.yyy.getAll().length.should.equal(0) // Nothing indexed
+                d.indexes.zzz.getAll().length.should.equal(2)
 
-              done()
+                done()
+              })
             })
           })
         })
@@ -3829,6 +3658,67 @@ describe('Database', function () {
       })
     })
 
+    describe('When index changes take effect', function () {
+      const { appendFileAsync, crashSafeWriteFileLinesAsync } = storage
+      const diskFull = new Error('ENOSPC')
+
+      afterEach(function () { Object.assign(storage, { appendFileAsync, crashSafeWriteFileLinesAsync }) })
+
+      const load = async () => {
+        const db = new Datastore({ filename: testDb })
+        await db.loadDatabaseAsync()
+        return db
+      }
+
+      it('An index change only takes effect in its own turn', async function () {
+        const insertion = d.insertAsync([{ _id: 1, a: 1 }, { _id: 2, a: 1 }])
+        const creation = d.ensureIndexAsync({ fieldName: 'a', unique: true })
+        const [inserted, created] = await Promise.allSettled([insertion, creation])
+        assert.equal(inserted.status, 'fulfilled')
+        assert.equal(created.reason?.errorType, 'uniqueViolated')
+        assert.isUndefined(d.indexes.a)
+        assert.notInclude(fs.readFileSync(testDb, 'utf8'), '$$indexCreated')
+      })
+
+      it('If an index change can not be saved, the previous index is back', async function () {
+        await d.insertAsync([{ _id: 1, a: 1 }, { _id: 2, a: 2 }])
+        const createIndex = () => d.ensureIndexAsync({ fieldName: 'a', unique: true })
+        const addExpiry = () => d.ensureIndexAsync({ fieldName: 'a', expireAfterSeconds: 3600 })
+        const removeIndex = () => d.removeIndexAsync('a')
+
+        // Each one works after it has failed, and the next one starts from there
+        for (const change of [createIndex, addExpiry, removeIndex]) {
+          const before = { index: d.indexes.a, expiry: d.ttlIndexes.a, contents: fs.readFileSync(testDb, 'utf8') }
+          storage.appendFileAsync = async () => { throw diskFull }
+          assert.strictEqual(await change().catch(e => e), diskFull)
+          assert.strictEqual(d.indexes.a, before.index)
+          assert.strictEqual(d.ttlIndexes.a, before.expiry)
+          assert.deepEqual(Object.keys(d.ttlIndexes), before.expiry === undefined ? [] : ['a'])
+          assert.equal(fs.readFileSync(testDb, 'utf8'), before.contents)
+          storage.appendFileAsync = appendFileAsync
+          await change()
+        }
+        assert.deepEqual(Object.keys(d.indexes), ['_id'])
+      })
+
+      it('An index created while a load rewrites the datafile is saved after it', async function () {
+        for (const db of [d, new Datastore({ filename: testDb })]) { // Loading again, and for the first time
+          fs.writeFileSync(testDb, '{"_id":1,"a":1}\n')
+          let creation
+          storage.crashSafeWriteFileLinesAsync = async (...args) => {
+            creation = db.ensureIndexAsync({ fieldName: 'a' })
+            await wait(5)
+            assert.isUndefined(db.indexes.a)
+            return crashSafeWriteFileLinesAsync(...args)
+          }
+          await db.loadDatabaseAsync()
+          storage.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
+          await creation
+          for (const loaded of [db, await load()]) assert.equal(loaded.indexes.a.getAll().length, 1)
+        }
+      })
+    }) // ==== End of 'When index changes take effect' ==== //
+
     describe('Persisting indexes', function () {
       it('Indexes are persisted to a separate file and recreated upon reload', function (done) {
         const persDb = 'workspace/persistIndexes.db'
@@ -4053,8 +3943,92 @@ describe('Database', function () {
     })
   }) // ==== End of 'Using indexes' ==== //
 
-  describe('NaN and invalid dates, which are saved as null', function () {
-    const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')]]
+  describe('What can not be saved', function () {
+    const notDocuments = [new Date(), 'text', '', 5, NaN, true, null, undefined, () => 1, Symbol('a')]
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
+
+    for (const inMemoryOnly of [false, true]) {
+      describe(inMemoryOnly ? 'In memory only' : 'With a datafile', function () {
+        beforeEach(async function () {
+          if (inMemoryOnly) d = new Datastore()
+          await d.insertAsync([{ _id: 1, a: { b: 1 }, list: [1] }, { _id: 2, a: new Date(5), list: [1] }, { _id: 3, a: {}, list: [1] }])
+        })
+
+        // Nothing has changed in memory or in the datafile, although the call was refused in the middle
+        const unchanged = async () => {
+          const expected = [{ _id: 1, a: { b: 1 }, list: [1] }, { _id: 2, a: new Date(5), list: [1] }, { _id: 3, a: {}, list: [1] }]
+          deepStrictEqual(d.getAllData(), expected)
+          if (!inMemoryOnly) deepStrictEqual((await load()).getAllData(), expected)
+        }
+
+        it('is not inserted unless it is an object, and neither are the other documents of the call', async function () {
+          for (const value of notDocuments) {
+            for (const docs of [value, [value], [{ _id: 4 }, value]]) await rejects(d.insertAsync(docs), { message: 'A document has to be an object' })
+          }
+          for (const docs of [[[{ a: 1 }]], [[]], [{ _id: 4 }, [{ a: 1 }]]]) await rejects(d.insertAsync(docs), { message: 'A document has to be an object' })
+          deepStrictEqual(await d.insertAsync([]), [])
+          await unchanged()
+        })
+
+        it('is not inserted with an empty array as its _id', async function () {
+          const message = 'The _id of a document can\'t be an empty array'
+          await rejects(d.insertAsync({ _id: [] }), { message })
+          await rejects(d.insertAsync([{ _id: 4 }, { _id: [], a: 1 }]), { message })
+          await rejects(d.updateAsync({ _id: [] }, { _id: [], a: 1 }, { upsert: true }), { message })
+          await rejects(d.updateAsync({ _id: [] }, { $set: { a: 1 } }, { upsert: true }), /_id/)
+          await unchanged()
+        })
+
+        it('does not replace a document, and is not inserted by an upsert', async function () {
+          const message = 'An update has to be a document or an object with modifiers'
+          for (const value of [...notDocuments, [], [{ a: 1 }]]) {
+            await rejects(d.updateAsync({}, value), { message })
+            await rejects(d.updateAsync({ _id: 4 }, value, { upsert: true }), { message })
+          }
+          await unchanged()
+        })
+
+        it('is refused for all documents if it is for one of them', async function () {
+          for (const update of [{ $set: { 'a.by': 'x' } }, { $inc: { 'a.b': 1 } }, { $set: { c: 1 }, $push: { 'a.c': 1 } }, { $set: { 'list.-1': 1 } }]) {
+            await rejects(d.updateAsync({}, update, { multi: true }), /^Error: Can't change the field "/)
+          }
+          await rejects(d.updateAsync({ a: new Date(6) }, { $set: { 'a.by': 'x' } }, { upsert: true }), /"a" holds a date/)
+          await unchanged()
+        })
+
+        it('can not be made with a path through __proto__, nor with a projection', async function () {
+          const { propertyIsEnumerable } = Object.prototype
+          try {
+            await rejects(d.updateAsync({ _id: 1 }, { $set: { '__proto__.x': 1 } }), /__proto__/)
+            await rejects(d.updateAsync({ _id: 4 }, { $set: { 'a.__proto__.x': 1 } }, { upsert: true }), /__proto__/)
+            for (const field of ['__proto__.propertyIsEnumerable', 'constructor.prototype.propertyIsEnumerable', 'constructor', '__proto__', 'a.constructor']) {
+              deepStrictEqual(await d.findOneAsync({ _id: 1 }, { [field]: 1 }), { _id: 1 })
+              deepStrictEqual(await d.findOneAsync({ _id: 1 }, { [field]: 0 }), { _id: 1, a: { b: 1 }, list: [1] })
+              deepStrictEqual(await d.findAsync({ [field]: { $exists: true } }).sort({ [field]: 1 }), [])
+            }
+            assert.isUndefined(({}).x)
+            assert.strictEqual(Object.prototype.propertyIsEnumerable, propertyIsEnumerable)
+          } finally {
+            Object.prototype.propertyIsEnumerable = propertyIsEnumerable // eslint-disable-line no-extend-native
+            delete Object.prototype.x
+          }
+          await unchanged()
+        })
+      })
+    }
+  })
+
+  describe('Values which change when they are saved', function () {
+    const oddValues = [['NaN', NaN], ['an invalid date', new Date('nope')], ['Infinity', Infinity], ['-Infinity', -Infinity]]
+    const load = async () => {
+      const db = new Datastore({ filename: testDb })
+      await db.loadDatabaseAsync()
+      return db
+    }
 
     for (const fieldName of ['n', '_id']) {
       for (const [name, odd] of oddValues) {
@@ -4073,6 +4047,211 @@ describe('Database', function () {
         }
       }
     }
+
+    it('A unique index refuses what would be the same once saved', async function () {
+      const pairs = [
+        [-Infinity, Infinity], [[undefined], [null]], [new Array(1), [null]], [[Infinity], [null]], [{ p: undefined }, {}], [{ p: () => 1 }, {}],
+        [{ $$date: 5 }, new Date(5)], [{ $$date: 5, p: 1 }, { $$date: 5, p: 2 }], [{ $$date: 1e300 }, null]
+      ]
+      for (const values of pairs) {
+        for (const [first, second] of [values, [...values].reverse()]) {
+          const name = util.inspect([first, second])
+          // Each with its own index, so that a pair can't be refused because of another one
+          const field = `x${Object.keys(d.indexes).length}`
+          await d.ensureIndexAsync({ fieldName: field, unique: true, sparse: true })
+          await d.insertAsync({ [field]: first })
+          await rejects(d.insertAsync({ [field]: second }), { errorType: 'uniqueViolated' }, name)
+
+          const { _id } = await d.insertAsync({ [field]: 'other' })
+          await rejects(d.updateAsync({ _id }, { $set: { [field]: second } }), { errorType: 'uniqueViolated' }, name)
+          await rejects(d.updateAsync({ _id }, { [field]: second }), { errorType: 'uniqueViolated' }, name)
+          deepStrictEqual(await d.findOneAsync({ _id }), { [field]: 'other', _id })
+        }
+      }
+
+      assert.lengthOf((await load()).getAllData(), 4 * pairs.length)
+    })
+
+    it('A field called __proto__ does not add fields which are not saved', async function () {
+      await d.ensureIndexAsync({ fieldName: 'x', unique: true })
+      const proto = JSON.parse('{"__proto__":{"x":1}}') // Only here is it a field
+      await d.insertAsync({ _id: 1, ...proto })
+      await rejects(d.insertAsync({ _id: 2 }), { errorType: 'uniqueViolated' })
+      await d.insertAsync({ _id: 2, x: 2 })
+      await rejects(d.updateAsync({ _id: 2 }, proto), { errorType: 'uniqueViolated' })
+      await rejects(d.updateAsync({ _id: 1 }, { $set: proto }), /__proto__/)
+      await d.updateAsync({ _id: 1 }, { $set: { a: proto } })
+
+      deepStrictEqual((await load()).getAllData(), [{ _id: 1, a: {} }, { _id: 2, x: 2 }])
+    })
+
+    it('Documents are the same before and after loading', async function () {
+      class List extends Array { toJSON () { return this.length } }
+      const random = createRandom(1)
+      const values = [
+        NaN, Infinity, -Infinity, undefined, null, new Date(NaN), new Date(5), 0, 1.5, Number.MAX_VALUE, '', 'a', true, false, new Array(2), [], {},
+        { $$date: 5 }, { $$date: NaN }, () => 1, Symbol('a'), 5n, List.from([1, NaN]), { a: undefined, b: 1 }, JSON.parse('{"__proto__":{"a":1}}')
+      ]
+      const paths = [
+        'a', 'b', 'a.b', 'a.b.c', 'a.0', 'a.3', 'b.1.a', 'list', 'list.0', 'list.0.a', 'list.5.a', 'n', 'date', 'a.constructor.b', 'toString',
+        'a.-1', 'list.foo', 'list.length', 'date.b', 'date.getTime', 'n.a', '__proto__', 'a.__proto__.b'
+      ]
+      const pick = list => list[random(list.length)]
+      const createValue = depth => {
+        const kind = depth > 0 ? random(4) : 0
+        if (kind === 1) return Array.from({ length: random(4) }, () => createValue(depth - 1))
+        if (kind === 2) return createFields(depth)
+        return pick(values)
+      }
+      const createFields = depth => Object.fromEntries(Array.from({ length: random(4) }, (_, i) => ['abc'[i], createValue(depth - 1)]))
+      const createArgument = {
+        $set: () => createValue(2),
+        $unset: () => true,
+        $inc: () => pick([NaN, Infinity, Number.MAX_VALUE, 1]),
+        $min: () => createValue(1),
+        $max: () => createValue(1),
+        $push: () => pick([createValue(2), { $each: [createValue(1), createValue(1)], $slice: random(5) - 2 }]),
+        $addToSet: () => pick([createValue(1), { $each: [createValue(1), createValue(1)] }]),
+        $pull: () => createValue(1),
+        $pop: () => pick([1, -1])
+      }
+      const createUpdate = () => {
+        if (random(8) === 0) return createFields(3)
+        const modifiers = Array.from({ length: 1 + random(2) }, () => pick(Object.keys(createArgument)))
+        return Object.fromEntries(modifiers.map(modifier => [modifier, { [random(3) === 0 ? 'list' : pick(paths)]: createArgument[modifier]() }]))
+      }
+
+      // What the datastore holds itself. The copies which it returns don't have all that can be wrong with a document
+      const held = _id => d.getAllData().find(doc => doc._id === _id)
+      let accepted = 0
+      let refused = 0
+      for (let _id = 0; _id < 300; _id++) {
+        deepStrictEqual(await d.insertAsync({ ...createFields(3), list: [createValue(2)], n: Number.MAX_VALUE, date: new Date(7), _id }), held(_id))
+
+        for (let i = 0; i < 4; i++) {
+          const update = createUpdate()
+          const before = util.inspect(held(_id), { depth: Infinity })
+          const result = await d.updateAsync({ _id }, update, { returnUpdatedDocs: true }).catch(() => null)
+          if (result === null) assert.strictEqual(util.inspect(held(_id), { depth: Infinity }), before, util.inspect(update))
+          else deepStrictEqual(result.affectedDocuments, held(_id))
+          deepStrictEqual(held(_id), model.deserialize(model.serialize(held(_id))), `After ${util.inspect(update, { depth: Infinity })}`)
+          if (result === null) refused++
+          else accepted++
+        }
+      }
+
+      assert.isAbove(accepted, 300)
+      assert.isAbove(refused, 300)
+      const byId = (a, b) => a._id - b._id
+      deepStrictEqual((await load()).getAllData().sort(byId), d.getAllData().sort(byId))
+    })
+
+    it('A list of a class of its own is saved as a list', async function () {
+      class Sum extends Array { toJSON () { return this.length } }
+      await d.ensureIndexAsync({ fieldName: 'list', unique: true })
+      for (const list of [Sum.from([1, 2]), Sum.from([3, 4])]) {
+        const doc = await d.insertAsync({ list })
+        assert.strictEqual(Object.getPrototypeOf(doc.list), Array.prototype)
+      }
+
+      assert.sameDeepMembers((await load()).getAllData().map(doc => doc.list), [[1, 2], [3, 4]])
+    })
+
+    it('A datastore which is only in memory keeps Infinity', async function () {
+      const db = new Datastore()
+      await db.ensureIndexAsync({ fieldName: 'x', unique: true })
+      const values = [Infinity, -Infinity, null, { p: undefined }, {}]
+      for (const [_id, x] of values.entries()) deepStrictEqual(await db.insertAsync({ _id, x }), { _id, x })
+
+      await db.updateAsync({ x: null }, { $set: { y: Infinity }, $addToSet: { list: { $each: [null, Infinity] } } })
+      deepStrictEqual(await db.findAsync({ y: Infinity }), [{ _id: 2, x: null, y: Infinity, list: [null, Infinity] }])
+      deepStrictEqual(await db.findOneAsync({ x: Infinity }), { _id: 0, x: Infinity })
+    })
+
+    it('Without a value that can be saved, an _id is chosen or null', async function () {
+      expectWarnings(d)
+      for (const _id of [undefined, () => 1]) assert.lengthOf((await d.insertAsync({ _id }))._id, 16)
+
+      for (const _id of [Infinity, NaN]) {
+        deepStrictEqual(await d.insertAsync({ _id, a: 1 }), { _id: null, a: 1 })
+        await rejects(d.insertAsync({ _id: null }), { errorType: 'uniqueViolated' })
+        deepStrictEqual(await (await load()).findOneAsync({ _id: null }), { _id: null, a: 1 })
+        assert.strictEqual(await d.removeAsync({ _id: null }), 1)
+      }
+      assert.lengthOf((await load()).getAllData(), 2)
+    })
+
+    it('createdAt and updatedAt are dates, also after an update or an upsert', async function () {
+      await d.insertAsync({ _id: 'old' })
+      const db = new Datastore({ filename: testDb, timestampData: true })
+      await db.loadDatabaseAsync()
+
+      const inserted = await db.insertAsync({ _id: 'new', createdAt: undefined, updatedAt: undefined })
+      const { affectedDocuments: updated } = await db.updateAsync({ _id: 'new' }, { a: Infinity }, { returnUpdatedDocs: true })
+      const { affectedDocuments: upserted } = await db.updateAsync({ _id: 'other' }, { $set: { a: Infinity } }, { upsert: true })
+      for (const doc of [inserted, updated, upserted]) {
+        assert.isFalse(Number.isNaN(doc.createdAt.getTime()))
+        assert.isFalse(Number.isNaN(doc.updatedAt.getTime()))
+      }
+      assert.isNull(updated.a)
+      assert.isNull(upserted.a)
+
+      // It was inserted without the option
+      const { affectedDocuments: old } = await db.updateAsync({ _id: 'old' }, { $set: { a: 1 } }, { returnUpdatedDocs: true })
+      assert.sameMembers(Object.keys(old), ['_id', 'a', 'updatedAt'])
+      deepStrictEqual(await (await load()).findOneAsync({ _id: 'old' }), old)
+    })
+
+    it('$addToSet does not add the same value again each time', async function () {
+      await d.insertAsync({ _id: 1 })
+      for (const value of [Infinity, { a: 1, b: undefined }]) {
+        await d.updateAsync({ _id: 1 }, { $set: { list: [] } })
+        for (let i = 0; i < 2; i++) await d.updateAsync({ _id: 1 }, { $addToSet: { list: value } })
+        assert.lengthOf((await d.findOneAsync({ _id: 1 })).list, 1)
+      }
+      const { affectedDocuments } = await d.updateAsync({ _id: 2 }, { $addToSet: { list: { $each: [Infinity, null] } } }, { upsert: true })
+      deepStrictEqual(affectedDocuments, { _id: 2, list: [null] })
+
+      // Nor if the value only comes with the same update, or from the query
+      const value = { a: 1, b: undefined }
+      for (const [query, update] of [
+        [{ _id: 3 }, { $push: { list: value }, $addToSet: { list: value } }],
+        [{ _id: 4 }, { $set: { list: [value, 1] }, $addToSet: { list: { $each: [1, value, { a: 1 }] } } }],
+        [{ _id: 5, list: [value] }, { $addToSet: { list: value } }]
+      ]) {
+        const { affectedDocuments } = await d.updateAsync(query, update, { upsert: true })
+        deepStrictEqual(affectedDocuments.list.filter(el => el !== 1), [{ a: 1 }])
+      }
+    })
+
+    it('Names which are not allowed are still refused if their field would not be saved', async function () {
+      await d.insertAsync({ _id: 1 })
+      for (const fields of [{ $a: undefined }, { a: { $b: undefined } }, { 'a.b': undefined }, { $$date: 5 }]) {
+        await rejects(d.insertAsync(fields), /^Error: Field names cannot/)
+      }
+      for (const fields of [{ a: { $b: undefined } }, { 'a.b': undefined }, { $addToSet: { list: { $b: undefined } } }]) {
+        await rejects(d.updateAsync({ _id: 1 }, fields), /^Error: Field names cannot/)
+      }
+      await rejects(d.updateAsync({ _id: 1 }, { $push: { list: { $b: undefined } }, $addToSet: { list: 1 } }), /^Error: Field names cannot/)
+      deepStrictEqual(d.getAllData(), [{ _id: 1 }])
+    })
+
+    it('If saving them fails, the previous documents are there', async function () {
+      await d.ensureIndexAsync({ fieldName: 'x', unique: true })
+      await d.insertAsync({ _id: 1, x: 1, nested: { a: 1 } })
+
+      const appendFile = sinon.stub(fs.promises, 'appendFile').rejects(new Error('disk full'))
+      try {
+        await rejects(d.insertAsync({ x: Infinity }), /disk full/)
+        await rejects(d.updateAsync({ _id: 1 }, { $set: { x: Infinity, 'nested.a': undefined } }), /disk full/)
+      } finally {
+        appendFile.restore()
+      }
+
+      deepStrictEqual(await d.findAsync({ x: 1 }), [{ _id: 1, x: 1, nested: { a: 1 } }])
+      await d.insertAsync({ _id: 2, x: null })
+      assert.lengthOf((await load()).getAllData(), 2)
+    })
 
     it('An array with several of them and null does not conflict with itself in a unique index', async function () {
       await d.ensureIndexAsync({ fieldName: 'n', unique: true })

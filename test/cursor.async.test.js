@@ -514,5 +514,34 @@ describe('Cursor Async', function () {
       assert.deepStrictEqual(docs[3], { name: 'Louis', toys: { ballon: 'yeah' } })
       assert.deepStrictEqual(docs[4], {})
     })
+
+    it('What a field contains can be given next to the field, and is then kept with it', async () => {
+      const doc = { _id: 1, text: 'abc', list: [{ a: 1 }, { a: 2 }], date: new Date(5), nested: { a: { b: 1 }, c: 1 }, nothing: null }
+      await d.insertAsync(doc)
+      const { text, list, date, nested } = doc
+
+      for (const [projection, expected] of [
+        [{ text: 1, 'text.length': 1 }, { _id: 1, text }],
+        [{ list: 1, 'list.a': 1, 'list.length': 1 }, { _id: 1, list }],
+        [{ 'list.a': 1, list: 1, 'list.0': 1 }, { _id: 1, list }],
+        [{ date: 1, 'date.getTime': 1 }, { _id: 1, date }],
+        [{ 'nested.a': 1, 'nested.a.b': 1 }, { _id: 1, nested: { a: nested.a } }],
+        [{ nested: 1, nest: 1, 'nested.a.b': 1 }, { _id: 1, nested }],
+        [{ 'nested.a.b': 1, 'nested.c': 1 }, { _id: 1, nested }],
+        [{ 'text.length': 0, 'list.a': 0, 'nothing.a': 0, 'date.getTime': 0, 'nested.a.b': 0, 'nested.c.d': 0 }, { ...doc, nested: { a: {}, c: 1 } }]
+      ]) assert.deepStrictEqual(await d.findOneAsync({ _id: 1 }, projection), expected)
+    })
+
+    it('Paths through __proto__ are left out, since no document has such a field', async () => {
+      const doc = { _id: 1, list: [{ a: 1 }], nested: { b: 2 } }
+      await d.insertAsync(doc)
+
+      for (const [projection, expected] of [
+        [{ 'list.__proto__': 1 }, { _id: 1 }],
+        [{ 'list.__proto__.x': 1, 'nested.b': 1 }, { _id: 1, nested: { b: 2 } }],
+        [JSON.parse('{ "__proto__": 1, "nested.__proto__": 1 }'), { _id: 1 }],
+        [{ 'list.__proto__': 0, 'nested.__proto__': 0 }, doc]
+      ]) assert.deepStrictEqual(await d.findOneAsync({}, projection), expected)
+    })
   }) // ==== End of 'Projections' ====
 })

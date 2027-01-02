@@ -2,6 +2,7 @@
 const model = require('../lib/model')
 const chai = require('chai')
 const util = require('util')
+const { deepStrictEqual } = require('assert')
 const Datastore = require('../lib/datastore')
 const fs = require('fs')
 
@@ -281,7 +282,66 @@ describe('Model', function () {
       a.date.getTime().should.equal(1000)
       a.nested.dates[0].getTime().should.equal(2000)
     })
+
+    it('Makes a plain array of each array', function () {
+      class List extends Array { toJSON () { return this.length } }
+      const copy = model.deepCopy({ a: List.from([1, List.from([2])]), holes: new Array(2) })
+
+      deepStrictEqual(copy, { a: [1, [2]], holes: [undefined, undefined] })
+      for (const list of [copy.a, copy.a[1]]) assert.strictEqual(Object.getPrototypeOf(list), Array.prototype)
+    })
+
+    it('Leaves out a field called __proto__, which would only be inherited by the copy', function () {
+      const copy = model.deepCopy(JSON.parse('{"a":{"b":1,"__proto__":{"c":1}},"__proto__":{"d":1}}'))
+
+      deepStrictEqual(copy, { a: { b: 1 } })
+      assert.isUndefined(copy.d)
+      assert.isUndefined(copy.a.c)
+    })
   }) // ==== End of 'Deep copying' ==== //
+
+  describe('Changing values as saving does', function () {
+    it('Gives what is there after saving and loading', function () {
+      const docs = [
+        { nan: NaN, infinity: Infinity, negative: -Infinity, date: new Date(NaN), none: undefined },
+        { list: [NaN, Infinity, -Infinity, new Date(NaN), undefined], holes: new Array(2) },
+        { nested: { list: [{ a: undefined, b: [[Infinity]] }], none: undefined }, '': undefined },
+        { fn: () => 1, symbol: Symbol('a'), bigint: 5n, list: [() => 1, Symbol('a'), 5n], toJSON: () => 1, getTime: () => 1 },
+        { number: new Number(5), string: new String('ab'), map: new Map([[1, 2]]), regexp: /a/, array: new Float64Array([NaN, 1]) }, // eslint-disable-line no-new-wrappers
+        { date: { $$date: 5 }, more: { $$date: 0, b: 1 }, list: [{ $$date: 5 }], deleted: { $$deleted: true } },
+        { a: 'a', b: '', c: 0, d: -1.5, e: false, f: true, g: null, h: new Date(5), i: [], j: {}, k: [1, [null, { l: 'm' }]] },
+        JSON.parse('{"a":{"__proto__":{"b":1}},"c":{"__proto__":null}}')
+      ]
+      for (const doc of docs) {
+        const saved = model.toSaved(model.deepCopy(doc))
+        deepStrictEqual(saved, model.deserialize(model.serialize(model.deepCopy(doc))))
+        deepStrictEqual(model.deserialize(model.serialize(saved)), saved)
+      }
+    })
+
+    it('Changes the given document, and only makes a new object without the fields which are undefined', function () {
+      const date = new Date(5)
+      const nested = { a: Infinity, date }
+      const doc = { nested, list: [undefined] }
+
+      assert.strictEqual(model.toSaved(doc), doc)
+      assert.strictEqual(doc.nested, nested)
+      assert.strictEqual(nested.date, date)
+      deepStrictEqual(doc, { nested: { a: null, date: new Date(5) }, list: [null] })
+      deepStrictEqual(model.toSaved({ a: undefined, nested, b: { c: undefined } }), { nested, b: {} })
+    })
+
+    it('Refuses names which are not allowed if their fields would be left out', function () {
+      for (const doc of [{ a: { $b: undefined } }, { a: [{ 'b.c': undefined }] }, { a: { $$date: 5, $b: 1 } }, { a: { $$date: 5, b: { 'c.d': 1 } } }]) {
+        assert.throws(() => model.toSaved(doc), /^Field names cannot/)
+      }
+    })
+
+    it('A $$date which is not a valid one becomes null', function () {
+      // Loading would make other dates of them, and the next rewrite null
+      deepStrictEqual(model.toSaved({ a: { $$date: NaN }, b: [{ $$date: 1e300 }] }), { a: null, b: [null] })
+    })
+  }) // ==== End of 'Changing values as saving does' ==== //
 
   describe('Modifying documents', function () {
     it('Queries not containing any modifier just replace the document by the contents of the query but keep its _id', function () {
@@ -383,6 +443,86 @@ describe('Model', function () {
       assert.deepEqual(model.modify({ a: ['abc', 'xyz'] }, { $pull: { a: /^a/ } }), { a: ['xyz'] })
     })
 
+    describe('Paths', function () {
+      const modifiers = { $set: 1, $inc: 1, $min: 1, $max: 1, $push: 1, $addToSet: 1, $pull: 1, $pop: 1 }
+      const refuses = (obj, path, message) => {
+        for (const [modifier, value] of Object.entries(modifiers)) {
+          assert.throws(() => model.modify(obj, { [modifier]: { [path]: value } }), `Can't change the field "${path}", since ${message}`)
+        }
+      }
+
+      it('Only go through objects and arrays, and the error does not contain the value', function () {
+        const held = [[new Date(5), 'a date'], ['secret', 'a string'], ['', 'a string'], [1234, 'a number'], [0, 'a number'], [false, 'a boolean'], [null, 'null']]
+        for (const [value, kind] of held) {
+          for (const path of ['a.by', 'a.0', 'a.getTime', 'a.length', 'a.by.b']) refuses({ a: value }, path, `"a" holds ${kind}, and not an object or an array`)
+          refuses({ a: { b: [value] } }, 'a.b.0.c', `"a.b.0" holds ${kind}, and not an object or an array`)
+        }
+        assert.throws(() => model.modify({}, { $set: { a: new Date(5), 'a.by': 1 } }), /"a" holds a date/)
+      })
+
+      it('Only accept positions in an array', function () {
+        for (const name of ['foo', '-1', '-0', '01', '1e0', ' 1', '', 'length', 'constructor']) {
+          refuses({ a: [1, 2] }, `a.${name}`, `"a" holds an array, and "${name}" is not a position in it`)
+          refuses({ a: [1, 2] }, `a.${name}.b`, `"a" holds an array, and "${name}" is not a position in it`)
+        }
+        refuses({ a: [1, 2] }, 'a.1.5', '"a.1" holds a number, and not an object or an array')
+        deepStrictEqual(model.modify({ a: [1, 2] }, { $set: { 'a.0': 3, 'a.2': 4, 'a.3.b': 5 } }), { a: [3, 2, 4, { b: 5 }] })
+      })
+
+      it('Do not go too far beyond the end of an array', function () {
+        for (const position of ['1500003', '1767225600000', '99999999999999999999']) {
+          refuses({ a: [1, 2] }, `a.${position}`, '"a" ends more than 1500000 positions before it')
+          refuses({ a: [1, 2] }, `a.${position}.b`, '"a" ends more than 1500000 positions before it')
+        }
+        assert.lengthOf(model.modify({ a: [1, 2] }, { $set: { 'a.1500002': 1 } }).a, 1500003)
+      })
+
+      it('Do not make a list longer than can be saved', function () {
+        // Each step is within the gap. Filled with null, such a list would take all the memory before it is refused
+        const steps = {}
+        for (let i = 1; i <= 67; i += 1) steps[`a.${i * 1500000}`] = 1
+        assert.throws(() => model.modify({ a: [] }, { $set: steps }, true), /^Can't change the field "a.100500000", since a list can't be saved with 100000000 positions or more/)
+      })
+
+      it('Never change a prototype', function () {
+        for (const path of ['__proto__', '__proto__.x', 'a.__proto__', 'a.__proto__.x', 'list.__proto__.x', 'b.__proto__.x']) {
+          refuses({ a: {}, list: [{}] }, path, 'no field can be called "__proto__"')
+        }
+        for (const path of ['constructor.prototype.x', 'a.constructor.prototype.x', 'list.0.constructor.prototype.x', 'toString.x']) {
+          const modified = model.modify({ a: {}, list: [{}] }, { $set: { [path]: 1 }, $inc: { [path]: 1 }, $max: { [path]: 5 } })
+          assert.strictEqual(model.getDotValue(modified, path), 5)
+        }
+        const { toString } = Object.prototype
+        for (const path of ['__proto__.toString', 'constructor.prototype.toString', 'a.__proto__.toString', 'a.constructor.prototype.toString']) {
+          deepStrictEqual(model.modify({ a: {} }, { $unset: { [path]: true } }), { a: {} })
+        }
+        assert.strictEqual(Object.prototype.toString, toString)
+        assert.isUndefined(({}).x)
+        assert.isUndefined(Object.x)
+        assert.isUndefined(toString.x)
+      })
+
+      it('Take a name which objects inherit for a field like any other', function () {
+        const expected = { $set: 1, $inc: 1, $min: 1, $max: 1, $push: [1], $addToSet: [1] }
+        for (const [modifier, value] of Object.entries(expected)) {
+          for (const name of ['constructor', 'toString', 'hasOwnProperty']) {
+            deepStrictEqual(Object.entries(model.modify({}, { [modifier]: { [name]: 1 } })), [[name, value]])
+            deepStrictEqual(Object.entries(model.modify({}, { [modifier]: { [`${name}.name`]: 1 } })), [[name, { name: value }]])
+          }
+        }
+        for (const modifier of ['$pull', '$pop']) assert.throws(() => model.modify({}, { [modifier]: { constructor: 1 } }), /non-array values/)
+        deepStrictEqual(Object.entries(model.modify(JSON.parse('{"constructor":{"name":"x"}}'), { $unset: { 'constructor.name': true } })), [['constructor', {}]])
+      })
+
+      it('Which are not there do nothing with $unset', function () {
+        const obj = { date: new Date(5), text: 'text', n: 5, nothing: null, list: [1, { a: 1 }], o: {} }
+        for (const path of ['date.getTime', 'date.a.b', 'text.0', 'text.length', 'n.a', 'nothing.a', 'nothing.a.b', 'list.length', 'list.foo', 'list.-1', 'list.5', 'list.0.a', 'list.5.a', 'o.a.b', 'x.y']) {
+          deepStrictEqual(model.modify(obj, { $unset: { [path]: true } }), obj)
+        }
+        deepStrictEqual(model.modify(obj, { $unset: { 'list.1.a': true } }).list, [1, {}])
+      })
+    }) // End of 'Paths'
+
     describe('$set modifier', function () {
       it('Can change already set fields without modfifying the underlying object', function () {
         const obj = { some: 'thing', yup: 'yes', nay: 'noes' }
@@ -431,9 +571,9 @@ describe('Model', function () {
       it('Doesn\'t replace a falsy field by an object when recursively following dot notation', function () {
         const obj = { nested: false }
         const updateQuery = { $set: { 'nested.now': 'it is' } }
-        const modified = model.modify(obj, updateQuery)
 
-        assert.deepStrictEqual(modified, { nested: false }) // Object not modified as the nested field doesn't exist
+        assert.throws(() => model.modify(obj, updateQuery), /"nested" holds a boolean/)
+        assert.deepStrictEqual(obj, { nested: false })
       })
     }) // End of '$set modifier'
 
@@ -678,6 +818,18 @@ describe('Model', function () {
         (function () {
           modified = model.modify(obj, { $addToSet: { arr: { $each: ['world'], unauthorized: true } } })
         }).should.throw()
+      })
+
+      it('For a document which will be saved, compares with the value as it will be then', function () {
+        const pairs = [[Infinity, null], [undefined, null], [{ a: 1, b: undefined }, { a: 1 }], [[-Infinity], [null]], [{ $$date: 5 }, new Date(5)]]
+        for (const [value, saved] of pairs) {
+          for (const arr of [[], [saved]]) {
+            assert.deepStrictEqual(model.modify({ arr }, { $addToSet: { arr: value } }, true), { arr: [saved] })
+            assert.deepStrictEqual(model.modify({ arr }, { $addToSet: { arr: { $each: [value, saved] } } }, true), { arr: [saved] })
+          }
+          assert.deepStrictEqual(model.modify({ n: { arr: [saved] } }, { $addToSet: { 'n.arr': value } }, true), { n: { arr: [saved] } })
+          assert.lengthOf(model.modify({ arr: [saved] }, { $addToSet: { arr: value } }).arr, 2)
+        }
       })
     }) // End of '$addToSet modifier'
 

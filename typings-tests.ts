@@ -392,11 +392,14 @@ db.removeIndex('somefield', (err: Error | null) => {
 })
 
 db.on('warning', warning => {
-  warning.type // $ExpectType "unhandled-error" | "index-dropped"
+  warning.type // $ExpectType "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged" | "changed-elsewhere"
   warning.message // $ExpectType string
   warning.filename // $ExpectType string | null
   warning.operation // $ExpectType string | undefined
   warning.indexName // $ExpectType string | undefined
+  warning.count // $ExpectType number | undefined
+  warning.lines // $ExpectType number[] | undefined
+  warning.copy // $ExpectType string | null | undefined
   // @ts-expect-error
   warning.notExistingKey // should fail
 })
@@ -496,6 +499,22 @@ async function testResults () {
   is<typeof insertedOne, Document<{ a: number }>>(true)
   const insertedAny = await db.insertAsync(JSON.parse('{}'))
   is<typeof insertedAny, any>(true)
+
+  // Errors have a type
+  db2.insert(doc, err => { is<typeof err, Datastore.DatastoreError | null>(true) })
+  db2.compactDatafile(err => { if (err?.errorType === 'datafileChanged') db2.loadDatabase() })
+  db2.ensureIndex({ fieldName: 'n' }, err => { if (err?.errorType === 'uniqueViolated') console.log(err.key) })
+  db2.find({}).exec(err => { is<string | undefined, NonNullable<typeof err>['errorType']>(true) })
+  new Datastore({ onload: err => { is<typeof err, Datastore.DatastoreError | null>(true) } })
+  // As before, they can be any `Error`
+  const onError = (err: Error | null) => {}
+  db2.compactDatafile(onError)
+  db2.insert(doc, onError)
+  db2.find({}, onError)
+  db2.find({}).exec(onError)
+  db2.update({}, {}, {}, onError)
+  new Datastore({ onload: onError })
+  db2.remove({}, (err: NodeJS.ErrnoException | null, n: number) => {})
 
   db2.persistence.compactDatafile(err => {})
   // @ts-expect-error

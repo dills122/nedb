@@ -1,10 +1,12 @@
 /* eslint-env mocha */
 const { rejects } = require('assert')
 const fs = require('fs/promises')
+const path = require('path')
 const vm = require('vm')
+const zlib = require('zlib')
 const { assert } = require('chai')
 const { callbackify, promisify } = require('util')
-const { constants: fsConstants } = require('fs')
+const { constants: fsConstants, readdirSync, rmSync } = require('fs')
 const storage = require('../lib/storage')
 const { callBack, deprecate } = require('../lib/utils')
 
@@ -43,8 +45,19 @@ const exists = path => fs.access(path, fsConstants.FS_OK).then(() => true, () =>
 // eslint-disable-next-line n/no-callback-literal
 const existsCallback = (path, callback) => fs.access(path, fsConstants.FS_OK).then(() => callback(true), () => callback(false))
 
+// Gives the same whole numbers below `limit` for the same seed (mulberry32)
+const createRandom = seed => limit => {
+  seed = (seed + 0x6D2B79F5) | 0
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+  return ((t ^ (t >>> 14)) >>> 0) % limit
+}
+
 // The message has to be equal to a string, or match a regular expression
 const assertRejects = (promise, message) => rejects(promise, typeof message === 'string' ? { message } : message)
+
+// For tests in which a datastore warns. They would be printed otherwise, and one which shouldn't come wouldn't be noticed among them
+const expectWarnings = (db, type = 'changed-elsewhere') => db.on('warning', warning => assert.equal(warning.type, type))
 
 // Have the datastore use another storage module, like the browser and react-native fields of package.json do. Returns a
 // function which undoes that
@@ -59,8 +72,43 @@ const replaceStorage = replacement => {
   return () => use(original)
 }
 
+// The contents of a datafile without its check lines, after making sure that each of them fits the lines after it. `read` undoes
+// the hook. With `allListed`, a line which no check line lists is refused, too
+const withoutCheckLines = (contents, read = line => line, { allListed = false } = {}) => {
+  let checksums = [] // Of the lines which have to come next
+  const otherLines = contents.split('\n').filter(line => {
+    const [, list] = /^\{"\$\$(?:batch|block)":(\[.*\])\}$/.exec(read(line)) ?? []
+    if (list) {
+      assert.lengthOf(checksums, 0, 'lines are missing before this check line')
+      checksums = JSON.parse(list)
+      assert.isNotEmpty(checksums)
+      return false
+    }
+    if (checksums.length > 0) assert.equal(zlib.crc32(line).toString(16).padStart(8, '0'), checksums.shift(), line)
+    else if (allListed) assert.equal(line, '', 'no check line lists this line')
+    return true
+  })
+  assert.lengthOf(checksums, 0, 'lines are missing at the end')
+  return otherLines.join('\n')
+}
+
+// The copies which NeDB has made of a damaged datafile, in the order in which it made them
+const findCopies = filename => {
+  const folder = path.dirname(filename)
+  return readdirSync(folder).filter(name => name.startsWith(`${path.basename(filename)}.damaged-`)).sort().map(name => `${folder}/${name}`)
+}
+
+const removeCopies = filename => {
+  for (const copy of findCopies(filename)) rmSync(copy)
+}
+
 module.exports.assertRejects = assertRejects
+module.exports.createRandom = createRandom
+module.exports.expectWarnings = expectWarnings
+module.exports.findCopies = findCopies
+module.exports.removeCopies = removeCopies
 module.exports.replaceStorage = replaceStorage
+module.exports.withoutCheckLines = withoutCheckLines
 module.exports.whilst = whilst
 module.exports.apply = apply
 module.exports.waterfall = waterfall

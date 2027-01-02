@@ -1,6 +1,6 @@
 # Re-fork from seald and strengthen loss protection
 
-Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). 3.0.0 is built. 3.1.0 and 3.2.0 aren't.
+Status: approved by Dylan on 2027-01-01, except how often saves are pushed to disk by default, which stays open (see [Still open](#still-open-the-default-for-flush)). 3.0.0 is built and merged. Dylan approved three changes to 3.1.0 on the same day, after it was tried against the finished 3.0.0: [files are only rewritten if needed](#when-loading-rewrites-the-file), [a datastore deleted in a browser stays deleted](#noticing-other-programs), and [memory holds what the file will hold](#memory-holds-what-the-file-will-hold). 3.1.0 is built, 3.2.0 isn't.
 
 ## What and why
 
@@ -24,7 +24,7 @@ The work is three releases, each useful by itself:
 |---|---|---|
 | Add check lines to the datafile (3.1.0)? | **Agreed** | AGENTS.md requires your explicit agreement. 2.0.0, 2.1.0 and seald 4.1.2 all opened test files containing them, with and without encryption hooks. Without them, a cut-short batch can't be told apart from a complete one. |
 | How often are saves pushed to disk by default (3.2.0)? | **Open** | Every second was proposed. Dylan wants it looked into further, during or after the other work, and to be free to change direction. Until then the default stays as it is today. |
-| How does their history get into `master`? | **Agreed: a real merge commit** | It keeps every seald author on their own lines. `master` only accepts squash merges and signed commits, and their 271 commits include unsigned ones, so **Dylan has to relax both rules for this one merge, then restore them**. |
+| How does their history get into `master`? | **Agreed: a real merge commit** | It keeps every seald author on their own lines. `master` only accepts squash merges and signed commits, and their 271 commits include unsigned ones, so **Dylan has to relax both rules for this one merge, then restore them**. 3.0.0 went in as a squash, so a second pull request brings the history back. |
 
 ## Goals
 
@@ -188,6 +188,12 @@ The second and fourth rows come from tests. Seald's version refused to open a fi
 
 `ensureIndex` and `removeIndex` do all their work in their own turn, as they already do after `dropDatabase`. Then most of `_savedIndexes`, `_unsavedIndexes`, `_laterIndexChanges`, `waitingDrops` and `_droppedIndexes` can go. After that, the part of `_parseAsync` which merges index lines gets a function of its own.
 
+### Memory holds what the file will hold
+
+JSON saves `NaN`, `Infinity` and invalid dates as `null`, `undefined` in a list as `null`, and leaves out a field with `undefined`. Until the next load, memory holds the original value. So a unique index accepts `Infinity` next to `null`, or `{ p: undefined }` next to `{}`, and refuses both on the next load: the file can't be opened anymore. 2.1.0 and seald 4.1.2 have the same problem.
+
+From 3.1.0, an insert or update changes these values the way saving does, before they reach the indexes. Datastores that are only in memory keep them, since nothing is saved.
+
 ### Check lines
 
 Each save writes one extra line before its documents, listing a checksum for each line that follows:
@@ -221,13 +227,24 @@ An unfinished save is the last `$$batch` in the file, when its first lines are i
 
 `corruptAlertThreshold` keeps its meaning and counts unreadable lines only. An unfinished last save never counts. At `0`, a checksum mismatch also refuses to open.
 
+### When loading rewrites the file
+
+Today every load does, even if nothing changes. From 3.1.0, a load leaves the file alone if a rewrite would write the same again: only `$$block` lines and intact lines they list, one per document and index, and no index to add or remove. Loading 200,000 documents took 807 ms that way, instead of 923 ms today. It also means that a second program which only opens such a file doesn't look like a change to the first.
+
+Two kinds of apps rely on the rewrite, so for them every load still does it:
+
+- **With serialization hooks.** An app which turns on encryption, or changes its key, expects the file to be written anew.
+- **With an explicit `fileMode`.** The rewrite is what applies it to an existing file.
+
+`compaction.done` is sent in both cases, since the file is compact.
+
 ### Never erase the evidence
 
 Today, loading drops unreadable lines and immediately rewrites the file without them. From 3.1.0, if anything was `damaged` or an unfinished save was left out:
 
-1. Copy the original to `<datafile>.damaged-<date and time>`, with the same permissions, and flush it.
+1. Copy the original to `<datafile>.damaged-<date and time>`, with the same permissions, and flush it. With an explicit `fileMode`, the copy only gets the permissions which both have, so that `0o600` also covers it. Until it is complete, its name ends with `~`.
 2. Only then rewrite the datafile.
-3. If the copy fails, the datastore opens and can be searched, but the datafile stays untouched. Each save first tries steps 1 and 2 again, and returns an error if they fail.
+3. If one of both fails, the datastore opens and can be searched, but the datafile stays untouched, and a copy made in step 1 is removed again. Each save first tries steps 1 and 2 again, and returns an error if they fail.
 
 An unfinished save gets a copy as well, because someone deleting the last lines by hand looks exactly the same. In the browser, the copy is another entry in the same storage.
 
@@ -238,8 +255,13 @@ After each load and write, remember the size of the datafile, and its identity (
 - **Before a save:** if the file isn't as we left it, still append, since that erases nothing, and warn once with `changed-elsewhere`. Start with a `\n` if the file doesn't end with one.
 - **Before a compaction:** if it isn't as we left it, don't rewrite. The callback gets an error with `errorType: 'datafileChanged'`. Automatic compaction warns instead.
 - **Until when:** the file counts as changed until `loadDatabase` succeeds. Our own later saves must not reset this. Until then the file keeps growing, which is the price of not erasing anything.
-- **If the file is gone or empty:** nobody's changes can be overwritten, and memory holds the only full copy. Warn, and rewrite the file from memory at the next save. Today, the file would contain only the new save.
-- **While loading:** check again just before rewriting. If the file changed, read it again. After several attempts, the load fails with `datafileChanged`, since another program is writing all the time.
+- **If the file is gone or empty, in Node:** nobody's changes can be overwritten, and memory holds the only full copy. Warn, and rewrite the file from memory at the next save. Today, the file would contain only the new save.
+- **If it is gone in a browser or React Native:** it stays gone. There, only `dropDatabase` or clearing the storage removes it, for example at logout, and another open tab must not bring it back. It counts as changed: the next save is written, with a warning, and compactions are refused. Today, the next compaction brings everything back. An empty item isn't gone: it is what a compaction leaves once another tab has removed all documents.
+- **Several browser tabs** on one datastore are supported, and take turns with Web Locks. What another tab has added is normal there, so a save doesn't warn about it. Only compactions are refused, which the README so far asks people to avoid by themselves. This also happens once another tab has only loaded the datastore, since its load compacts the datafile. That is safe, and the README and the messages say it.
+- **Same size, but another inode:** some file systems and sync programs do that without changing anything. So compare a checksum of the contents before calling it a change. Browsers have no inode, so they do this before each compaction.
+- **Several rewrites at once:** all programs write to `<datafile>~`. So a rewrite only writes a file which it has created itself. It then renames the file to a name of its own, such as `<datafile>~k3Xd81Qz~`, with at most 80 characters of the datafile's name, looks at it and at the datafile, and only then replaces the datafile. Otherwise an unfinished file of another program could become the datafile. A crash in between leaves this file. The README says that it can be deleted, and that it contains documents.
+- **On Windows,** a file can't be replaced while something has it open, as virus scanners do for a moment. So a rename is tried again for about a second, and the datafile is checked again before each try.
+- **While loading:** check again just before rewriting. If the file changed, read it again. After the third time, the load succeeds without rewriting it. It has read a complete state, as if the other save had come right after it, and the file counts as changed, with the warning `changed-elsewhere`. If it had to be rewritten, because of damage or an index, saves fail until the next load. At first, such a load failed with `datafileChanged`. But then a large file couldn't be opened at all while another program saved all the time, and moving the file away didn't help, since nothing was in memory.
 
 The error must explain the choice: `loadDatabase` continues with what is in the file, and moving the file away makes the next save write what is in memory.
 
@@ -253,7 +275,7 @@ The check for other programs still applies to this rewrite. Our own partial writ
 
 ### Compacting large files
 
-Write the rewrite in pieces and wait for the disk to keep up. Their version hands every line to Node at once, so the whole file sits in memory.
+Write the rewrite in pieces and wait for the disk to keep up. Their version hands every line to Node at once, so the whole file sits in memory. Pieces of 1,000 lines are also faster: 21 ms instead of 59 ms for 200,000 lines.
 
 ---
 

@@ -220,8 +220,9 @@ describe('Executor', function () {
       const watch = write => async (...args) => {
         running += 1
         if (running > 1) overlaps += 1
-        await write(...args)
+        const result = await write(...args)
         running -= 1
+        return result
       }
       storage.appendFileAsync = watch(appendFileAsync)
       storage.crashSafeWriteFileLinesAsync = watch(crashSafeWriteFileLinesAsync)

@@ -1,9 +1,9 @@
 /*!
- * Includes sorted-btree:
+ * Includes tree-of-bee:
  *
  * MIT License
  *
- * Copyright (c) 2018 David Piepgrass
+ * Copyright (c) 2027 Dylan Steele
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -22,6 +22,9 @@
  * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
+ *
+ * compare.js comes from NeDB, which has the same license and its own copyright
+ * notice. You find that notice in the file itself.
  *
  * Includes events:
  *
@@ -139,7 +142,70 @@ const byteArrayToBase64 = uint8 => {
  */
 const uid = len => byteArrayToBase64(randomBytes(Math.ceil(Math.max(8, len * 2)))).replace(/[+/]/g, '').slice(0, len)
 
+// For each byte, what it changes in the checksum
+const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
+  let crc = byte
+  for (let i = 0; i < 8; i++) crc = crc & 1 ? 0xEDB88320 ^ (crc >>> 1) : crc >>> 1
+  return crc
+})
+
+/**
+ * Get the CRC-32 of a text, the same as `zlib.crc32` of Node.js. React Native doesn't always have a `TextEncoder`, so this makes the
+ * bytes of UTF-8 itself.
+ * @param {string} text Its bytes in UTF-8 count. Half a surrogate pair counts as U+FFFD, which is what gets written for it
+ * @param {number} [start = 0] The result for the text before this one, to go on from there
+ * @return {number}
+ * @alias module:customUtilsBrowser.crc32
+ */
+const crc32 = (text, start = 0) => {
+  let crc = ~start
+  const addByte = byte => { crc = crcTable[(crc ^ byte) & 0xFF] ^ (crc >>> 8) }
+
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i)
+    if (code >= 0xD800 && code < 0xE000) {
+      code = text.codePointAt(i)
+      if (code > 0xFFFF) i++ // It takes two places in the string
+      else code = 0xFFFD
+    }
+
+    if (code < 0x80) addByte(code)
+    else {
+      if (code < 0x800) addByte(0xC0 | (code >> 6))
+      else {
+        if (code < 0x10000) addByte(0xE0 | (code >> 12))
+        else {
+          addByte(0xF0 | (code >> 18))
+          addByte(0x80 | ((code >> 12) & 0x3F))
+        }
+        addByte(0x80 | ((code >> 6) & 0x3F))
+      }
+      addByte(0x80 | (code & 0x3F))
+    }
+  }
+  return ~crc >>> 0
+}
+
+/**
+ * Shim for {@link module:customUtilsNode.encodeLine}, lines stay text.
+ * @param {string} line
+ * @return {string}
+ * @alias module:customUtilsBrowser.encodeLine
+ */
+const encodeLine = line => line
+
+/**
+ * Put a line feed between lines.
+ * @param {string[]} lines
+ * @return {string}
+ * @alias module:customUtilsBrowser.joinLines
+ */
+const joinLines = lines => lines.join('\n')
+
 module.exports.uid = uid
+module.exports.crc32 = crc32
+module.exports.encodeLine = encodeLine
+module.exports.joinLines = joinLines
 
 
 /***/ },
@@ -158,6 +224,8 @@ module.exports.uid = uid
  */
 
 const localforage = __webpack_require__(790)
+const { crc32 } = __webpack_require__(491)
+const { createChangedError } = __webpack_require__(976)
 
 // Configure localforage to display NeDB name for now. Would be a good idea to let user use his own app name
 const store = localforage.createInstance({
@@ -242,20 +310,66 @@ const writeFileAsync = async (file, data, options) => {
 }
 
 /**
- * Append to the item at given path, under the lock of {@link module:storageBrowser.withLockAsync}.
+ * Get the size of the item at given path. Nothing tells which one it is, so there is no `id`.
+ * @param {string} filename
+ * @return {Promise<?{size: number, id: null}>} `null` if the item is missing or empty
+ * @alias module:storageBrowser.getStateAsync
+ * @async
+ */
+const getStateAsync = async filename => {
+  const { length } = await readFileAsync(filename)
+  return length > 0 ? { size: length, id: null } : null
+}
+
+/**
+ * Tell whether the item at given path is as it was left.
+ * @param {string} filename
+ * @param {{size: number, crc: number}} expected
+ * @return {Promise<boolean>}
+ * @alias module:storageBrowser.isUnchangedAsync
+ * @async
+ */
+const isUnchangedAsync = async (filename, { size, crc }) => {
+  const contents = await readFileAsync(filename)
+  return contents.length === size && crc32(contents) === crc
+}
+
+/**
+ * Append to the item at given path, under the lock of {@link module:storageBrowser.withLockAsync}. Unlike in Node.js, it is also
+ * written if the rest is gone. If the item has another size than expected, the data start a new line.
  * @function
  * @param {string} filename
  * @param {string} toAppend
- * @param {object} [options]
- * @return {Promise<void>}
+ * @param {object} [options] Only `expected` matters in browser setup
+ * @param {{size: number, crc: number}} [options.expected] How the item was left
+ * @return {Promise<{size: number, id: null, crc: number, isChanged: boolean, isGone: boolean}>} See {@link module:storage.appendFileAsync}
  * @alias module:storageBrowser.appendFileAsync
  * @async
  */
-const appendFileAsync = (filename, toAppend, options) => withLockAsync(filename, async () => {
-  // Options do not matter in browser setup
+const appendFileAsync = (filename, toAppend, { expected } = {}) => withLockAsync(filename, async () => {
   const contents = await readFileAsync(filename)
-  await writeFileAsync(filename, contents + toAppend)
+  const isChanged = expected !== undefined && contents.length !== expected.size
+  const isGone = isChanged && contents === '' && !await existsAsync(filename) // It is also empty without any documents
+  const startsLine = isChanged && contents !== '' && !contents.endsWith('\n') && !toAppend.startsWith('\n')
+  const end = startsLine ? '\n' + toAppend : toAppend
+  await writeFileAsync(filename, contents + end)
+  return { size: contents.length + end.length, id: null, crc: crc32(end, expected?.crc), isChanged, isGone }
 })
+
+/**
+ * Copies the item at one path to another one.
+ * @param {string} from
+ * @param {string} to Fails if it exists
+ * @param {number} [mode]
+ * @return {Promise<void>}
+ * @alias module:storageBrowser.copyFileAsync
+ * @async
+ */
+const copyFileAsync = async (from, to, mode) => {
+  // The mode does not matter in browser setup
+  if (await existsAsync(to)) throw new Error(`${to} exists already`)
+  await writeFileAsync(to, await readFileAsync(from))
+}
 
 /**
  * Read data at given path.
@@ -316,20 +430,35 @@ const ensureDatafileIntegrityAsync = (filename) => Promise.resolve()
 /**
  * Fully write or rewrite the datafile, immune to crashes during the write operation (data will not be lost)
  * * @param {string} filename
- * @param {string[]} lines
- * @return {Promise<void>}
+ * @param {Iterable<string>|AsyncIterable<string>} lines A line feed is added to each item, which can be several lines. If it
+ * throws, the datafile stays as it was
+ * @param {object} [modes]
+ * @param {function(): Promise<boolean>} [isOursAsync] See {@link module:storage.crashSafeWriteFileLinesAsync}
+ * @return {Promise<{size: number, id: null, crc: number}>}
  * @alias module:storageBrowser.crashSafeWriteFileLinesAsync
  */
-const crashSafeWriteFileLinesAsync = async (filename, lines) => {
-  await writeFileAsync(filename, [...lines, ''].join('\n')) // With a final new line
+const crashSafeWriteFileLinesAsync = async (filename, lines, modes, isOursAsync = async () => true) => {
+  // The modes do not matter in browser setup
+  let contents = ''
+  for await (const line of lines) contents += line + '\n'
+  // Once is enough, since nothing is written before. Each time, all of the item is read
+  if (!await isOursAsync()) throw createChangedError(filename)
+  await writeFileAsync(filename, contents)
+  return { size: contents.length, id: null, crc: crc32(contents) }
 }
 
 // Interface
 module.exports.existsAsync = existsAsync
 
+module.exports.getStateAsync = getStateAsync
+
+module.exports.isUnchangedAsync = isUnchangedAsync
+
 module.exports.renameAsync = renameAsync
 
 module.exports.writeFileAsync = writeFileAsync
+
+module.exports.copyFileAsync = copyFileAsync
 
 module.exports.crashSafeWriteFileLinesAsync = crashSafeWriteFileLinesAsync
 
@@ -346,6 +475,274 @@ module.exports.mkdirAsync = mkdirAsync
 module.exports.ensureDatafileIntegrityAsync = ensureDatafileIntegrityAsync
 
 module.exports.ensureParentDirectoryExistsAsync = ensureParentDirectoryExistsAsync
+
+
+/***/ },
+
+/***/ 500
+(module, __unused_webpack_exports, __webpack_require__) {
+
+var __webpack_unused_export__;
+/**
+ * Lines with the checksums of the lines after them. They show whether a save was written completely, and whether a line was
+ * changed later. This only works with text and values: reading, writing and serialization hooks are the task of the caller.
+ * @module checks
+ * @private
+ */
+const { crc32 } = __webpack_require__(491)
+
+/**
+ * Get the checksum of a line as it is in the datafile, without its line feed.
+ * @param {string|Buffer} line
+ * @return {string} 8 hex digits
+ * @alias module:checks.getChecksum
+ */
+const getChecksum = line => crc32(line).toString(16).padStart(8, '0')
+
+/**
+ * Make the line to write before some other lines. Documents can't look like it, since their field names can't start with `$`.
+ * @param {string} kind `$$batch` for the lines of one save, or `$$block` for a part of a rewritten datafile
+ * @param {Array<string|Buffer>} lines As they are written, so after the serialization hook. The check line itself still has to go
+ * through it
+ * @return {string}
+ * @alias module:checks.getCheckLine
+ */
+const getCheckLine = (kind, lines) => JSON.stringify({ [kind]: lines.map(getChecksum) })
+
+// The check line of a save with one line. Without compaction, there can be as many as documents, and JSON.parse takes longer for them
+const SINGLE_SAVE = /^\{"\$\$batch":\["([0-9a-f]{8})"\]\}$/
+
+/**
+ * Parse a line if it is a check line. `model.deserialize` could do it as well, but it looks at each checksum, which takes four times
+ * as long.
+ * @param {string} serialized After the deserialization hook
+ * @return {?object} `null` if it is another line
+ * @throws {SyntaxError} If it starts like a check line, but is damaged
+ * @alias module:checks.parseCheckLine
+ */
+const parseCheckLine = serialized => {
+  if (!serialized.startsWith('{"$$b')) return null
+  const checksum = SINGLE_SAVE.exec(serialized)?.[1]
+  return checksum ? { $$batch: [checksum] } : JSON.parse(serialized)
+}
+
+/**
+ * What the check lines of a datafile say about its other lines.
+ * @typedef checkReport
+ * @property {boolean} isSaveUnfinished Whether the last save wasn't written completely, so that it was left out. Without a check line,
+ * that is only its last line
+ * @property {number} damaged How many lines were changed, can't be read or are missing
+ * @property {number[]} damagedLines Where that is, the first ten line numbers. Missing lines have the one of their check line, only once.
+ * If lines were also added, there can be more than were damaged, since nothing tells which ones were changed
+ * @property {boolean} isPlain Whether the file has nothing but `$$block` lines and the lines they list, exactly as they were written
+ * @private
+ */
+
+// Enough to find out what has happened
+const MAX_DAMAGED_LINES = 10
+
+/**
+ * Compares the lines of a datafile with its check lines, and passes on those which count.
+ *
+ * A check line lists lines which come before the next check line. They are found in any order, so that a line which was removed by
+ * hand doesn't make the ones after it look damaged. Lines which aren't listed count as well: an older version or a person added them.
+ *
+ * The last save is left out if it was cut short. That is the case if its first lines are as they were written, and after them, there
+ * is at most the beginning of a line, or zero bytes. Anything else is damage, and then every line which can be read counts. A file can
+ * have both.
+ */
+class CheckReader {
+  /**
+   * @param {function(*)} apply Called with the value of each line which counts, in the order of the file, and with `null` for one which
+   * can't be read. Not called for check lines, for lines of an unfinished save, and for a last line which was cut off
+   * @param {boolean} [hasHooks = false] Whether serialization hooks have read the lines. They can also read some lines which were cut
+   * off, such as Base64 without the `=` at its end
+   */
+  constructor (apply, hasHooks = false) {
+    this._apply = apply
+    this._hasHooks = hasHooks
+    this._report = { isSaveUnfinished: false, damaged: 0, damagedLines: [], isPlain: true }
+    this._start([], false, 0)
+  }
+
+  /**
+   * Go on with the lines after a check line.
+   * @param {string[]} checksums
+   * @param {boolean} isSave Whether it is a `$$batch` line
+   * @param {number} lineNumber
+   * @private
+   */
+  _start (checksums, isSave, lineNumber) {
+    this._checksums = checksums.map(checksum => parseInt(checksum, 16)) // Faster than making text of the checksum of each line
+    this._isSave = isSave
+    this._lineNumber = lineNumber
+    this._nbMissing = checksums.length // Listed lines which weren't found yet
+    this._missing = null // How many of them have each checksum. Only needed once a line isn't the next one in the list
+    this._canBeUnfinished = isSave
+    this._held = [] // Values of a save which isn't complete yet
+    this._unreadable = [] // Line numbers, also of lines which can only be read because a hook ignores zero bytes
+    this._unlisted = [] // Line numbers of lines which can be read
+  }
+
+  /**
+   * Nothing more comes which the last check line lists.
+   * @private
+   */
+  _finish () {
+    this._applyHeld()
+    // The checksum of a line which was changed is missing, so this counts it once. It's the same for one which can't be read, but then
+    // the line can also have been added
+    const nbChanged = Math.min(this._nbMissing, this._unlisted.length)
+    const damaged = Math.max(this._nbMissing, nbChanged + this._unreadable.length)
+    if (damaged === 0) return
+
+    const lines = [...this._unreadable, ...(nbChanged > 0 ? this._unlisted : [])]
+    if (lines.length < damaged) lines.push(this._lineNumber)
+    lines.sort((a, b) => a - b)
+    const report = this._report
+    report.damaged += damaged
+    // A check line can be damaged itself, and also have the number of a line which is missing
+    report.damagedLines = [...new Set([...report.damagedLines, ...lines])].slice(0, MAX_DAMAGED_LINES)
+    report.isPlain = false
+  }
+
+  /**
+   * @private
+   */
+  _applyHeld () {
+    if (this._held.length === 0) return
+    for (const value of this._held) this._apply(value)
+    this._held = []
+  }
+
+  /**
+   * Find the checksum of a line, so that it isn't missing anymore.
+   * @param {string[]} candidates
+   * @return {number} Which of the candidates has one that was missing, or -1
+   * @private
+   */
+  _find (candidates) {
+    if (this._nbMissing === 0) return -1
+
+    if (!this._missing) {
+      const position = this._checksums.length - this._nbMissing
+      const i = candidates.findIndex(candidate => crc32(candidate) === this._checksums[position])
+      if (i !== -1) {
+        this._nbMissing -= 1
+        return i
+      }
+      this._missing = new Map()
+      for (const checksum of this._checksums.slice(position)) this._missing.set(checksum, (this._missing.get(checksum) ?? 0) + 1)
+    }
+
+    return candidates.findIndex(candidate => {
+      const checksum = crc32(candidate)
+      const count = this._missing.get(checksum) ?? 0
+      if (count === 0) return false
+      this._missing.set(checksum, count - 1)
+      this._nbMissing -= 1
+      return true
+    })
+  }
+
+  /**
+   * @param {string} line
+   * @return {boolean} Whether the last check line lists it, also if it was found already
+   */
+  isListed (line) {
+    return this._checksums.includes(crc32(line))
+  }
+
+  /**
+   * Add the next line, except for empty ones.
+   * @param {string[]} candidates The line as it is in the file, and everything else it can stand for
+   * @param {*} value What it contains, `null` if it can't be read
+   * @param {number} lineNumber
+   * @param {boolean} isUnfinished Whether it is the last one, no line feed follows it, and it can be what is left of a save
+   * @param {boolean} [hidesDamage = false] Whether it can only be read because a hook ignores zero bytes. They can have taken the
+   * place of other lines, and nothing else shows that
+   */
+  add (candidates, value, lineNumber, isUnfinished, hidesDamage = false) {
+    const isSave = Array.isArray(value?.$$batch)
+    if ((isSave || Array.isArray(value?.$$block)) && value._id === undefined) {
+      if (hidesDamage) this._unreadable.push(lineNumber)
+      this._finish()
+      this._start(isSave ? value.$$batch : value.$$block, isSave, lineNumber)
+      if (isSave || candidates.length > 1) this._report.isPlain = false
+      return
+    }
+
+    if (isUnfinished && this._isCutOff(candidates, value)) {
+      this._report.isSaveUnfinished = true
+      this._report.isPlain = false
+      return
+    }
+
+    if (value === null) {
+      this._report.isPlain = false
+      this._unreadable.push(lineNumber)
+      this._canBeUnfinished = false
+    } else {
+      const found = this._find(candidates)
+      if (found !== 0 || this._isSave) this._report.isPlain = false
+      if (found === -1 && this._nbMissing > 0) this._unlisted.push(lineNumber)
+      else if (found === -1 && hidesDamage) this._unreadable.push(lineNumber)
+      if (this._missing) this._canBeUnfinished = false
+      if (this._canBeUnfinished && this._nbMissing > 0) {
+        this._held.push(value)
+        return
+      }
+    }
+    this._applyHeld()
+    if (value !== null || !isUnfinished) this._apply(value)
+  }
+
+  /**
+   * @param {string[]} candidates Of a last line without a line feed
+   * @param {*} value
+   * @return {boolean} Whether it is the end of an unfinished save, and not damage
+   * @private
+   */
+  _isCutOff (candidates, value) {
+    // Then it is complete, and if it can't be read, that is because of the hook
+    if (candidates.some(candidate => this.isListed(candidate))) return false
+
+    if (this._canBeUnfinished && this._nbMissing > 0) return value === null || this._hasHooks
+    // If other lines already stand for all that is missing, it is the beginning of the next save
+    return value === null && this._nbMissing <= this._unlisted.length + this._unreadable.length
+  }
+
+  /**
+   * Split a last line without a line feed, if it starts with a complete one. Then zero bytes, which a power cut can leave, or something
+   * else took the place of the line feed.
+   * @param {string} line
+   * @return {string[]} The complete line and what follows it, or only the line as it is
+   */
+  splitEnd (line) {
+    let end = line.length
+    while (line[end - 1] === '\0') end -= 1
+    // A hook can also return zero bytes, so the line comes first as it is
+    const length = [line.length, end, line.length - 1].find(length => this.isListed(line.slice(0, length)))
+    return length < line.length ? [line.slice(0, length), line.slice(length)] : [line]
+  }
+
+  /**
+   * Call this after the last line.
+   * @return {checkReport}
+   */
+  end () {
+    if (this._canBeUnfinished && this._nbMissing > 0) this._report.isSaveUnfinished = true
+    else this._finish()
+    return this._report
+  }
+}
+
+// Interface
+__webpack_unused_export__ = getChecksum
+module.exports.getCheckLine = getCheckLine
+module.exports.parseCheckLine = parseCheckLine
+module.exports.MAX_DAMAGED_LINES = MAX_DAMAGED_LINES
+module.exports.CheckReader = CheckReader
 
 
 /***/ },
@@ -486,12 +883,15 @@ class Cursor {
       action = this._projection[k]
     })
 
+    // What a field contains is kept with it. To set it once more isn't always possible. And no field is called `__proto__`
+    const kept = keys.filter(k => !k.split('.').includes('__proto__') && !keys.some(other => k.startsWith(`${other}.`)))
+
     // Do the actual projection
     candidates.forEach(candidate => {
       let toPush
       if (action === 1) { // pick-type projection
         toPush = { $set: {} }
-        keys.forEach(k => {
+        kept.forEach(k => {
           toPush.$set[k] = model.getDotValue(candidate, k)
           if (toPush.$set[k] === undefined) delete toPush.$set[k]
         })
@@ -668,8 +1068,8 @@ const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, defer, toE
 
 /**
  * Compaction event. Happens when the Datastore's Persistence has been compacted.
- * It happens after loading, and when calling {@link Datastore#compactDatafileAsync}, which is called periodically if you have
- * called {@link Datastore#setAutocompactionInterval}.
+ * It happens after loading, also if the datafile was compact already, and when calling {@link Datastore#compactDatafileAsync}, which
+ * is called periodically if you have called {@link Datastore#setAutocompactionInterval}.
  *
  * @event Datastore#event:"compaction.done"
  * @type {undefined}
@@ -681,12 +1081,21 @@ const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, defer, toE
  * @event Datastore#event:"warning"
  * @type {object}
  * @property {string} type `unhandled-error` if a call without a callback failed, or if an expired document couldn't be removed.
- * `index-dropped` if loading left out an index which can't be used anymore.
+ * `index-dropped` if loading left out an index which can't be used anymore. `incomplete-save` if the end of the datafile is incomplete.
+ * Then loading left out the last save, or only its last line if an older version wrote it. `damaged` if lines of the datafile were
+ * changed, can't be read or are missing. `changed-elsewhere` if something else has changed the datafile while it was loaded here, or if it
+ * was missing or empty. In browsers and React Native, only if it was missing, or if an automatic compaction was skipped.
  * @property {string} message Never contains values of documents.
  * @property {?string} filename The datafile, `null` if the datastore is in memory only.
  * @property {string} [operation] With `unhandled-error`, the name of the function, or `expire`.
  * @property {Error} [error] With `unhandled-error`, the error. It can contain values of documents.
  * @property {string} [indexName] With `index-dropped`, the name of the index.
+ * @property {number} [count] With `damaged`, the number of lines.
+ * @property {number[]} [lines] With `damaged`, the first ten line numbers, as they were before loading. A missing line has the one of
+ * the line with its checksum. Lines which someone has added can be among them.
+ * @property {?string} [copy] With `incomplete-save` and `damaged`, the name of the copy of the datafile as it was before loading. NeDB
+ * doesn't delete it. It is `null` if the datafile couldn't be copied and repaired. Then nothing in it was changed, and all saves fail
+ * until both work.
  */
 
 /**
@@ -751,23 +1160,11 @@ const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, defer, toE
 
 /**
  * The `beforeDeserialization` and `afterSerialization` callbacks are hooks which are executed respectively before
- * parsing each document and after stringifying them. They can be used for example to encrypt the Datastore.
+ * parsing each line of the datafile and before writing it. They can be used for example to encrypt the Datastore.
  * The `beforeDeserialization` should revert what `afterSerialization` has done.
  * @callback serializationHook
  * @param {string} x
  * @return {string|Promise<string>}
- */
-
-/**
- * A change of an index, which was made in memory and has to wait for its turn to be saved.
- * @typedef indexChange
- * @property {?Index} index The index which was created, or given an expiry. `null` if it was removed
- * @property {rawIndex} [options] The options of that index
- * @property {boolean} [replaces] Whether it was created while the removal of an older index still waited to be saved
- * @property {number} turns How many calls still wait for their turn to save it
- * @property {?Error} error Why it couldn't be saved
- * @property {?indexChange} next The change of the same index that was made after it
- * @private
  */
 
 /**
@@ -780,9 +1177,27 @@ const { isDate, pick, filterIndexNames, getIndexName, uniq, callBack, defer, toE
 const hasField = (docs, field) => docs.some(doc => [model.getDotValue(doc, field)].flat(Infinity).some(value => value !== undefined))
 
 /**
+ * Get the expiry of an index which was read from the datafile. JSON turns Infinity into null, which would expire everything at once.
+ * And an index over several fields never expired anything, in the versions which accepted that.
+ * @param {string} indexName
+ * @param {rawIndex} options
+ * @return {number|undefined}
+ * @private
+ */
+const getSavedExpiry = (indexName, { expireAfterSeconds }) => indexName.includes(',') ? undefined : expireAfterSeconds ?? undefined
+
+/**
  * @external EventEmitter
  * @see http://nodejs.org/api/events.html
  */
+
+/**
+ * Make an object with names of indexes as keys. It inherits nothing, so that a field can be called `constructor`, for example
+ * @param {Object} [entries] What it holds at first
+ * @return {Object}
+ * @private
+ */
+const byIndexName = entries => Object.assign(Object.create(null), entries)
 
 /**
  * @class
@@ -829,7 +1244,7 @@ class Datastore extends EventEmitter {
    * @param {serializationHook} [options.afterSerialization] Hook you can use to transform data after it was serialized and
    * before it is written to disk. Can be used for example to encrypt data before writing database to disk. This
    * function takes a string as parameter (one line of an NeDB data file) and outputs the transformed string, which
-   * must not contain a `\n` character: a save or compaction which meets one fails, without writing anything.
+   * must not contain a `\n` character: a save or compaction which meets one fails, and the datafile stays as it was.
    * @param {serializationHook} [options.beforeDeserialization] Inverse of `afterSerialization`. Make sure to include both and
    * not just one, or you risk data loss. For the same reason, make sure both functions are inverses of one another. Some
    * failsafe mechanisms are in place to prevent data loss if you misuse the serialization hooks: NeDB checks that never
@@ -837,9 +1252,9 @@ class Datastore extends EventEmitter {
    * addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
    * deserialization hook corresponding to the serialization hook used before.
    * @param {number} [options.corruptAlertThreshold = 0.1] Between 0 and 1, defaults to 10%. NeDB will refuse to start
-   * if more than this percentage of the datafile is corrupt, or if none of it is from NeDB. 0 means you don't tolerate any
-   * corruption, 1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written,
-   * because of a crash, is ignored and doesn't count.
+   * if more than this percentage of the lines can't be read, or if none of them is from NeDB. A last line that was only
+   * partly written doesn't count. 0 means you don't tolerate any damage, also no lines which were changed or are missing. Only a last
+   * save that was cut short, because of a crash, is still ignored. 1 means you don't care, and empties a file which isn't a datafile.
    * @param {compareStrings} [options.compareStrings] If specified, it overrides default string comparison which is not
    * well adapted to non-US characters in particular accented letters. Native `localeCompare` will most of the time be
    * the right choice.
@@ -938,7 +1353,7 @@ class Datastore extends EventEmitter {
      * @type {Object.<string, Index>}
      * @protected
      */
-    this.indexes = {}
+    this.indexes = byIndexName()
     this.indexes._id = new Index({ fieldName: '_id', unique: true })
     /**
      * Stores the time to live (TTL) of the indexes created. The key represents the field name, the value the number of
@@ -946,28 +1361,19 @@ class Datastore extends EventEmitter {
      * @type {Object.<string, number>}
      * @protected
      */
-    this.ttlIndexes = {}
+    this.ttlIndexes = byIndexName()
     /**
-     * The indexes which are in the datafile, by name, with the expiry saved there. One that was removed stays here until its
-     * removal is saved. It is still updated, and still refuses documents: the datafile couldn't be loaded with a unique index
-     * and documents that violate it.
-     * @type {Map<string, {index: Index, expireAfterSeconds: (number|undefined)}>}
+     * The names of the indexes which were created or removed before the first load, and aren't saved yet. Loads take them from memory.
+     * @type {Set<string>}
      * @private
      */
-    this._savedIndexes = new Map()
+    this._requestedIndexes = new Set()
     /**
-     * The latest change of each index that still waits to be saved, by name. All calls of `ensureIndex` which wait for the
-     * same index share one change. One made before the database is loaded stays here until a load has saved it.
-     * @type {Map<string, indexChange>}
-     * @private
-     */
-    this._unsavedIndexes = new Map()
-    /**
-     * How many index changes wait for their turn to be made at all, since `dropDatabase` was called before them.
+     * How many index changes wait for their turn.
      * @type {number}
      * @private
      */
-    this._laterIndexChanges = 0
+    this._waitingIndexChanges = 0
     /**
      * Whether removing an expired document failed, and no document could be removed since.
      * @type {boolean}
@@ -1038,10 +1444,15 @@ class Datastore extends EventEmitter {
    * It works by rewriting the database file, and compacts it since the cache always contains only the number of
    * documents in the collection while the data file is append-only so it may grow larger.
    *
+   * If something else has changed the datafile, this would delete these changes. So it fails with an error whose `errorType` is
+   * `datafileChanged`, until {@link Datastore#loadDatabaseAsync} has read them. This can also happen if another datastore, such as the one of
+   * another browser tab, has only loaded the datafile, since that compacts it.
+   *
+   * @return {Promise<void>}
    * @async
    */
   compactDatafileAsync () {
-    return this.executor.pushAsync(() => this.persistence.persistCachedDatabaseAsync())
+    return this.executor.pushAsync(() => this.persistence.compactAsync())
   }
 
   /**
@@ -1054,7 +1465,8 @@ class Datastore extends EventEmitter {
   }
 
   /**
-   * Set automatic compaction every `interval` ms
+   * Set automatic compaction every `interval` ms. If something else has changed the datafile, it is skipped, with the warning
+   * `changed-elsewhere`, which comes once until the next load.
    * @param {Number} interval in milliseconds, with an enforced minimum of 5000 milliseconds
    */
   setAutocompactionInterval (interval) {
@@ -1065,7 +1477,10 @@ class Datastore extends EventEmitter {
     this.stopAutocompaction()
 
     this._autocompactionIntervalId = setInterval(() => {
-      this.compactDatafile()
+      this.compactDatafile(err => {
+        if (err?.errorType === 'datafileChanged') this.persistence._warnAboutChange()
+        else if (err) this._warnFailure(err, 'compactDatafile')
+      })
     }, realInterval)
   }
 
@@ -1089,7 +1504,8 @@ class Datastore extends EventEmitter {
   }
 
   /**
-   * Stops auto-compaction, finishes all queued operations, drops the database both in memory and in storage.
+   * Stops auto-compaction, finishes all queued operations, drops the database both in memory and in storage. Calls which still wait
+   * for the first load are forgotten. Copies of a damaged datafile stay in storage.
    * **WARNING**: it is not recommended re-using an instance of NeDB if its database has been dropped, it is
    * preferable to instantiate a new one.
    * @async
@@ -1111,9 +1527,16 @@ class Datastore extends EventEmitter {
   /**
    * Load the database from the datafile, and trigger the execution of buffered commands if any.
    *
-   * It can be called again to read a datafile that was changed by something else. If it can't be read, or if its documents
-   * violate a unique index, the documents and the indexes stay as they were. Then the datafile is rewritten. If only that fails,
+   * It can be called again to read a datafile that was changed by something else. Indexes which it doesn't have anymore are kept and
+   * saved again, and so are the expiries of all indexes. If it can't be read, or if its documents violate a unique index, the
+   * documents and the indexes stay as they were. Otherwise the datafile is rewritten, unless it is compact already. If only that fails,
    * they are what was read, and the error is reported.
+   *
+   * If something else changes the datafile before it is rewritten, it is read again. After the third time, this succeeds without
+   * rewriting it, with the warning `changed-elsewhere`. Then it counts as changed, see {@link Datastore#compactDatafileAsync}.
+   *
+   * If the datafile is damaged or ends with an unfinished save, it is copied before it is rewritten. If one of both fails,
+   * loading succeeds, but the datafile stays as it is, and all saves fail until both work.
    *
    * Until this has succeeded for the first time, all other calls wait, except for the ones about indexes.
    * @async
@@ -1132,135 +1555,93 @@ class Datastore extends EventEmitter {
   }
 
   /**
-   * Get every index that has to follow the changes of the documents: the ones in use, and the removed ones which are still in
-   * the datafile.
-   * @return {Index[]}
-   * @private
-   */
-  _getAllIndexes () {
-    const indexes = Object.values(this.indexes)
-    for (const [indexName, { index }] of this._savedIndexes) {
-      if (this.indexes[indexName] !== index) indexes.push(index)
-    }
-    return indexes
-  }
-
-  /**
    * Reset all currently defined indexes.
    * @param {?document|?document[]} [newData]
    * @private
    */
   _resetIndexes (newData) {
-    for (const index of this._getAllIndexes()) {
+    for (const index of Object.values(this.indexes)) {
       index.reset(newData)
     }
   }
 
   /**
-   * Remove all documents and indexes from memory, and forget what was saved or still had to be.
+   * Remove all documents and indexes from memory, and forget which indexes the app has asked for.
    * @private
    */
   _clear () {
-    this.indexes = { _id: new Index({ fieldName: '_id', unique: true }) } // it always has to be there
-    this.ttlIndexes = {}
-    this._savedIndexes = new Map()
-    this._unsavedIndexes = new Map()
+    this.indexes = byIndexName({ _id: new Index({ fieldName: '_id', unique: true }) }) // it always has to be there
+    this.ttlIndexes = byIndexName()
+    this._requestedIndexes.clear()
   }
 
   /**
-   * Put what was read from the datafile in place of all documents and indexes. Indexes which are only in memory are kept, and
-   * those whose removal still waits to be saved are left out. If both have an index, its options are the ones of the datafile,
-   * except for an expiry set in memory. But if the one in memory still waits to be saved, it is what the app asked for, and all
-   * its options win. Nothing changes if an index refuses the documents. Only one which version 4.1.2 of @seald-io/nedb accepted is
-   * left out instead, unless the datafile has it with other options.
+   * Put what was read from the datafile in place of all documents and indexes. Indexes which the datafile doesn't have are kept, and
+   * the ones which the app has created or removed before loading are taken from memory, too. So is each expiry which memory has.
+   * Nothing changes if an index refuses the documents. Only one which version 4.1.2 of @seald-io/nedb accepted is left out instead,
+   * unless the datafile has it with other options.
    * @param {{data: document[], indexes: Object.<string, rawIndex>}} contents
    * @return {Array.<{indexName: string, reason: string}>} The indexes which were left out because they can't be used anymore
    * @private
    */
-  _replaceContents ({ data, indexes: fileIndexes }) {
-    const indexes = {}
-    const ttlIndexes = {}
-    const savedIndexes = new Map()
+  _replaceContents ({ data, indexes: readIndexes }) {
+    const fileIndexes = byIndexName(readIndexes)
+    const indexes = byIndexName()
+    const ttlIndexes = byIndexName()
     const dropped = []
-    const newContents = []
-    let failure = null
 
-    const fill = options => {
-      const index = new Index(options)
-      index.insert(data)
-      return index
-    }
-    // The changes which still wait refer to the indexes in use, so these are kept, and get their new contents at the end
-    const replace = (index, filled) => {
-      if (!index) return filled
-      newContents.push([index, filled])
-      return index
-    }
-
-    for (const indexName of new Set([...Object.keys(this.indexes), ...this._unsavedIndexes.keys(), ...Object.keys(fileIndexes)])) {
-      const change = this._unsavedIndexes.get(indexName)
+    for (const indexName of new Set([...Object.keys(this.indexes), ...Object.keys(fileIndexes)])) {
+      const current = this.indexes[indexName]
       const fileOptions = fileIndexes[indexName]
-      // JSON turns Infinity into null, which would expire everything at once. And an index over several fields never expired
-      // anything, in the versions which accepted that
-      const fileExpiry = indexName.includes(',') ? undefined : fileOptions?.expireAfterSeconds ?? undefined
+      const usesMemory = indexName === '_id' || this._requestedIndexes.has(indexName) || !fileOptions
+      const options = usesMemory ? current : fileOptions
+      if (!options) continue
 
-      const isRemoved = change?.index === null || change?.replaces // It can have been created again since
-      const isOnOneField = fileOptions && indexName.includes(',') && hasField(data, indexName)
-
-      // If a first load left out an index and then failed, the next one tries again
-      const isLeftOut = !this.persistence.isLoaded && !this.indexes[indexName] && change?.index
-      const current = isLeftOut ? change.index : this.indexes[indexName]
-      const currentExpiry = isLeftOut ? change.options.expireAfterSeconds : this.ttlIndexes[indexName]
-
-      // Not if a failed write has already taken the index out of memory
-      const isWaiting = current && change?.index === current
-      const usesFile = fileOptions && !isWaiting && !isRemoved && !isOnOneField
-
-      if (usesFile || current) {
-        const options = usesFile ? fileOptions : current
-        try {
-          indexes[indexName] = replace(current, fill(options))
-          const expireAfterSeconds = currentExpiry ?? (usesFile ? fileExpiry : undefined)
-          if (expireAfterSeconds !== undefined) ttlIndexes[indexName] = expireAfterSeconds
-        } catch (err) {
-          if (change) change.error = err // If it was saved now, the datafile couldn't be loaded anymore
-          // Only if the datafile can't be opened with its own index either, or has none. Otherwise, it would lose that one
-          const canBeLeftOut = !fileOptions || (fileOptions.unique && fileOptions.sparse)
-          if (canBeLeftOut && new Index(options).wasValidInSeald(data)) {
-            dropped.push({ indexName, reason: 'several documents have the same date, the same object or no value there, which version 4.1.2 of @seald-io/nedb allowed in a unique sparse index' })
-          } else failure = failure || err
-        }
-      } else if (isOnOneField && !isRemoved) {
+      const isCompound = indexName.includes(',')
+      if (isCompound && !current && hasField(data, indexName)) {
         dropped.push({ indexName, reason: 'a document has a field with this name, and a field name with a comma now stands for several fields' })
+        continue
       }
 
-      if (!fileOptions) continue
-      // Usually, the app asks for the index which the datafile has. Filling a second one would take as long again
-      const isSame = isWaiting && fileExpiry === ttlIndexes[indexName] && ['unique', 'sparse'].every(option => !fileOptions[option] === !current[option])
-      let index = usesFile || isSame ? indexes[indexName] : undefined
-      if (!index) {
-        // It isn't used, but stays in the datafile until its removal or a rewrite is saved
-        try {
-          index = fill(fileOptions)
-        } catch (err) {
-          index = fill({ ...fileOptions, unique: false })
-        }
-        const saved = this._savedIndexes.get(indexName)?.index
-        if (saved !== current) index = replace(saved, index)
+      const index = new Index(options)
+      try {
+        index.insert(data)
+      } catch (err) {
+        // Only if the datafile can't be opened with its own index either, or has none. Otherwise, it would lose that one
+        const canBeLeftOut = !fileOptions || (fileOptions.unique && fileOptions.sparse)
+        if (!canBeLeftOut || !index.wasValidInSeald(data)) throw err
+        dropped.push({ indexName, reason: 'several documents have the same date, the same object or no value there, which version 4.1.2 of @seald-io/nedb allowed in a unique sparse index' })
+        continue
       }
-      savedIndexes.set(indexName, { index, expireAfterSeconds: fileExpiry })
-    }
-    if (failure) throw failure
+      indexes[indexName] = index
 
-    for (const [index, filled] of newContents) Object.assign(index, filled)
-    Object.assign(this, { indexes, ttlIndexes, _savedIndexes: savedIndexes })
-
-    for (const [indexName, change] of this._unsavedIndexes) {
-      // If a failed write has already taken the index out of memory, the change has to keep its error
-      if (!change.index || change.index !== indexes[indexName]) continue
-      change.error = null
+      // @seald-io/nedb leaves out the expiry when it rewrites the datafile. So the one in memory wins
+      const expireAfterSeconds = this.ttlIndexes[indexName] ?? (usesMemory ? undefined : getSavedExpiry(indexName, fileOptions))
+      if (expireAfterSeconds !== undefined) ttlIndexes[indexName] = expireAfterSeconds
     }
+
+    Object.assign(this, { indexes, ttlIndexes })
     return dropped
+  }
+
+  /**
+   * Compare the indexes with the ones which were read from the datafile. Options which were left out there are off.
+   * @param {Object.<string, rawIndex>} readIndexes
+   * @return {Set<string>} The names of those which aren't the same, or which only one of them has
+   * @private
+   */
+  _findUnsavedIndexes (readIndexes) {
+    const fileIndexes = byIndexName(readIndexes)
+    const names = new Set([...Object.keys(this.indexes), ...Object.keys(fileIndexes)])
+    names.delete('_id') // That one is never saved
+    for (const indexName of names) {
+      const index = this.indexes[indexName]
+      const saved = fileIndexes[indexName]
+      const isSaved = index && saved && !saved.wasList && index.unique === (saved.unique || false) && index.sparse === (saved.sparse || false) &&
+        this.ttlIndexes[indexName] === getSavedExpiry(indexName, saved)
+      if (isSaved) names.delete(indexName)
+    }
+    return names
   }
 
   /**
@@ -1277,120 +1658,41 @@ class Datastore extends EventEmitter {
   }
 
   /**
-   * Change an index in memory right away, and save that when its turn comes, unless the datafile already holds what the call
-   * asked for, or nothing is loaded: what it holds isn't known then, and the next load saves the change. If saving fails, the
-   * index in memory becomes what the datafile holds again, unless there is a later change of the same index, whose turn is still
-   * to come.
+   * Change an index and save that, when it is the turn of this call. If it can't be saved, the previous index is back.
    *
-   * While `dropDatabase` waits for its turn, memory still holds what it will remove. So the change is made in its turn too then,
-   * and so are the ones after it, to keep the order of the calls.
+   * Before a load has read the datafile, nothing can be saved. Then the index is changed in memory right away, and the load saves
+   * it. But if `dropDatabase` or another index change waits for its turn, this one has to come after it.
    * @param {string} indexName
-   * @param {function(): ?indexChange} changeInMemory Returns `null` if there is nothing to save
-   * @param {boolean} [expires] Whether the call asked for an expiry. Several calls can share a change
+   * @param {function(): ?object} changeInMemory Returns the line to save, or `null` if there is nothing to save
    * @return {Promise<void>}
    * @private
    */
-  async _changeIndexAsync (indexName, changeInMemory, expires) {
-    const isLater = this.persistence.waitingDrops > 0 || this._laterIndexChanges > 0
-    if (isLater) this._laterIndexChanges += 1
-    let change = isLater ? undefined : changeInMemory()
-    if (change === null) return
+  async _changeIndexAsync (indexName, changeInMemory) {
+    const { persistence } = this
+    const request = () => {
+      changeInMemory()
+      this._requestedIndexes.add(indexName)
+    }
+    const waits = persistence.isLoaded || persistence.isEndingLoad || persistence.waitingDrops > 0 || this._waitingIndexChanges > 0
+    if (!waits) return request()
 
+    this._waitingIndexChanges += 1
     await this.executor.pushAsync(async () => {
-      if (isLater) {
-        this._laterIndexChanges -= 1
-        change = changeInMemory()
-        if (change === null) return
-      }
-      change.turns -= 1
-      if (!this.persistence.isLoaded) return
+      this._waitingIndexChanges -= 1
+      if (!persistence.isLoaded) return request()
 
+      const previous = { indexes: byIndexName(this.indexes), ttlIndexes: byIndexName(this.ttlIndexes) }
+      const line = changeInMemory()
+      // Otherwise the call would succeed, and the next load could still bring back what the datafile has
+      if (line === null && !persistence._unsavedIndexes.has(indexName)) return
       try {
-        if (change.index) await this._persistIndexAsync(indexName, change, expires)
-        else await this._persistIndexRemovalAsync(indexName, change)
+        await persistence.persistNewStateAsync([line])
       } catch (err) {
-        change.error = err
-        if (this._unsavedIndexes.get(indexName) === change) {
-          this._unsavedIndexes.delete(indexName)
-          this._revertToSavedIndex(indexName)
-        }
+        Object.assign(this, previous)
+        if (err?.isEndUnknown) persistence._unsavedIndexes.add(indexName) // The datafile can have the change which is undone here
         throw err
       }
     }, true)
-  }
-
-  /**
-   * Save an index which was created, or given an expiry. Must be called when it is the turn of the change.
-   * @param {string} indexName
-   * @param {indexChange} change
-   * @param {boolean} expires See {@link Datastore#_changeIndexAsync}
-   * @return {Promise<void>}
-   * @private
-   */
-  async _persistIndexAsync (indexName, change, expires) {
-    const isLatest = () => this._unsavedIndexes.get(indexName) === change
-    const isSaved = withExpiry => {
-      const saved = this._savedIndexes.get(indexName)
-      return saved?.index === change.index && (!withExpiry || saved.expireAfterSeconds === change.options.expireAfterSeconds)
-    }
-
-    if (!isSaved(expires)) {
-      if (change.error) throw change.error
-
-      // It was removed before it was saved, so documents may have changed in a way that violates it. If it is saved, it still
-      // follows them, and has to keep its new expiry in case the removal fails
-      if (!isLatest() && !isSaved(false)) return
-
-      // We may want to force all options to be persisted including defaults, not just the ones passed the index creation function
-      const options = { ...change.options }
-      // A load can have changed the index since the call, and its documents may only fit the new options
-      for (const option of ['unique', 'sparse']) {
-        if ((options[option] || false) !== change.index[option]) options[option] = change.index[option]
-      }
-      await this.persistence.persistNewStateAsync([{ $$indexCreated: options }])
-      this._savedIndexes.set(indexName, { index: change.index, expireAfterSeconds: options.expireAfterSeconds })
-    }
-
-    // If it was given an expiry in the meantime, that still has to be saved
-    if (isLatest() && isSaved(change.options.expireAfterSeconds !== undefined)) this._unsavedIndexes.delete(indexName)
-  }
-
-  /**
-   * Save that an index was removed. Must be called when it is the turn of the change.
-   * @param {string} indexName
-   * @param {indexChange} change
-   * @return {Promise<void>}
-   * @private
-   */
-  async _persistIndexRemovalAsync (indexName, change) {
-    const saved = this._savedIndexes.get(indexName)
-    // If the datafile holds an index which was created after the removal, a rewrite has already replaced the removed one
-    let later = change.next
-    while (later && later.index !== saved?.index) later = later.next
-    if (later) return
-
-    if (saved) {
-      await this.persistence.persistNewStateAsync([{ $$indexRemoved: indexName }])
-      this._savedIndexes.delete(indexName)
-    }
-    if (this._unsavedIndexes.get(indexName) === change) {
-      this._unsavedIndexes.delete(indexName)
-      this._revertToSavedIndex(indexName)
-    }
-  }
-
-  /**
-   * Make the index in memory what the datafile holds, which can be none.
-   * @param {string} indexName
-   * @private
-   */
-  _revertToSavedIndex (indexName) {
-    const saved = this._savedIndexes.get(indexName)
-    delete this.ttlIndexes[indexName]
-    if (saved) {
-      this.indexes[indexName] = saved.index
-      if (saved.expireAfterSeconds !== undefined) this.ttlIndexes[indexName] = saved.expireAfterSeconds
-    } else delete this.indexes[indexName]
   }
 
   /**
@@ -1404,23 +1706,21 @@ class Datastore extends EventEmitter {
    * @see Datastore#ensureIndex
    */
   ensureIndex (options = {}, callback) {
-    // Called right away, so that the synchronous part of ensureIndexAsync is executed synchronously
     this._settle(this.ensureIndexAsync(options), callback, 'ensureIndex')
   }
 
   /**
    * Ensure an index is kept for this field. Same parameters as lib/indexes
-   * This function acts synchronously on the indexes, however the persistence of the indexes is deferred with the
-   * executor. If that fails, the index is not kept.
+   * The index is created and saved after all operations which were called before. If that fails, the index is not kept.
    *
-   * If the index already exists, its options don't change. Only `expireAfterSeconds` is added if it has none. If it isn't saved
-   * yet, this succeeds or fails together with its creation.
+   * If the index already exists, its options don't change. Only `expireAfterSeconds` is added if it has none.
    *
-   * Before the database is loaded, nothing is written. The load saves the index. If the datafile already has it with other
-   * options, the ones given here replace them, and options which are left out are off. The load fails if the index is unique and
-   * the documents of the datafile violate it.
+   * Before the database is loaded, nothing is written, and this doesn't wait for a load. The load saves the index. If the datafile
+   * already has it with other options, the ones given here replace them, and options which are left out are off. The load fails if
+   * the index is unique and the documents of the datafile violate it.
    *
-   * If `dropDatabase` was called right before, the index is only created when that has ended.
+   * While the first load already rewrites the datafile, this waits until the load has ended. Then it is the same as after loading: if
+   * the datafile has the index, its options don't change, and only `expireAfterSeconds` is added if it has none.
    * @param {object} options
    * @param {string|string[]} options.fieldName Name of the field to index. Use the dot notation to index a field in a nested
    * document. For a compound index, use an array of field names. Using a comma in a field name is not permitted.
@@ -1447,65 +1747,45 @@ class Datastore extends EventEmitter {
       throw new Error('Cannot use comma in index fieldName')
     }
 
-    const expires = options.expireAfterSeconds != null
-    if (expires && fields.length > 1) {
+    // No document has such a field
+    if (fields.some(field => field.split('.').includes('__proto__'))) throw new Error('No field can be called "__proto__"')
+
+    if (options.expireAfterSeconds != null && fields.length > 1) {
       throw new Error('expireAfterSeconds can only be used on an index over a single field')
     }
 
     const indexName = getIndexName(fields)
     const indexOptions = { ...options, fieldName: indexName }
-    await this._changeIndexAsync(indexName, () => this._ensureIndexInMemory(indexOptions), expires)
+    await this._changeIndexAsync(indexName, () => this._ensureIndexInMemory(indexOptions))
   }
 
   /**
    * Create an index in memory, or add an expiry to it, if it isn't there yet.
    * @param {rawIndex} options With the name of the index as `fieldName`
-   * @return {?indexChange} The change which has to be saved, if any
+   * @return {?object} The line to save, or `null` if nothing has changed
    * @private
    */
   _ensureIndexInMemory ({ expireAfterSeconds, ...options }) {
     const indexName = options.fieldName
-    const expires = expireAfterSeconds != null
-    let change = this._unsavedIndexes.get(indexName)
-    // Before the first load has ended, an index without a change comes from the datafile, and what the app asks for wins over it
-    const isReplaced = !this.persistence.isLoaded && !change && indexName !== '_id'
-    let index = isReplaced ? undefined : this.indexes[indexName]
-    const addsExpiry = expires && indexName !== '_id' && (!index || this.ttlIndexes[indexName] === undefined)
+    // If the first load couldn't rewrite the datafile, the indexes which it has read are here. What the app asks for wins over them
+    const isReplaced = !this.persistence.isLoaded && !this._requestedIndexes.has(indexName) && indexName !== '_id'
+    const exists = this.indexes[indexName] && !isReplaced
+    const addsExpiry = expireAfterSeconds != null && indexName !== '_id' && (!exists || this.ttlIndexes[indexName] === undefined)
+    if (exists && !addsExpiry) return null
 
-    if (!index) {
-      index = new Index(options)
+    if (!exists) {
+      const index = new Index(options)
       index.insert(this.getAllData())
       this.indexes[indexName] = index
       delete this.ttlIndexes[indexName]
-      change = { index, options, replaces: change?.index === null || change?.replaces, turns: 0, error: null, next: null }
-    } else if (change?.index !== index) {
-      // After a load which couldn't rewrite the datafile, an index or its expiry can be here without being saved
-      const saved = this._savedIndexes.get(indexName)
-      const isSaved = saved?.index === index && (!expires || saved.expireAfterSeconds === this.ttlIndexes[indexName])
-      if (!addsExpiry && (isSaved || indexName === '_id')) return null
-      change = { index, options: this._getIndexOptions(indexName), turns: 0, error: null, next: null }
     }
-
+    // We may want to force all options to be persisted including defaults, not just the ones passed the index creation function
+    const savedOptions = exists ? this._getIndexOptions(indexName) : options
     if (addsExpiry) {
       this.ttlIndexes[indexName] = expireAfterSeconds // With this implementation index creation is not necessary to ensure TTL but we stick with MongoDB's API here
-      change.options.expireAfterSeconds = expireAfterSeconds
+      savedOptions.expireAfterSeconds = expireAfterSeconds
     }
-    return this._addIndexChange(indexName, change)
-  }
-
-  /**
-   * Remember a change of an index until it is saved.
-   * @param {string} indexName
-   * @param {indexChange} change Can be the one which already waits
-   * @return {indexChange}
-   * @private
-   */
-  _addIndexChange (indexName, change) {
-    const previous = this._unsavedIndexes.get(indexName)
-    if (previous && previous !== change) previous.next = change
-    this._unsavedIndexes.set(indexName, change)
-    change.turns += 1
-    return change
+    return { $$indexCreated: savedOptions }
   }
 
   /**
@@ -1521,9 +1801,8 @@ class Datastore extends EventEmitter {
   /**
    * Remove an index.
    *
-   * It isn't used anymore as soon as this is called. Until its removal is saved, it still refuses documents which violate it. If
-   * that fails, the index is kept. Before the database is loaded, nothing is written, and the load removes the index. If
-   * `dropDatabase` was called right before, the index is only removed when that has ended.
+   * It is removed after all operations which were called before. If that can't be saved, the index is kept. Before the database is
+   * loaded, nothing is written, and this doesn't wait for a load. The load removes the index. The index of `_id` can't be removed.
    * @param {string|string[]} fieldName Field name of the index to remove. Use the dot notation to remove an index referring to a
    * field in a nested document. For a compound index, use an array of field names, in any order.
    * @return {Promise<void>}
@@ -1531,13 +1810,13 @@ class Datastore extends EventEmitter {
    */
   async removeIndexAsync (fieldName) {
     const indexName = getIndexName(fieldName)
+    if (indexName === '_id') throw new Error('The index of _id cannot be removed')
 
     await this._changeIndexAsync(indexName, () => {
+      if (!this.indexes[indexName]) return null
       delete this.indexes[indexName]
       delete this.ttlIndexes[indexName]
-      // That a load has dropped it is no news anymore
-      this.persistence._droppedIndexes = this.persistence._droppedIndexes.filter(dropped => dropped.indexName !== indexName)
-      return this._addIndexChange(indexName, { index: null, turns: 0, error: null, next: null })
+      return { $$indexRemoved: indexName }
     })
   }
 
@@ -1551,7 +1830,7 @@ class Datastore extends EventEmitter {
   _addToIndexes (doc) {
     let failingIndex
     let error
-    const indexes = this._getAllIndexes()
+    const indexes = Object.values(this.indexes)
 
     for (let i = 0; i < indexes.length; i += 1) {
       try {
@@ -1581,7 +1860,7 @@ class Datastore extends EventEmitter {
    * @private
    */
   _removeFromIndexes (doc) {
-    for (const index of this._getAllIndexes()) {
+    for (const index of Object.values(this.indexes)) {
       index.remove(doc)
     }
   }
@@ -1603,7 +1882,7 @@ class Datastore extends EventEmitter {
   _updateIndexes (oldDoc, newDoc) {
     let failingIndex
     let error
-    const indexes = this._getAllIndexes()
+    const indexes = Object.values(this.indexes)
 
     for (let i = 0; i < indexes.length; i += 1) {
       try {
@@ -1638,26 +1917,9 @@ class Datastore extends EventEmitter {
     try {
       await this.persistence.persistNewStateAsync(newDocs)
     } catch (err) {
-      for (const index of this._getAllIndexes()) {
+      for (const index of Object.values(this.indexes)) {
         index.remove(added)
-
-        const change = this._unsavedIndexes.get(index.fieldName)
-        // Only an index whose creation isn't saved yet can be dropped. So never `_id`, which holds all documents
-        if (change?.index !== index || this._savedIndexes.get(index.fieldName)?.index === index) {
-          index.restore(removed)
-          continue
-        }
-
-        try {
-          index.insert(removed)
-        } catch (error) {
-          // This unique index was created during the write, and the previous documents violate it. They matter more: left out
-          // of memory, the next compaction would delete them, and until then the datafile couldn't be loaded with such an
-          // index in it. So the index is dropped, and its ensureIndex fails
-          delete this.indexes[index.fieldName]
-          delete this.ttlIndexes[index.fieldName]
-          change.error = error
-        }
+        index.restore(removed)
       }
       throw err
     }
@@ -1788,7 +2050,8 @@ class Datastore extends EventEmitter {
 
   /**
    * Prepare a document (or array of documents) to be inserted in a database
-   * Meaning adds _id and timestamps if necessary on a copy of newDoc to avoid any side effect on user input
+   * Meaning adds _id and timestamps if necessary on a copy of newDoc to avoid any side effect on user input. With a
+   * datafile, its values become what they will be there
    * @param {document|document[]} newDoc document, or Array of documents, to prepare
    * @return {document|document[]} prepared document, or Array of prepared documents
    * @private
@@ -1798,14 +2061,20 @@ class Datastore extends EventEmitter {
 
     if (Array.isArray(newDoc)) {
       preparedDoc = []
-      newDoc.forEach(doc => { preparedDoc.push(this._prepareDocumentForInsertion(doc)) })
+      newDoc.forEach(doc => {
+        if (Array.isArray(doc)) model.checkDocument(doc) // Refuses it. Below, it would be taken for more documents
+        preparedDoc.push(this._prepareDocumentForInsertion(doc))
+      })
     } else {
       preparedDoc = model.deepCopy(newDoc)
+      model.checkDocument(preparedDoc) // Before toSaved, which would make a date of `{ $$date: 5 }`
+      if (!this.inMemoryOnly) preparedDoc = model.toSaved(preparedDoc)
+      // An index has one entry for each element of an array, so the document would be nowhere
+      if (Array.isArray(preparedDoc._id) && preparedDoc._id.length === 0) throw new Error('The _id of a document can\'t be an empty array')
       if (preparedDoc._id === undefined) preparedDoc._id = this._createNewId()
       const now = new Date()
       if (this.timestampData && preparedDoc.createdAt === undefined) preparedDoc.createdAt = now
       if (this.timestampData && preparedDoc.updatedAt === undefined) preparedDoc.updatedAt = now
-      model.checkDocument(preparedDoc)
     }
 
     return preparedDoc
@@ -1862,8 +2131,12 @@ class Datastore extends EventEmitter {
 
   /**
    * Insert a new document, or new documents.
+   *
+   * Values which can't be saved in a datafile are changed, as they are in an update: `NaN`, `Infinity`, invalid dates, and
+   * `undefined` in an array become `null`, and fields which are `undefined` are left out. A datastore which is in memory only keeps
+   * them.
    * @param {document|document[]} newDoc Document or array of documents to insert.
-   * @return {Promise<document|document[]>} The document(s) inserted.
+   * @return {Promise<document|document[]>} The document(s) inserted, as they are in the datastore.
    * @async
    */
   insertAsync (newDoc) {
@@ -2039,7 +2312,7 @@ class Datastore extends EventEmitter {
         } catch (e) {
           // updateQuery contains modifiers, use the find query as the base,
           // strip it from all operators and update it according to updateQuery
-          toBeInserted = model.modify(model.deepCopy(query, true), update)
+          toBeInserted = model.modify(model.deepCopy(query, true), update, !this.inMemoryOnly)
         }
         const newDoc = await this._insertAsync(toBeInserted)
         return { numAffected: 1, affectedDocuments: newDoc, upsert: true }
@@ -2058,12 +2331,13 @@ class Datastore extends EventEmitter {
       if (model.match(candidate, query) && (multi || numReplaced === 0)) {
         numReplaced += 1
         if (this.timestampData) { createdAt = candidate.createdAt }
-        modifiedDoc = model.modify(candidate, update)
+        modifiedDoc = model.modify(candidate, update, !this.inMemoryOnly)
         model.checkDocument(modifiedDoc) // Not in `modify`, which projections use, too
         if (this.timestampData) {
           modifiedDoc.createdAt = createdAt
           modifiedDoc.updatedAt = new Date()
         }
+        if (!this.inMemoryOnly) modifiedDoc = model.toSaved(modifiedDoc)
         modifications.push({ oldDoc: candidate, newDoc: modifiedDoc })
       }
     }
@@ -2113,7 +2387,8 @@ class Datastore extends EventEmitter {
    * @param {document|*} update specifies how the documents should be modified. It is either a new document or a
    * set of modifiers (you cannot use both together, it doesn't make sense!). Using a new document will replace the
    * matched docs. Using a set of modifiers will create the fields they need to modify if they don't exist (except for `$pop`
-   * and `$pull`, which fail without an array), and you can apply them to subdocs. Available field modifiers are `$set` to change a field's value, `$unset` to delete a field,
+   * and `$pull`, which fail without an array), and you can apply them to subdocs and elements of arrays. A path through anything
+   * else, such as a date, is refused, except for `$unset`. Available field modifiers are `$set` to change a field's value, `$unset` to delete a field,
    * `$inc` to increment a field's value and `$min`/`$max` to change field's value, only if provided value is
    * less/greater than current value. To work on arrays, you have `$push`, `$pop`, `$addToSet`, `$pull`, and the special
    * `$each` and `$slice`.
@@ -2128,7 +2403,7 @@ class Datastore extends EventEmitter {
    * if the update did not actually modify them.
    * @return {Promise<{numAffected: number, affectedDocuments: document[]|document|null, upsert: boolean}>}
    * - `upsert` is `true` if and only if the update did insert a document, **cannot be true if `options.upsert !== true`**.
-   * - `numAffected` is the number of documents affected by the update or insertion (if `options.multi` is `false` or `options.upsert` is `true`, cannot exceed `1`);
+   * - `numAffected` is the number of documents affected by the update or insertion (if `options.multi` is `false` or `upsert` is `true`, cannot exceed `1`);
    * - `affectedDocuments` can be one of the following:
    *    - If `upsert` is `true`, the inserted document;
    *    - If `options.returnUpdatedDocs` is `false`, `null`;
@@ -2801,6 +3076,38 @@ var __webpack_unused_export__;
 const { uniq, isDate, isRegExp } = __webpack_require__(976)
 
 /**
+ * How far beyond the end of an array a modifier can set a position. What lies between is filled with null. As in MongoDB
+ * @type {number}
+ * @private
+ */
+const MAX_GAP = 1500000
+
+/**
+ * A modifier can't make an array longer than this. Filled with null, it would be about 500 MB of text, close to the longest string
+ * there can be. Many positions in one update would fill all the memory before that is noticed
+ * @type {number}
+ * @private
+ */
+const MAX_LENGTH = 100000000
+
+/**
+ * Tell whether something can have fields of its own in the datafile, which dates and arrays can't.
+ * @param {*} v
+ * @return {boolean}
+ * @private
+ */
+const isPlainObject = v => typeof v === 'object' && v !== null && !Array.isArray(v) && !isDate(v)
+
+/**
+ * Get a field of an object, but not what every object inherits, such as `constructor`.
+ * @param {*} obj Not `null` or `undefined`
+ * @param {string} name
+ * @return {*} `undefined` if there is no such field. So is `__proto__`, which copies don't have
+ * @private
+ */
+const getOwn = (obj, name) => Object.prototype.hasOwnProperty.call(obj, name) && name !== '__proto__' ? obj[name] : undefined
+
+/**
  * Check a key, throw an error if the key is non valid
  * @param {string} k key
  * @param {document} v value, needed to treat the Date edge case
@@ -2849,15 +3156,14 @@ const checkObject = obj => {
 
 /**
  * Check a whole document and throw an error if it's not valid
- * At its top level, no key can start with `$`. Loading would take the ones which checkKey lets pass for what NeDB writes
+ * It has to be an object. At its top level, no key can start with `$`. Loading would take the ones which checkKey lets pass for what NeDB writes
  * itself, such as the removal of a document
  * @param {document} doc
  * @alias module:model.checkDocument
  */
 const checkDocument = doc => {
-  if (typeof doc === 'object' && doc !== null && Object.keys(doc).some(k => k[0] === '$')) {
-    throw new Error('Field names cannot begin with the $ character')
-  }
+  if (!isPlainObject(doc)) throw new Error('A document has to be an object')
+  if (Object.keys(doc).some(k => k[0] === '$')) throw new Error('Field names cannot begin with the $ character')
   checkObject(doc)
 }
 
@@ -2911,6 +3217,7 @@ const deserialize = rawData => JSON.parse(rawData, function (k, v) {
  * Deep copy a DB object
  * The optional strictKeys flag (defaulting to false) indicates whether to copy everything or only fields
  * where the keys are valid, i.e. don't begin with $ and don't contain a .
+ * A field called `__proto__` is left out. Setting it would change the prototype, whose fields can be found but aren't saved
  * @param {?document} obj
  * @param {boolean} [strictKeys=false]
  * @return {?document}
@@ -2927,13 +3234,16 @@ function deepCopy (obj, strictKeys) {
   // Dates can be changed in place, so they need a copy like objects do
   if (isDate(obj)) return new Date(obj.getTime())
 
-  if (Array.isArray(obj)) return obj.map(o => deepCopy(o, strictKeys))
+  // `map` alone would return an array of the same class, and that can have a `toJSON` of its own. And `push` in a loop would
+  // reserve more memory than needed
+  if (Array.isArray(obj)) return [...obj].map(o => deepCopy(o, strictKeys))
 
   if (typeof obj === 'object') {
     const res = {}
     for (const k in obj) {
       if (
         Object.prototype.hasOwnProperty.call(obj, k) &&
+        k !== '__proto__' &&
         (!strictKeys || (k[0] !== '$' && k.indexOf('.') === -1))
       ) {
         res[k] = deepCopy(obj[k], strictKeys)
@@ -2943,6 +3253,53 @@ function deepCopy (obj, strictKeys) {
   }
 
   return undefined // For now everything else is undefined. We should probably throw an error instead
+}
+
+/**
+ * Change a copied document into what loading it from the datafile would return, so that an index sees the same values now
+ * and after loading. `-0` stays, since it equals `0` everywhere.
+ * @param {*} obj Is changed. Has to come from {@link module:model.deepCopy}, so there are only dates, lists, plain objects and
+ * primitives in it
+ * @return {*} Has to be used in place of `obj`, since it is a new object if a field was `undefined`. For `undefined` itself, it
+ * is `undefined`
+ * @throws {Error} if a name isn't allowed and its field would be left out, since nothing would notice it after that
+ * @alias module:model.toSaved
+ */
+const toSaved = obj => {
+  if (typeof obj === 'number') return Number.isFinite(obj) ? obj : null
+  if (typeof obj !== 'object' || obj === null) return obj
+
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i += 1) obj[i] = toSaved(obj[i]) ?? null // Also where there is a hole
+    return obj
+  }
+  // As in serialize. It is faster than isDate, and nothing else in a copy has functions
+  if (typeof obj.getTime === 'function') return Number.isNaN(obj.getTime()) ? null : obj
+
+  // checkKey allows this name, and loading makes a date of it
+  if (typeof obj.$$date === 'number') {
+    checkObject(obj)
+    return toSaved(new Date(obj.$$date))
+  }
+
+  let hasUndefined = false
+  for (const k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+      const saved = toSaved(obj[k])
+      if (saved === undefined) {
+        checkKey(k, saved)
+        hasUndefined = true
+      } else if (saved !== obj[k]) obj[k] = saved
+    }
+  }
+  if (!hasUndefined) return obj
+
+  // Not with `delete`, which makes an object slow from then on
+  const res = {}
+  for (const k of Object.keys(obj)) {
+    if (obj[k] !== undefined) res[k] = obj[k]
+  }
+  return res
 }
 
 /**
@@ -2977,12 +3334,13 @@ const compareNSB = (a, b) => {
 }
 
 /**
- * Tell whether a value is null in the datafile. NaN and invalid dates are, once saved.
+ * Tell whether a value counts as null when it is compared. NaN and invalid dates do, in queries and in datastores which are
+ * only in memory: they have no order of their own. Infinity has one, so it doesn't, although it is saved as null, too.
  * @param {*} v
  * @return {boolean}
  * @private
  */
-const isSavedAsNull = v => v === null || Number.isNaN(v) ||
+const countsAsNull = v => v === null || Number.isNaN(v) ||
   // isDate is slow, and every comparison of two dates comes through here, so it's only asked once the time is NaN
   (typeof v === 'object' && typeof v.getTime === 'function' && Number.isNaN(v.getTime()) && isDate(v))
 
@@ -3028,10 +3386,9 @@ const compareThings = (a, b, _compareStrings) => {
   if (a === undefined) return b === undefined ? 0 : -1
   if (b === undefined) return 1 // no need to test if a === undefined
 
-  // null, and what is saved as null: an order which told them apart would change on reload, and a unique index could
-  // accept documents which it refuses then
-  if (isSavedAsNull(a)) return isSavedAsNull(b) ? 0 : -1
-  if (isSavedAsNull(b)) return 1
+  // null, and what has no order of its own. Otherwise NaN would be equal to every number
+  if (countsAsNull(a)) return countsAsNull(b) ? 0 : -1
+  if (countsAsNull(b)) return 1
 
   // Numbers
   if (typeof a === 'number') return typeof b === 'number' ? compareNSB(a, b) : -1
@@ -3073,37 +3430,65 @@ const compareThings = (a, b, _compareStrings) => {
 /**
  * @callback modifierFunction
  * The signature of modifier functions is as follows
- * Their structure is always the same: recursively follow the dot notation while creating
+ * Their structure is always the same, except for $unset: follow the dot notation while creating
  * the nested documents if needed, then apply the "last step modifier"
  * @param {Object} obj The model to modify
- * @param {String} field Can contain dots, in that case that means we will set a subfield recursively
+ * @param {String} field Can contain dots, in that case that means we will set a subfield
  * @param {document} value
+ * @param {boolean} [willBeSaved] See {@link module:model.modify}
  */
+
+/**
+ * Tell whether a name is a position in an array.
+ * @param {string} name
+ * @return {boolean}
+ * @private
+ */
+const isPosition = name => /^(0|[1-9]\d*)$/.test(name)
+
+/**
+ * Throw an error if a field can't be set, since it wouldn't be saved or would change a prototype.
+ * @param {*} obj What should get the field
+ * @param {string[]} path Path of the modifier
+ * @param {number} i Which name of the path the field has
+ * @private
+ */
+const checkStep = (obj, path, i) => {
+  const name = path[i]
+  const refuse = reason => { throw new Error(`Can't change the field "${path.join('.')}", since ${reason}`) }
+  const holder = () => `"${path.slice(0, i).join('.')}"`
+
+  if (name === '__proto__') refuse('no field can be called "__proto__"')
+  if (Array.isArray(obj)) {
+    if (!isPosition(name)) refuse(`${holder()} holds an array, and "${name}" is not a position in it`)
+    if (Number(name) - obj.length > MAX_GAP) refuse(`${holder()} ends more than ${MAX_GAP} positions before it`)
+    if (Number(name) >= Math.max(obj.length, MAX_LENGTH)) refuse(`a list can't be saved with ${MAX_LENGTH} positions or more`)
+  } else if (!isPlainObject(obj)) {
+    const kind = obj === null ? 'null' : `a ${isDate(obj) ? 'date' : typeof obj}`
+    refuse(`${holder()} holds ${kind}, and not an object or an array`)
+  }
+}
 
 /**
  * Create the complete modifier function
  * @param {modifierFunction} lastStepModifierFunction a lastStepModifierFunction
- * @param {boolean} [unset = false] Bad looking specific fix, needs to be generalized modifiers that behave like $unset are implemented
  * @return {modifierFunction}
  * @private
  */
-const createModifierFunction = (lastStepModifierFunction, unset = false) => {
-  const func = (obj, field, value) => {
-    const fieldParts = typeof field === 'string' ? field.split('.') : field
+const createModifierFunction = lastStepModifierFunction => (obj, field, value, willBeSaved) => {
+  const path = field.split('.')
+  const last = path.length - 1
 
-    if (fieldParts.length === 1) lastStepModifierFunction(obj, field, value)
-    else {
-      if (obj[fieldParts[0]] === undefined) {
-        if (unset) return
-        obj[fieldParts[0]] = {}
-      }
-      func(obj[fieldParts[0]], fieldParts.slice(1), value)
-    }
+  for (let i = 0; i < last; i += 1) {
+    checkStep(obj, path, i)
+    if (getOwn(obj, path[i]) === undefined) obj[path[i]] = {}
+    obj = obj[path[i]]
   }
-  return func
+  checkStep(obj, path, last)
+  lastStepModifierFunction(obj, path[last], value, willBeSaved)
 }
 
-const $addToSetPartial = (obj, field, value) => {
+const $addToSetPartial = (obj, field, value, willBeSaved) => {
   // Create the array if it doesn't exist
   if (!Object.prototype.hasOwnProperty.call(obj, field)) { obj[field] = [] }
 
@@ -3114,14 +3499,15 @@ const $addToSetPartial = (obj, field, value) => {
     if (!Array.isArray(value.$each)) throw new Error('$each requires an array value')
 
     value.$each.forEach(v => {
-      $addToSetPartial(obj, field, v)
+      $addToSetPartial(obj, field, v, willBeSaved)
     })
   } else {
+    const added = willBeSaved ? toSaved([deepCopy(value)])[0] : deepCopy(value)
     let addToSet = true
     obj[field].forEach(v => {
-      if (compareThings(v, value) === 0) addToSet = false
+      if (compareThings(v, added) === 0) addToSet = false
     })
-    if (addToSet) obj[field].push(deepCopy(value))
+    if (addToSet) obj[field].push(added)
   }
 }
 
@@ -3137,23 +3523,30 @@ const modifierFunctions = {
     obj[field] = deepCopy(value)
   }),
   /**
-   * Unset a field
+   * Unset a field. Nothing happens if it isn't there, also if something on the way to it can't have fields
    */
-  $unset: createModifierFunction((obj, field, value) => {
-    delete obj[field]
-  }, true),
+  $unset: (obj, field) => {
+    const path = field.split('.')
+    const last = path.pop()
+
+    for (const name of path) {
+      if (obj === undefined || obj === null) return
+      obj = getOwn(obj, name)
+    }
+    if (isPlainObject(obj) || (Array.isArray(obj) && isPosition(last))) delete obj[last]
+  },
   /**
    * Updates the value of the field, only if specified field is smaller than the current value of the field
    */
   $min: createModifierFunction((obj, field, value) => {
-    if (typeof obj[field] === 'undefined') obj[field] = deepCopy(value)
+    if (getOwn(obj, field) === undefined) obj[field] = deepCopy(value)
     else if (value < obj[field]) obj[field] = deepCopy(value)
   }),
   /**
    * Updates the value of the field, only if specified field is greater than the current value of the field
    */
   $max: createModifierFunction((obj, field, value) => {
-    if (typeof obj[field] === 'undefined') obj[field] = deepCopy(value)
+    if (getOwn(obj, field) === undefined) obj[field] = deepCopy(value)
     else if (value > obj[field]) obj[field] = deepCopy(value)
   }),
   /**
@@ -3194,7 +3587,11 @@ const modifierFunctions = {
    * No modification if the element is already in the array
    * Note that it doesn't check whether the original array contains duplicates
    */
-  $addToSet: createModifierFunction($addToSetPartial),
+  $addToSet: createModifierFunction((obj, field, value, willBeSaved) => {
+    // Another modifier of the same update, or the query of an upsert, can have put values there which aren't changed yet
+    if (willBeSaved && Array.isArray(obj[field])) toSaved(obj[field])
+    $addToSetPartial(obj, field, value, willBeSaved)
+  }),
   /**
    * Push an element to the end of an array field
    * Optional modifier $each instead of value to push several values
@@ -3258,18 +3655,40 @@ const modifierFunctions = {
 const isSameId = (a, b) => a === b || (isDate(a) && isDate(b) && a.getTime() === b.getTime())
 
 /**
+ * Put `undefined` into the holes which modifiers have left in lists, as a copy would. For a datafile, {@link module:model.toSaved}
+ * does that. An index fails on a hole
+ * @param {*} obj Is changed
+ * @private
+ */
+const fillHoles = obj => {
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i += 1) {
+      if (obj[i] === undefined) obj[i] = undefined
+      else fillHoles(obj[i])
+    }
+  } else if (isPlainObject(obj)) {
+    for (const k in obj) fillHoles(obj[k])
+  }
+}
+
+/**
  * Modify a DB object according to an update query
  * @param {document} obj
  * @param {query} updateQuery
+ * @param {boolean} [willBeSaved = false] Whether the result will go through {@link module:model.toSaved}. Then `$addToSet`
+ * compares with what its value will be. Otherwise, it would add the same value again each time
  * @return {document}
  * @alias module:model.modify
  */
-const modify = (obj, updateQuery) => {
+const modify = (obj, updateQuery, willBeSaved = false) => {
+  if (!isPlainObject(updateQuery)) throw new Error('An update has to be a document or an object with modifiers')
+
   const keys = Object.keys(updateQuery)
   const firstChars = keys.map(item => item[0])
   const dollarFirstChars = firstChars.filter(c => c === '$')
   let newDoc
   let modifiers
+  let hasPath = false
 
   if (keys.indexOf('_id') !== -1 && !isSameId(updateQuery._id, obj._id)) throw new Error('You cannot change a document\'s _id')
 
@@ -3292,13 +3711,17 @@ const modify = (obj, updateQuery) => {
 
       const keys = Object.keys(updateQuery[m])
       keys.forEach(k => {
-        modifierFunctions[m](newDoc, k, updateQuery[m][k])
+        modifierFunctions[m](newDoc, k, updateQuery[m][k], willBeSaved)
+        if (k.includes('.')) hasPath = true
       })
     })
   }
 
   // Check result is valid and return it
   checkObject(newDoc)
+  // Only a path can leave a hole. Only now, so that the other modifiers see the same as with a datafile. And checkObject skips
+  // holes, which is much faster for a long list of them
+  if (hasPath && !willBeSaved) fillHoles(newDoc)
 
   if (!isSameId(obj._id, newDoc._id)) throw new Error('You can\'t change a document\'s _id')
   return newDoc
@@ -3322,16 +3745,17 @@ const getDotValue = (obj, field) => {
 
   if (fieldParts.length === 0) return obj
 
-  if (fieldParts.length === 1) return obj[fieldParts[0]]
+  const value = getOwn(obj, fieldParts[0])
+  if (fieldParts.length === 1) return value
 
-  if (Array.isArray(obj[fieldParts[0]])) {
+  if (Array.isArray(value)) {
     // If the next field is an integer, return only this item of the array
     const i = parseInt(fieldParts[1], 10)
-    if (typeof i === 'number' && !isNaN(i)) return getDotValue(obj[fieldParts[0]][i], fieldParts.slice(2))
+    if (typeof i === 'number' && !isNaN(i)) return getDotValue(value[i], fieldParts.slice(2))
 
     // Return the array of values
-    return obj[fieldParts[0]].map(el => getDotValue(el, fieldParts.slice(1)))
-  } else return getDotValue(obj[fieldParts[0]], fieldParts.slice(1))
+    return value.map(el => getDotValue(el, fieldParts.slice(1)))
+  } else return getDotValue(value, fieldParts.slice(1))
 }
 
 /**
@@ -3648,6 +4072,7 @@ function matchQueryPart (obj, queryKey, queryValue, treatObjAsValue) {
 module.exports.serialize = serialize
 module.exports.deserialize = deserialize
 module.exports.deepCopy = deepCopy
+module.exports.toSaved = toSaved
 __webpack_unused_export__ = checkObject
 module.exports.checkDocument = checkDocument
 __webpack_unused_export__ = isPrimitiveType
@@ -3664,14 +4089,33 @@ module.exports.compareThings = compareThings
 /***/ 350
 (module, __unused_webpack_exports, __webpack_require__) {
 
+const { CheckReader, MAX_DAMAGED_LINES, getCheckLine, parseCheckLine } = __webpack_require__(500)
 const customUtils = __webpack_require__(491)
 const { readLines } = __webpack_require__(910)
 const model = __webpack_require__(488)
 const storage = __webpack_require__(580)
-const { getIndexName, isDate, deprecate } = __webpack_require__(976)
+const { createChangedError, defer, describeChange, getIndexName, isDate, deprecate } = __webpack_require__(976)
 const warn = __webpack_require__(48)
 
 const DEFAULT_DIR_MODE = 0o755
+
+// A rewrite makes and writes this many lines at once, or fewer if they have this many characters. A string can't have more than about
+// 500 million
+const MAX_BLOCK_LINES = 1000
+const MAX_BLOCK_SIZE = 16 * 1024 * 1024
+
+// How often a load reads the datafile, if something else changes it each time
+const MAX_READS = 3
+
+// For the warning about a damaged datafile
+const NOT_REPAIRED = 'This load didn\'t repair it, since something else has changed it meanwhile.'
+
+/**
+ * Tell whether several datastores can use one datafile, as the tabs of a browser do. What the others save is normal there.
+ * @return {boolean}
+ * @private
+ */
+const isShared = () => !storage.readFileStream // Only Node.js has it
 
 /**
  * Everything a line of the datafile can stand for. An editor on Windows can add a carriage return at the end of each line,
@@ -3706,11 +4150,85 @@ const isOwnLine = line => isDate(line) || Object.keys(line).some(key => key === 
 const isEmpty = line => typeof line === 'object' && Object.keys(line).length === 0
 
 /**
+ * Say how many lines are damaged, and where.
+ * @param {checkReport} report
+ * @return {string}
+ * @private
+ */
+const describeDamage = ({ damaged, damagedLines }) => {
+  const count = damaged === 1 ? '1 line was' : `${damaged} lines were`
+  const places = `${damagedLines.length === 1 ? 'line' : 'lines'} ${damagedLines.join(', ')}`
+  const isShortened = damagedLines.length === MAX_DAMAGED_LINES
+  return `${count} changed, unreadable or missing (see ${places}${isShortened ? `, the first ${MAX_DAMAGED_LINES}` : ''}; a missing line has the number of the line with its checksum)`
+}
+
+/**
+ * Get a short reason why something has failed, for a message which must not contain anything of the documents.
+ * @param {*} err A hook can fail without giving an error
+ * @return {string}
+ * @private
+ */
+const getReason = err => {
+  const code = (err?.errorOnFsync ?? err?.errorOnClose ?? err)?.code
+  return (typeof code === 'string' ? code : err?.name) || 'unknown reason' // Errors of browsers have a number there, which can be 0
+}
+
+/**
+ * What the datafile holds as far as a datastore knows, see {@link fileState}.
+ * @typedef expectedState
+ * @property {number} size
+ * @property {?string} id
+ * @property {number} crc
+ * @property {Buffer} [end] What is left after that of a save which has failed, and couldn't be cut off again. Another load can also have
+ * removed it
+ * @property {boolean} [isAnyPart] Whether any part of `end` can be there, since nothing could tell how much it is
+ * @property {boolean} [isChanged] Whether something else has changed it. That stays, whatever is saved after that
+ * @property {boolean} [isReported] Whether there was a warning about that
+ * @property {boolean} [wasGone] Whether it was missing or empty at the last look, although it should have contents, or had the ones of
+ * something else before
+ * @private
+ */
+
+/**
+ * Make one index of all that are on the same fields, since older versions could write several of them.
+ * @param {Iterable<rawIndex>} indexes Can be changed
+ * @return {Object.<string, rawIndex>} With their names as keys
+ * @private
+ */
+const mergeIndexes = indexes => {
+  const indexesByName = new Map()
+  for (const options of indexes) {
+    // Up to our 2.1.0, a list was the path to a single field
+    if (Array.isArray(options.fieldName)) {
+      // For a nested field, its expiry never worked. It must not start to delete documents now
+      if (options.fieldName.length > 1) delete options.expireAfterSeconds
+      options.fieldName = options.fieldName.join('.')
+      options.wasList = true // Removing the index by its name has no effect on this line of the datafile
+    }
+
+    const other = indexesByName.get(options.fieldName)
+    if (other) {
+      // There could be an index on the same path as a string, too. The one which replaces both refuses what one of them did
+      const uniques = [other, options].filter(({ unique }) => unique)
+      options.unique = uniques.length > 0
+      options.sparse = (options.unique ? uniques : [other, options]).every(({ sparse }) => sparse)
+      options.expireAfterSeconds = options.expireAfterSeconds ?? other.expireAfterSeconds
+      options.wasList = options.wasList || other.wasList
+    }
+    indexesByName.set(options.fieldName, options)
+  }
+  return Object.fromEntries(indexesByName)
+}
+
+/**
  * Under the hood, NeDB's persistence uses an append-only format, meaning that all
  * updates and deletes actually result in lines added at the end of the datafile,
  * for performance reasons. The database is automatically compacted (i.e. put back
  * in the one-line-per-document format) every time you load each database within
- * your application.
+ * your application, unless it already is.
+ *
+ * Each save starts with a line that has a checksum for each of its other lines. A rewritten datafile has such a line before every
+ * 1,000 lines, or earlier if the lines are long. Loading compares them.
  *
  * Persistence handles the compaction exposed in the Datastore {@link Datastore#compactDatafileAsync},
  * {@link Datastore#setAutocompactionInterval}.
@@ -3720,9 +4238,14 @@ const isEmpty = line => typeof line === 'object' && Object.keys(line).length ===
  * No other operation can happen during a compaction. Most projects don't need more
  * than the one at loading.
  *
- * Loading leaves out lines which are corrupted, and the compaction after it removes
- * them from the datafile, as long as they aren't more than the option
- * `corruptAlertThreshold` allows.
+ * Loading leaves out the last save if it was cut short, and lines which can't be
+ * read, as long as they aren't more than the option `corruptAlertThreshold` allows.
+ * The compaction after it copies the datafile first, and then removes both from it.
+ * Lines which were changed but can still be read are kept. All of this is reported
+ * with a `warning` event.
+ *
+ * If something else has changed the datafile, such as another program, a compaction
+ * is refused, since it would delete these changes. Saves are still added to the file.
  *
  * Compaction forces the OS to physically flush the data to disk, while appends to
  * the datafile don't: the OS decides when it writes these. So a crash of the whole
@@ -3734,7 +4257,8 @@ class Persistence {
   /**
    * Create a new Persistence object for database options.db
    * @param {Datastore} options.db
-   * @param {Number} [options.corruptAlertThreshold] Optional, threshold after which an alert is thrown if too much data is corrupt
+   * @param {Number} [options.corruptAlertThreshold] Optional, threshold after which an alert is thrown if too many lines can't be read.
+   * With 0, for any damage
    * @param {serializationHook} [options.afterSerialization] Hook you can use to transform data after it was serialized and
    * before it is written to disk. It must not return a line break (`\n`), or the save fails.
    * @param {serializationHook} [options.beforeDeserialization] Inverse of `afterSerialization`.
@@ -3771,10 +4295,8 @@ class Persistence {
       options.beforeDeserialization
     ) throw new Error('Serialization hook undefined but deserialization hook defined, cautiously refusing to start NeDB to prevent dataloss')
 
-    // Wrapped with an async function to ensure that if the hook is synchronous it won't trigger an uncaught exception at
-    // runtime
-    this.afterSerialization = async (s) => (options.afterSerialization || (x => x))(s)
-    // Not wrapped, a promise for each line makes loading slower. _parseLine handles synchronous hooks
+    // Not wrapped, a promise for each line makes saving and loading slower. _toLine and _parseLine handle synchronous hooks
+    this.afterSerialization = options.afterSerialization || (x => x)
     this.beforeDeserialization = options.beforeDeserialization || (x => x)
     this._hasHooks = Boolean(options.beforeDeserialization)
     /**
@@ -3790,6 +4312,11 @@ class Persistence {
      */
     this.isLoaded = this.inMemoryOnly
     /**
+     * Whether a load has read the datafile, but hasn't ended yet. It would miss an index which is created or removed in memory now.
+     * @type {boolean}
+     */
+    this.isEndingLoad = false
+    /**
      * How many calls of dropDatabaseAsync wait for their turn.
      * @type {number}
      */
@@ -3802,26 +4329,102 @@ class Persistence {
      */
     this._hasUnfinishedLine = false
     /**
-     * The indexes which the last load left out, until the datafile is rewritten without them or the app removes them.
-     * @type {Array.<{indexName: string, reason: string}>}
+     * Whether the datafile can differ from memory, which has everything that was confirmed. The next save then rewrites it instead of
+     * appending to it.
+     * @type {boolean}
      * @private
      */
-    this._droppedIndexes = []
+    this._mustRewrite = false
+    /**
+     * The names of the indexes which can differ between the datafile and memory. There are only some while `_mustRewrite` is set.
+     * @type {Set<string>}
+     * @private
+     */
+    this._unsavedIndexes = new Set()
+    /**
+     * Whether something in the datafile is damaged, or its last save is unfinished, and it wasn't replaced since. Every rewrite copies
+     * it first.
+     * @type {boolean}
+     * @private
+     */
+    this._mustCopy = false
+    /**
+     * What the last load has found in the datafile, until a warning can tell what of that is wrong.
+     * @type {?checkReport}
+     * @private
+     */
+    this._unreported = null
+    /**
+     * What the datafile holds as far as this datastore knows, which is the same as memory. At first, that is nothing.
+     * @type {expectedState}
+     * @private
+     */
+    this._expected = { size: 0, id: null, crc: 0 }
   }
 
   /**
-   * Turn a serialized document or index into a line of the datafile, without its line feed. Every line which is written has
-   * to come from here.
+   * Turn a serialized document or index, or a check line, into a line of the datafile, without its line feed. Every line which is
+   * written has to come from here. Only returns a promise if the hook does.
    * @param {string} serialized
-   * @return {Promise<string>}
+   * @return {string|Promise<string>}
    * @private
    */
-  async _toLineAsync (serialized) {
-    // Converted as writing it would, since a hook can return an object which only converts to the string, like crypto-js does
-    const line = `${await this.afterSerialization(serialized)}`
-    // The rest of the line would be read as a line of its own, and neither part could be read back
-    if (line.includes('\n')) throw new Error('afterSerialization must not return a line break, the document would be lost')
-    return line
+  _toLine (serialized) {
+    const toText = written => {
+      // Converted as writing it would, since a hook can return an object which only converts to the string, like crypto-js does
+      const line = `${written}`
+      // The rest of the line would be read as a line of its own, and neither part could be read back
+      if (line.includes('\n')) throw new Error('afterSerialization must not return a line break, the document would be lost')
+      return line
+    }
+
+    const written = this.afterSerialization(serialized)
+    return typeof written?.then === 'function' ? Promise.resolve(written).then(toText) : toText(written)
+  }
+
+  /**
+   * Put the check line before some lines of the datafile.
+   * @param {string} kind See {@link module:checks.getCheckLine}
+   * @param {Array<string|Buffer>} lines
+   * @return {Promise<Array<string|Buffer>>} All of them
+   * @private
+   */
+  async _addCheckLineAsync (kind, lines) {
+    // It goes through the hook, too. Otherwise older versions couldn't read it, and it would show how many lines belong together
+    const checkLine = await this._toLine(getCheckLine(kind, lines))
+    return [checkLine, ...lines]
+  }
+
+  /**
+   * Get all indexes as a rewrite saves them.
+   * @return {Array.<{$$indexCreated: rawIndex}>}
+   * @private
+   */
+  _getSavedIndexes () {
+    const indexNames = Object.keys(this.db.indexes).filter(indexName => indexName !== '_id') // datastore.js always creates that one
+    return indexNames.map(indexName => ({ $$indexCreated: this.db._getIndexOptions(indexName) }))
+  }
+
+  /**
+   * Get all documents and indexes as lines of the datafile. Each block is only made when it is asked for, so that the whole file is
+   * never in memory.
+   * @return {AsyncGenerator<string|Buffer>} Blocks of lines, each without its last line feed
+   * @private
+   */
+  async * _getBlocks () {
+    let lines = []
+    let size = 0
+    for (const item of this.db.getAllData().concat(this._getSavedIndexes())) {
+      const line = await this._toLine(model.serialize(item))
+      lines.push(customUtils.encodeLine(line))
+      size += line.length
+      if (lines.length < MAX_BLOCK_LINES && size < MAX_BLOCK_SIZE) continue
+
+      yield customUtils.joinLines(await this._addCheckLineAsync('$$block', lines))
+      lines = []
+      size = 0
+    }
+    if (lines.length > 0) yield customUtils.joinLines(await this._addCheckLineAsync('$$block', lines))
   }
 
   /**
@@ -3835,7 +4438,7 @@ class Persistence {
     // One of each length, since a hook can fail for some lengths only
     const strings = Array.from({ length: 29 }, (_, i) => customUtils.uid(i + 1))
     await Promise.all(strings.map(async string => {
-      const line = await this._toLineAsync(string)
+      const line = await this._toLine(string)
       if (await this.beforeDeserialization(line) !== string) {
         throw new Error('beforeDeserialization is not the reverse of afterSerialization, cautiously refusing to start NeDB to prevent dataloss')
       }
@@ -3844,55 +4447,165 @@ class Persistence {
   }
 
   /**
-   * Internal version without using the {@link Datastore#executor} of {@link Datastore#compactDatafileAsync}, use it instead.
+   * Compact the datafile, so that no other browser tab can save meanwhile. Internal version without using the
+   * {@link Datastore#executor} of {@link Datastore#compactDatafileAsync}, use it instead.
    * @return {Promise<void>}
    * @private
    */
-  async persistCachedDatabaseAsync () {
-    const lines = []
-
+  async compactAsync () {
     if (this.inMemoryOnly) return
-
-    // Collected before waiting for anything, since indexes can be created and removed at any time
-    const savedIndexes = new Map()
-    const indexOptions = []
-    for (const [indexName, index] of Object.entries(this.db.indexes)) {
-      if (indexName === '_id') continue // The special _id index is managed by datastore.js, the others need to be persisted
-      const options = this.db._getIndexOptions(indexName)
-      savedIndexes.set(indexName, { index, expireAfterSeconds: options.expireAfterSeconds })
-      indexOptions.push(options)
-    }
-
-    for (const doc of this.db.getAllData()) {
-      lines.push(await this._toLineAsync(model.serialize(doc)))
-    }
-    for (const options of indexOptions) {
-      lines.push(await this._toLineAsync(model.serialize({ $$indexCreated: options })))
-    }
-
-    try {
-      await storage.crashSafeWriteFileLinesAsync(this.filename, lines, this.modes)
-    } catch (err) {
-      if (err.datafileReplaced) this._endRewrite(savedIndexes)
-      throw err
-    }
-    this._endRewrite(savedIndexes)
-    this.db.emit('compaction.done')
+    await storage.withLockAsync(this.filename, () => this.persistCachedDatabaseAsync())
   }
 
   /**
-   * Remember what the datafile holds after it was replaced, and tell which indexes are gone from it.
-   * @param {Map<string, {index: Index, expireAfterSeconds: (number|undefined)}>} savedIndexes
+   * Rewrite the datafile with what is in memory. Needs the lock of {@link module:storageBrowser.withLockAsync}.
+   * @return {Promise<void>} Rejects with the `errorType` `datafileChanged` if that would delete what something else has written
    * @private
    */
-  _endRewrite (savedIndexes) {
-    this.db._savedIndexes = savedIndexes
-    this._hasUnfinishedLine = false
-    for (const { indexName, reason } of this._droppedIndexes) {
-      if (savedIndexes.has(indexName)) continue // It was created again
-      warn(this.db, 'index-dropped', `The index "${indexName}" was dropped: ${reason}`, { indexName })
+  async persistCachedDatabaseAsync () {
+    if (this.inMemoryOnly) return
+    if (this._mustCopy && !await this._isOursAsync()) throw createChangedError(this.filename)
+    const copy = this._mustCopy ? await this._copyDatafileAsync() : null
+
+    let state
+    try {
+      state = await storage.crashSafeWriteFileLinesAsync(this.filename, this._getBlocks(), this.modes, () => this._isOursAsync())
+    } catch (err) {
+      if (err?.datafileReplaced) this._onReplaced(err.datafileReplaced, copy) // A hook can fail without giving a reason
+      else if (copy) await this._discardCopyAsync(copy, err)
+      throw err
     }
-    this._droppedIndexes = []
+    this._onReplaced(state, copy)
+    this._emitCompactionDone()
+  }
+
+  /**
+   * Delete a copy after the rewrite which it was made for has failed. The datafile is still there, and each save tries again, so the
+   * copies would fill the disk. But if something else has replaced the datafile meanwhile, or is about to, the copy can be the only one
+   * which has what was there, so it stays, and a warning tells its name.
+   * @param {string} copy
+   * @param {*} reason Why the rewrite has failed
+   * @return {Promise<void>}
+   * @private
+   */
+  async _discardCopyAsync (copy, reason) {
+    try { // The caller needs to know why the rewrite failed, not what fails here
+      if (reason?.errorType === 'datafileChanged' || !await storage.isUnchangedAsync(this.filename, this._expected)) {
+        this._warnAboutDamage(copy, NOT_REPAIRED)
+      } else {
+        await storage.unlinkAsync(copy)
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Tell whether the datafile can be replaced without deleting what something else has written to it. This looks at the file, and takes
+   * note of what it finds: `isChanged` and `wasGone` of {@link expectedState}.
+   * @return {Promise<boolean>}
+   * @private
+   */
+  async _isOursAsync () {
+    const expected = this._expected
+    // Then nothing of others can be lost, and memory can have the only copy. But a browser tab must not bring back a datastore which
+    // another one has dropped
+    let isGone = !isShared() && !await storage.getStateAsync(this.filename)
+    // A load reads an empty file again, since another program can have removed all documents meanwhile
+    if (isGone && this.isEndingLoad) isGone = !await storage.existsAsync(this.filename)
+    expected.wasGone = isGone && (expected.size > 0 || Boolean(expected.isChanged))
+    if (isGone) return true
+
+    if (!expected.isChanged) expected.isChanged = !await storage.isUnchangedAsync(this.filename, expected)
+    return !expected.isChanged
+  }
+
+  /**
+   * Take note that a rewrite has replaced the datafile.
+   * @param {fileState} state
+   * @param {?string} copy Name of the copy of the datafile as it was before, if one was made
+   * @private
+   */
+  _onReplaced (state, copy) {
+    const { wasGone } = this._expected
+    this._expected = state
+    if (wasGone) warn(this.db, 'changed-elsewhere', `The datafile ${this.filename} was missing or empty, so something else has moved, deleted or emptied it. It was written again, with everything that this datastore has in memory.`)
+    this._onSaved(copy)
+  }
+
+  /**
+   * Report that something else has changed the datafile, but only once until the next load.
+   * @param {boolean} [isGone = false] Whether it was missing, and only has what was saved after that
+   * @private
+   */
+  _warnAboutChange (isGone = false) {
+    if (this._expected.isReported) return
+    this._expected.isReported = true
+    const change = isGone
+      ? `The datafile ${this.filename} was missing, for example because another tab has dropped the datastore. Only what is saved from now on is in it.`
+      : `${describeChange(this.filename)} This datastore may not have these changes.`
+    const consequence = this._mustRewrite ? 'saves fail, and it isn\'t compacted' : 'saves are added to the file, but it isn\'t compacted'
+    warn(this.db, 'changed-elsewhere', `${change} Until you load it again, ${consequence}.`)
+  }
+
+  /**
+   * Take note that the datafile holds the same as memory, and nothing else.
+   * @param {?string} copy Name of the copy of the datafile as it was before, if one was made
+   * @private
+   */
+  _onSaved (copy) {
+    this._hasUnfinishedLine = false
+    this._mustCopy = false
+    this._mustRewrite = false
+    this._unsavedIndexes.clear()
+    this.db._requestedIndexes.clear()
+    this._warnAboutDamage(copy)
+  }
+
+  /**
+   * Keep a copy of the datafile, before a rewrite removes what shows how it was damaged.
+   * @return {Promise<?string>} Name of the copy, `null` if the datafile is gone, so that there is nothing to keep
+   * @private
+   */
+  async _copyDatafileAsync () {
+    if (!await storage.getStateAsync(this.filename)) return null
+    const name = `${this.filename}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}` // Windows doesn't allow `:`
+    let copy = name
+    // With a `~`, it is one which isn't complete, perhaps because another program is writing it now
+    for (let i = 2; await storage.existsAsync(copy) || await storage.existsAsync(`${copy}~`); i += 1) copy = `${name}-${i}`
+    await storage.copyFileAsync(this.filename, copy, this.modes.fileMode)
+    return copy
+  }
+
+  /**
+   * Tell the listeners that the datafile is compact now.
+   * @private
+   */
+  _emitCompactionDone () {
+    try {
+      this.db.emit('compaction.done')
+    } catch (error) {
+      defer(() => { throw error }) // Within the promise, it would look as if the load or the compaction had failed
+    }
+  }
+
+  /**
+   * Tell whether a rewrite would write the same again, so that a load can leave the datafile as it is. Memory already holds what was
+   * read. All of this has to be certain: a needless rewrite only takes time, but a missing one can leave unencrypted documents in the
+   * datafile, or lose an index.
+   * @param {contents} contents
+   * @return {Promise<boolean>}
+   * @private
+   */
+  async _isCompactAsync ({ data, indexes, dataLength, report }) {
+    const toText = indexes => indexes.map(index => model.serialize(index)).sort().join('\n')
+    const savedIndexes = Object.values(indexes).map(options => ({ $$indexCreated: options }))
+
+    return !this._hasHooks && // An app which starts to encrypt, or changes its key, expects that nothing old stays readable
+      this.modes.fileMode === undefined && // Only a rewrite applies it
+      report.isPlain && !this._mustCopy && !this._hasUnfinishedLine &&
+      dataLength === data.length + savedIndexes.length && // Each line is the only one of its document or index
+      toText(savedIndexes) === toText(this._getSavedIndexes()) &&
+      // An interrupted rewrite has left this, and a later load would take it for the datafile if that is gone. A rewrite removes it
+      !await storage.existsAsync(`${this.filename}~`)
   }
 
   /**
@@ -3931,22 +4644,48 @@ class Persistence {
    * @private
    */
   async persistNewStateAsync (newDocs) {
-    let toPersist = ''
+    if (this.inMemoryOnly || newDocs.length === 0) return
+    if (this._mustRewrite) return this._rewriteToSaveAsync()
 
-    // In-memory only datastore
-    if (this.inMemoryOnly) return
+    const lines = []
+    for (const doc of newDocs) lines.push(customUtils.encodeLine(await this._toLine(model.serialize(doc))))
 
-    for (const doc of newDocs) {
-      toPersist += await this._toLineAsync(model.serialize(doc)) + '\n'
-    }
-
-    if (toPersist.length === 0) return
-
+    const toPersist = [...await this._addCheckLineAsync('$$batch', lines), ''] // The last line needs a line feed, too
     // If only a part of that line was written, it counts as corrupt from now on. It isn't cut off, since something else can have
     // finished it in the meantime
-    if (this._hasUnfinishedLine) toPersist = '\n' + toPersist
-    await storage.appendFileAsync(this.filename, toPersist, { encoding: 'utf8', mode: this.modes.fileMode })
+    if (this._hasUnfinishedLine) toPersist.unshift('')
+    let result
+    try {
+      result = await storage.appendFileAsync(this.filename, customUtils.joinLines(toPersist), { encoding: 'utf8', mode: this.modes.fileMode, expected: this._expected })
+    } catch (err) {
+      if (err.isEndUnknown) {
+        // A part of this save can be there, or all of it, but it is undone in memory
+        this._mustRewrite = true
+        Object.assign(this._expected, err.left)
+        if (err.isChanged) this._expected.isChanged = true
+      }
+      throw err
+    }
+    const { size, id, crc, isChanged, isGone } = result
+    if (isGone && !isShared()) return this._rewriteToSaveAsync() // Nothing was written
     this._hasUnfinishedLine = false
+    this._expected = { size, id, crc, isChanged: this._expected.isChanged || isChanged, isReported: this._expected.isReported }
+    // Other browser tabs may save, but if everything is gone, the datafile only has this save now
+    if (this._expected.isChanged && (isGone || !isShared())) this._warnAboutChange(isGone)
+  }
+
+  /**
+   * Save a change which was already made in memory by rewriting the whole datafile.
+   * @return {Promise<void>} If it rejects, the datafile is still the previous one
+   * @private
+   */
+  async _rewriteToSaveAsync () {
+    try {
+      await this.compactAsync()
+    } catch (err) {
+      // Only flushing the folder has failed, and appending wouldn't flush anything either
+      if (!err?.datafileReplaced) throw err
+    }
   }
 
   /**
@@ -3955,20 +4694,23 @@ class Persistence {
    * @property {boolean} [unique]
    * @property {boolean} [sparse]
    * @property {?number} [expireAfterSeconds]
+   * @property {boolean} [wasList] Whether the datafile has a list as `fieldName`, as up to our 2.1.0
    */
 
   /**
    * Parse one line of the datafile. Only returns a promise if the hook does, and never throws or rejects, so that no
    * rejection is left unhandled while the lines before this one are being awaited.
-   * @param {string} line
-   * @param {number} [i] Which of its candidates to start with. The first one which can be read is used
+   * @param {string[]} candidates What the line can stand for. The first one which can be read is used
+   * @param {number} [i] Which one to start with
    * @return {?document|Promise<?document>} null if the line can't be read
    * @private
    */
-  _parseLine (line, i = 0) {
-    const candidates = getCandidates(line)
-    const onFailure = () => i + 1 < candidates.length ? this._parseLine(line, i + 1) : null
-    const parse = serialized => model.deserialize(serialized) ?? onFailure() // null if that's what the hook returned
+  _parseLine (candidates, i = 0) {
+    const onFailure = () => i + 1 < candidates.length ? this._parseLine(candidates, i + 1) : null
+    const parse = serialized => {
+      const text = `${serialized}` // A hook can return an object which converts to the string, or null
+      return parseCheckLine(text) ?? model.deserialize(text) ?? onFailure()
+    }
 
     try {
       const serialized = this.beforeDeserialization(candidates[i])
@@ -3980,9 +4722,39 @@ class Persistence {
   }
 
   /**
+   * Tell whether a line can only be read because the hook ignores its zero bytes, as one for Base64 does, or stops at the first one, as
+   * one for hex does. Other hooks can write zero bytes themselves.
+   * @param {string} line
+   * @return {Promise<boolean>}
+   * @private
+   */
+  async _ignoresZerosAsync (line) {
+    const readAsync = async part => {
+      try {
+        return `${await this.beforeDeserialization(part)}`
+      } catch (_) {
+        return null
+      }
+    }
+    const text = await readAsync(line)
+    return text !== null && (text === await readAsync(line.split('\0').join('')) || text === await readAsync(line.slice(0, line.indexOf('\0'))))
+  }
+
+  /**
+   * What a datafile holds.
+   * @typedef contents
+   * @property {document[]} data
+   * @property {Object.<string, rawIndex>} indexes With their names as keys
+   * @property {number} dataLength How many lines count, which are all except check lines, empty lines and those of an unfinished save
+   * @property {checkReport} report
+   * @property {fileState} [state] The size and the checksum of what was read, and which file it was
+   * @private
+   */
+
+  /**
    * Turn the text of a datafile into the corresponding documents and indexes, and remember how it ends.
    * @param {Iterable<string>|AsyncIterable<string>} chunks Text of the datafile, cut anywhere
-   * @return {Promise<{data: document[], indexes: Object.<string, rawIndex>}>}
+   * @return {Promise<contents>}
    * @private
    */
   async _parseAsync (chunks) {
@@ -3993,46 +4765,62 @@ class Persistence {
     let hasOwnLine = false
     let foreignItems = 0 // Lines which can be read, but contain nothing NeDB knows
     let hasUnfinishedLine = false
+    let hasEmptyLine = false
+    let nbLines = 0
+
+    const reader = new CheckReader(doc => {
+      dataLength += 1
+      if (doc === null) corruptItems += 1
+      else if (doc._id !== undefined) {
+        // Different _ids can be the same once converted to strings, e.g. 1 and '1'. Strings don't have to be serialized, which takes
+        // long: all others start with `{` here
+        const id = typeof doc._id === 'string' ? `"${doc._id}` : model.serialize({ _id: doc._id })
+        if (doc.$$deleted === true) docs.delete(id)
+        else docs.set(id, doc)
+      } else if (doc.$$indexCreated && doc.$$indexCreated.fieldName != null) indexes.set(String(doc.$$indexCreated.fieldName), doc.$$indexCreated)
+      else if (typeof doc.$$indexRemoved === 'string' || Array.isArray(doc.$$indexRemoved)) {
+        // Version 4.1.2 of @seald-io/nedb wrote the list of fields given to removeIndex, in any order. Up to our 2.1.0, a list was
+        // a path, also in $$indexCreated, so it only removes the index which was created with the same one
+        const indexName = getIndexName(doc.$$indexRemoved)
+        if (!Array.isArray(indexes.get(indexName)?.fieldName)) indexes.delete(indexName)
+        indexes.delete(String(doc.$$indexRemoved))
+      } else if (!isOwnLine(doc) && !isEmpty(doc)) foreignItems += 1
+    }, this._hasHooks)
 
     for await (const { lines, unfinished } of readLines(chunks)) {
-      if (unfinished) hasUnfinishedLine = true
-      const parsedLines = lines
-        .filter(line => !getCandidates(line).includes('')) // empty lines
-        .map(line => this._parseLine(line)) // starts the hooks of all these lines, so they can run in parallel
-
-      for (const parsedLine of parsedLines) {
-        const doc = parsedLine instanceof Promise ? await parsedLine : parsedLine
-
-        if (doc === null && unfinished) {
-          // Loading rewrites the file, which would empty one that never was a datafile. Without hooks, what a crash leaves of
-          // a first line starts with `{`, or with NUL after a power cut. And JSON escapes `\r`, so a line which contains it
-          // is several lines of another system
-          const line = getCandidates(lines[0]).pop()
-          const canBeDatafile = hasOwnLine || this._hasHooks || (['{', '\0'].includes(line[0]) && !line.includes('\r'))
-          // The process stopped while writing this line, so its save was never confirmed
-          if (canBeDatafile) continue
+      const parsedLines = []
+      for (const line of lines) {
+        nbLines += 1
+        for (const part of unfinished ? reader.splitEnd(line) : [line]) {
+          const candidates = getCandidates(part)
+          if (candidates.includes('')) hasEmptyLine = true
+          // Starts the hooks of all these lines, so they can run in parallel
+          else parsedLines.push({ candidates, lineNumber: nbLines, parsed: this._parseLine(candidates) })
         }
+      }
+      if (unfinished) hasUnfinishedLine = true
 
-        dataLength += 1
+      for (const { candidates, lineNumber, parsed } of parsedLines) {
+        const doc = parsed instanceof Promise ? await parsed : parsed
         hasOwnLine = hasOwnLine || (doc !== null && isOwnLine(doc))
-        if (doc === null) corruptItems += 1
-        else if (doc._id !== undefined) {
-          const id = model.serialize({ _id: doc._id }) // Different _ids can be the same once converted to strings, e.g. 1 and '1'
-          if (doc.$$deleted === true) docs.delete(id)
-          else docs.set(id, doc)
-        } else if (doc.$$indexCreated && doc.$$indexCreated.fieldName != null) indexes.set(String(doc.$$indexCreated.fieldName), doc.$$indexCreated)
-        else if (typeof doc.$$indexRemoved === 'string' || Array.isArray(doc.$$indexRemoved)) {
-          // Version 4.1.2 of @seald-io/nedb wrote the list of fields given to removeIndex, in any order. Up to our 2.1.0, a list was
-          // a path, also in $$indexCreated, so it only removes the index which was created with the same one
-          const indexName = getIndexName(doc.$$indexRemoved)
-          if (!Array.isArray(indexes.get(indexName)?.fieldName)) indexes.delete(indexName)
-          indexes.delete(String(doc.$$indexRemoved))
-        } else if (!isOwnLine(doc) && !isEmpty(doc)) foreignItems += 1
+
+        // A last line which was only partly written doesn't count. But loading rewrites the file, which would empty one that never
+        // was a datafile. Without hooks, what a crash leaves of a first line starts with `{`, or with NUL after a power cut. And
+        // JSON escapes `\r`, so a line which contains it is several lines of another system
+        const line = candidates[0]
+        const text = candidates[candidates.length - 1]
+        const isUnfinished = unfinished && (hasOwnLine || this._hasHooks || (['{', '\0'].includes(text[0]) && !text.includes('\r')))
+        // A line which has its checksum is as it was written. So this only costs time for check lines, and for lines without one
+        const hidesDamage = this._hasHooks && !isUnfinished && line.includes('\0') && !reader.isListed(line) && await this._ignoresZerosAsync(line)
+        reader.add(candidates, doc, lineNumber, isUnfinished, hidesDamage)
       }
     }
+    const report = reader.end()
+    if (hasEmptyLine) report.isPlain = false
 
     // Also if this is refused, now or later. If only reading fails, what was known before is still right
     this._hasUnfinishedLine = hasUnfinishedLine
+    this._mustCopy = report.isSaveUnfinished || report.damaged > 0
 
     // Our 2.1.0 and version 4.1.2 of @seald-io/nedb also wrote such lines, e.g. `"a"` for `insert('a')`. But without any other
     // line, it's more likely another kind of file, which loading would empty
@@ -4042,37 +4830,22 @@ class Persistence {
     }
 
     // A bit lenient on corruption
-    if (dataLength > 0) {
-      const corruptionRate = corruptItems / dataLength
-      if (corruptionRate > this.corruptAlertThreshold) {
-        const error = new Error(`${Math.floor(100 * corruptionRate)}% of the data file is corrupt, more than given corruptAlertThreshold (${Math.floor(100 * this.corruptAlertThreshold)}%). Cautiously refusing to start NeDB to prevent dataloss.`)
-        error.corruptionRate = corruptionRate
-        error.corruptItems = corruptItems
-        error.dataLength = dataLength
-        throw error
-      }
+    const corruptionRate = dataLength > 0 ? corruptItems / dataLength : 0
+    let problem = null
+    if (corruptionRate > this.corruptAlertThreshold) {
+      problem = `${Math.floor(100 * corruptionRate)}% of the data file is corrupt, more than given corruptAlertThreshold (${Math.floor(100 * this.corruptAlertThreshold)}%)`
+    } else if (report.damaged > 0 && this.corruptAlertThreshold <= 0) {
+      problem = `The data file is damaged, and the given corruptAlertThreshold is 0: ${describeDamage(report)}`
+    }
+    if (problem) {
+      const error = new Error(`${problem}. Cautiously refusing to start NeDB to prevent dataloss.`)
+      error.corruptionRate = corruptionRate
+      error.corruptItems = corruptItems
+      error.dataLength = dataLength
+      throw error
     }
 
-    const indexesByName = new Map()
-    for (const options of indexes.values()) {
-      // Up to our 2.1.0, a list was the path to a single field
-      if (Array.isArray(options.fieldName)) {
-        // For a nested field, its expiry never worked. It must not start to delete documents now
-        if (options.fieldName.length > 1) delete options.expireAfterSeconds
-        options.fieldName = options.fieldName.join('.')
-      }
-
-      const other = indexesByName.get(options.fieldName)
-      if (other) {
-        // There could be an index on the same path as a string, too. The one which replaces both refuses what one of them did
-        const uniques = [other, options].filter(({ unique }) => unique)
-        options.unique = uniques.length > 0
-        options.sparse = (options.unique ? uniques : [other, options]).every(({ sparse }) => sparse)
-        options.expireAfterSeconds = options.expireAfterSeconds ?? other.expireAfterSeconds
-      }
-      indexesByName.set(options.fieldName, options)
-    }
-    return { data: Array.from(docs.values()), indexes: Object.fromEntries(indexesByName) }
+    return { data: Array.from(docs.values()), indexes: mergeIndexes(indexes.values()), dataLength, report }
   }
 
   /**
@@ -4080,7 +4853,7 @@ class Persistence {
    *
    * Do not use directly, it should only used by a {@link Datastore} instance.
    * @param {string} rawData database file
-   * @return {Promise<{data: document[], indexes: Object.<string, rawIndex>}>}
+   * @return {Promise<contents>}
    * @async
    * @private
    */
@@ -4098,7 +4871,7 @@ class Persistence {
    *
    * Do not use directly, it should only used by a {@link Datastore} instance.
    * @param {Readable} rawStream
-   * @return {Promise<{data: document[], indexes: Object.<string, rawIndex>}>}
+   * @return {Promise<contents>}
    * @async
    * @private
    */
@@ -4112,13 +4885,14 @@ class Persistence {
    * Load the database
    * 1) Read the datafile, or create it if it doesn't exist
    * 2) Create all indexes and fill them with the documents
-   * 3) Compact the database
-   *
-   * All data is persisted right away, which has the effect of compacting the database file
-   * This operation is very quick at startup for a big collection (60ms for ~10k docs)
+   * 3) Compact the datafile, unless a rewrite would write the same again
    *
    * If reading fails, or an index refuses the documents, nothing changes. If only the rewrite fails, memory keeps what was read,
-   * since that is what the datafile holds.
+   * since that is what the datafile holds. The next save rewrites it if it can differ from memory. If a damaged datafile can't be
+   * copied and rewritten, it is the same, but the load succeeds.
+   *
+   * If something else changes the datafile before the rewrite, all of this starts again, but the third time, the load succeeds without
+   * the rewrite. Otherwise a datafile which takes long to read couldn't be loaded while another program saves all the time.
    *
    * Do not use directly as it does not use the [Executor]{@link Datastore.executor}, use {@link Datastore#loadDatabaseAsync} instead.
    * @return {Promise<void>}
@@ -4133,41 +4907,146 @@ class Persistence {
     }
     await this._testHooksAsync() // Before anything is created or rewritten
     await Persistence.ensureParentDirectoryExistsAsync(this.filename, this.modes.dirMode)
-    // Otherwise what another browser tab saves between the read and the rewrite would be lost
-    await storage.withLockAsync(this.filename, () => this._readAndRewriteAsync())
 
-    for (const [indexName, { turns }] of this.db._unsavedIndexes) {
-      if (turns === 0) this.db._unsavedIndexes.delete(indexName)
+    const before = { indexes: this.db.indexes, ttlIndexes: this.db.ttlIndexes }
+    const { _expected, _mustRewrite, _unsavedIndexes, _unreported } = this
+    const dropped = []
+    let isReplaced = false
+    try {
+      // Otherwise what another browser tab saves between the read and the rewrite would be lost. The browser holds the lock of the
+      // datafile meanwhile, which each append takes, too. So nothing in here may wait for an append to the same datafile
+      await storage.withLockAsync(this.filename, async () => {
+        for (let reads = 1; ; reads += 1) {
+          const start = Date.now()
+          if (await this._readAndRewriteAsync(dropped, reads === MAX_READS)) return
+          // Nothing of what was read counts anymore, also if the next reading fails
+          Object.assign(this.db, before)
+          Object.assign(this, { _expected, _mustRewrite, _unsavedIndexes, _unreported })
+          dropped.length = 0
+          await this._waitForOtherRewriteAsync(1000 + 2 * (Date.now() - start))
+        }
+      })
+      this._endLoading()
+    } catch (err) {
+      isReplaced = Boolean(err?.datafileReplaced)
+      throw err
+    } finally {
+      this.isEndingLoad = false
+      for (const { indexName, reason } of dropped) {
+        if (this.isLoaded || isReplaced) {
+          warn(this.db, 'index-dropped', `The index "${indexName}" was dropped: ${reason}`, { indexName })
+        } else if (before.indexes[indexName]) {
+          // Nothing uses it yet, and the next load tries again to create it
+          this.db.indexes[indexName] = before.indexes[indexName]
+          if (indexName in before.ttlIndexes) this.db.ttlIndexes[indexName] = before.ttlIndexes[indexName]
+        }
+      }
     }
-    this._endLoading()
   }
 
   /**
-   * Put the contents of the datafile in place of what is in memory, and compact it. A browser holds the lock of the datafile
-   * meanwhile, which each append takes, too. So nothing in here may wait for an append to the same datafile.
+   * Put the contents of the datafile in place of what is in memory, and compact it, unless that would write the same again.
+   * @param {Array.<{indexName: string, reason: string}>} dropped Gets the indexes which were left out, also if the rewrite fails
+   * @param {boolean} isLastTry Whether the load succeeds without the rewrite if something else has changed the datafile
+   * @return {Promise<boolean>} `false` if something else has changed the datafile, so that it has to be read again
+   * @private
+   */
+  async _readAndRewriteAsync (dropped, isLastTry) {
+    const contents = await this._readAsync()
+    this.isEndingLoad = true
+    const { report } = contents
+    try {
+      dropped.push(...this.db._replaceContents(contents))
+    } catch (err) {
+      if (report.damaged === 0) throw err
+      // Without a line which can't be read, a document can have an old value back, which another one has taken since. This is a new
+      // error, since the stack of the other one, which is printed if nobody handles it, would keep its message
+      throw Object.assign(new Error(`${err.message}. The datafile is damaged, which can be the reason: ${describeDamage(report)}`), err)
+    }
+    this._expected = contents.state
+    // If the rewrite fails, the datafile still has what was left out or dropped. After an append, an unfinished save would count as
+    // damage, and come back. But if it only has old lines, the next save must not replace what another browser tab has saved since
+    this._unsavedIndexes = this.db._findUnsavedIndexes(contents.indexes)
+    this._mustRewrite = this._mustCopy || this._unsavedIndexes.size > 0
+    this._unreported = report
+    if (await this._isCompactAsync(contents)) {
+      this._onSaved(null)
+      this._emitCompactionDone()
+      return true
+    }
+    try {
+      await this.persistCachedDatabaseAsync()
+      return true
+    } catch (err) {
+      const isChanged = err?.errorType === 'datafileChanged'
+      if (!isChanged && !this._mustCopy) throw err
+      if (isChanged && !isLastTry) return false
+      // The documents can be read at least. If something else changes the datafile all the time, it is as if it had done so for the
+      // last time right after this load
+      this._warnAboutDamage(null, isChanged ? NOT_REPAIRED : `The file could not be copied and rewritten (${getReason(err)}), so nothing in it was changed. Each save tries that again, and fails until both work.`)
+      // An app which starts to encrypt would otherwise think that nothing in the datafile can be read anymore
+      if (isChanged) this._warnAboutChange()
+      return true
+    }
+  }
+
+  /**
+   * Let another program finish its rewrite. Otherwise, several which load the datafile at the same time would delete each other's
+   * temporary file each time, and none of them could compact the datafile.
+   * @param {number} maxTime In milliseconds, since that program can also have crashed
    * @return {Promise<void>}
    * @private
    */
-  async _readAndRewriteAsync () {
+  async _waitForOtherRewriteAsync (maxTime) {
+    const end = Date.now() + maxTime
+    while (await storage.existsAsync(`${this.filename}~`) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10))
+  }
+
+  /**
+   * Tell what the last load has found wrong in the datafile, unless that was done. This has to come once the datafile is replaced, or
+   * the load succeeds without that. If it fails, the next one finds the same again.
+   * @param {?string} copy Name of the copy of the datafile as it was before
+   * @param {string} [failure] A sentence which tells that it couldn't be replaced
+   * @private
+   */
+  _warnAboutDamage (copy, failure) {
+    const report = this._unreported
+    if (!report) return
+    this._unreported = null
+    const original = `${copy ? ` The file as it was before is kept as ${copy}.` : ''}${failure ? ` ${failure}` : ''}`
+
+    if (report.isSaveUnfinished) {
+      warn(this.db, 'incomplete-save', `The end of ${this.filename} is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, all of it was left out. In a file from an older version of NeDB, only its last line was. Please check which of your last changes are there before you make them again.${original}`, { copy })
+    }
+    if (report.damaged > 0) {
+      warn(this.db, 'damaged', `The datafile ${this.filename} was damaged, or something else has changed it. Before loading, ${describeDamage(report)}. Every document which could be read was kept. Please check your documents, and use a backup if some are missing or wrong.${original}`, { count: report.damaged, lines: report.damagedLines, copy })
+    }
+  }
+
+  /**
+   * Read the datafile, or create it if it doesn't exist.
+   * @return {Promise<contents>}
+   * @private
+   */
+  async _readAsync () {
     await storage.ensureDatafileIntegrityAsync(this.filename, this.modes.fileMode)
 
-    let treatedData
     if (storage.readFileStream) {
       // Server side
+      // Before reading: if the file is replaced in between, its contents are compared later. The other way round, a new file would count
+      // as the one which was read
+      const id = (await storage.getStateAsync(this.filename))?.id ?? null
       const fileStream = storage.readFileStream(this.filename, {
         encoding: 'utf8',
         mode: this.modes.fileMode,
         highWaterMark: 1024 * 1024 // Hooks run in parallel within a chunk, the default of 64 KB makes slow ones wait too often
       })
-      treatedData = await this.treatRawStreamAsync(fileStream)
-    } else {
-      // Browser
-      const rawData = await storage.readFileAsync(this.filename, { encoding: 'utf8', mode: this.modes.fileMode })
-      treatedData = await this.treatRawData(rawData)
+      const contents = await this.treatRawStreamAsync(fileStream)
+      return { ...contents, state: { size: fileStream.bytesRead, id, crc: fileStream.crc } }
     }
-
-    this._droppedIndexes = this.db._replaceContents(treatedData)
-    await this.persistCachedDatabaseAsync()
+    // Browser
+    const rawData = await storage.readFileAsync(this.filename, { encoding: 'utf8', mode: this.modes.fileMode })
+    return { ...await this.treatRawData(rawData), state: { size: rawData.length, id: null, crc: customUtils.crc32(rawData) } }
   }
 
   /**
@@ -4235,11 +5114,7 @@ module.exports = Persistence
  * @module tree
  * @private
  */
-const BTree = (__webpack_require__(636)["default"])
-
-// sorted-btree can't delete the key NaN, because it checks with !== that the key it deletes is still the same. NaN is equal
-// to null in NeDB's order, which compareKeys has to keep to, so it is stored as null
-const toStored = key => Number.isNaN(key) ? null : key
+const { TreeOfBee } = __webpack_require__(88)
 
 /**
  * @private
@@ -4248,12 +5123,24 @@ class SortedTree {
   /**
    * @param {object} options
    * @param {boolean} [options.unique = false] Refuse a second document under the same key
-   * @param {function(*, *): number} options.compareKeys Order of the keys, returning -1, 0 or 1
+   * @param {function(*, *): number} options.compareKeys Order of the keys, returning -1, 0 or 1. It has to be that of NeDB,
+   * which tree-of-bee has built in: it is only asked about lists, objects, bounds, and which keys are equal to null
    */
   constructor ({ unique = false, compareKeys }) {
     this.unique = unique
     this._compare = compareKeys
-    this._tree = new BTree(undefined, this._compare)
+    // Without compareObjects, NaN and null would differ inside of lists and objects, and a unique index would accept both
+    this._tree = new TreeOfBee(null, { compareObjects: this._compare })
+  }
+
+  /**
+   * NaN and invalid dates are equal to null in NeDB's order, but not in that of tree-of-bee, so they are stored as null
+   * @param {*} key
+   * @return {*} The key as stored in the tree
+   * @private
+   */
+  _toStored (key) {
+    return this._compare(key, null) === 0 ? null : key
   }
 
   /**
@@ -4262,10 +5149,10 @@ class SortedTree {
    * @throws {Error} if the tree is unique and holds a document under this key. The tree is unchanged then.
    */
   insert (key, doc) {
-    const stored = toStored(key)
+    const stored = this._toStored(key)
     const docs = this._tree.get(stored)
 
-    if (docs === undefined) this._tree.set(stored, [doc])
+    if (docs === undefined) this._tree.insert(stored, [doc])
     else if (this.unique) {
       const err = new Error(`Can't insert key ${JSON.stringify(key)}, it violates the unique constraint`)
       err.key = key
@@ -4281,14 +5168,13 @@ class SortedTree {
    * @param {document} doc All its occurrences are deleted
    */
   delete (key, doc) {
-    const stored = toStored(key)
+    const stored = this._toStored(key)
     const docs = this._tree.get(stored)
     if (docs === undefined || !docs.includes(doc)) return
 
     const rest = docs.filter(d => d !== doc)
-    // A new array, so that one which search returned earlier doesn't change. Not with `set`, which would also replace the
-    // stored key by this one: equal, but another object than the one the tree holds in its inner nodes
-    if (rest.length > 0) this._tree.editRange(stored, stored, true, () => ({ value: rest }))
+    // A new array, so that one which search returned earlier doesn't change
+    if (rest.length > 0) this._tree.set(stored, rest)
     else this._tree.delete(stored)
   }
 
@@ -4297,7 +5183,7 @@ class SortedTree {
    * @return {document[]} The stored array itself, so that adding to it changes the tree, or an empty array
    */
   search (key) {
-    return this._tree.get(toStored(key)) || []
+    return this._tree.get(this._toStored(key)) || []
   }
 
   /**
@@ -4312,15 +5198,19 @@ class SortedTree {
   betweenBounds (query) {
     const lower = this._tighterBound(query, '$gt', '$gte', 1)
     const upper = this._tighterBound(query, '$lt', '$lte', -1)
-    const res = []
+    const range = {}
 
-    // Without a lowest key, or with undefined, which is the smallest one, this starts at the beginning
-    for (const [key, docs] of this._tree.entries(lower?.key)) {
-      if (lower && !lower.inclusive && this._compare(key, lower.key) === 0) continue
-      if (upper) {
-        const comparison = this._compare(key, upper.key)
-        if (comparison > 0 || (comparison === 0 && !upper.inclusive)) break
-      }
+    // Undefined is the lowest key, but for the range it means that there is no bound
+    if (upper && upper.key === undefined) {
+      const isIncluded = upper.inclusive && (!lower || (lower.inclusive && lower.key === undefined))
+      return isIncluded ? this.search(undefined).slice() : []
+    }
+    if (upper) range[upper.inclusive ? 'lte' : 'lt'] = upper.key
+    if (lower && lower.key !== undefined) range[lower.inclusive ? 'gte' : 'gt'] = lower.key
+    else if (lower && !lower.inclusive) range.gte = null // The lowest key above undefined
+
+    const res = []
+    for (const [, docs] of this._tree.range(range)) {
       for (const doc of docs) res.push(doc)
     }
 
@@ -4338,17 +5228,17 @@ class SortedTree {
   _tighterBound (query, exclusive, inclusive, direction) {
     const has = name => Object.prototype.hasOwnProperty.call(query, name)
 
-    if (has(inclusive) && (!has(exclusive) || direction * this._compare(toStored(query[inclusive]), toStored(query[exclusive])) > 0)) {
-      return { key: toStored(query[inclusive]), inclusive: true }
+    if (has(inclusive) && (!has(exclusive) || direction * this._compare(this._toStored(query[inclusive]), this._toStored(query[exclusive])) > 0)) {
+      return { key: this._toStored(query[inclusive]), inclusive: true }
     }
-    return has(exclusive) ? { key: toStored(query[exclusive]), inclusive: false } : null
+    return has(exclusive) ? { key: this._toStored(query[exclusive]), inclusive: false } : null
   }
 
   /**
-   * @param {function({key: *, data: document[]})} fn Called for every key, in order
+   * @param {function({key: *, data: document[]})} fn Called for every key, in order. Instead of a Date, it gets an equal one
    */
   executeOnEveryNode (fn) {
-    this._tree.forEachPair((key, data) => { fn({ key, data }) })
+    this._tree.forEach((data, key) => { fn({ key, data }) })
   }
 
   /**
@@ -4511,6 +5401,26 @@ const callBack = (promise, callback) => {
   )
 }
 
+/**
+ * Say that something else has changed the datafile, which a load does, too.
+ * @param {string} filename
+ * @return {string}
+ * @alias module:utils.describeChange
+ */
+const describeChange = filename => `Something else has changed the datafile ${filename}. For example, another program, another browser tab or a second datastore with the same filename has saved something, or has loaded the file, which compacts it.`
+
+/**
+ * Make the error for a rewrite which would delete what something else has written to the datafile.
+ * @param {string} filename
+ * @return {Error}
+ * @alias module:utils.createChangedError
+ */
+const createChangedError = filename => {
+  const error = new Error(`${describeChange(filename)} It was not rewritten, since that could delete changes. To continue with what is in the file, call loadDatabase again. Or, in Node.js, move the file away to keep what is in memory: the next save writes all of it to a new file.`)
+  error.errorType = 'datafileChanged'
+  return error
+}
+
 // The messages of the deprecations which were already reported
 const reportedDeprecations = new Set()
 
@@ -4537,6 +5447,8 @@ module.exports.defer = defer
 module.exports.toError = toError
 module.exports.callBack = callBack
 module.exports.giveWayAsync = giveWayAsync
+module.exports.describeChange = describeChange
+module.exports.createChangedError = createChangedError
 module.exports.deprecate = deprecate
 module.exports.uniq = uniq
 module.exports.isDate = isDate
@@ -7904,1598 +8816,1849 @@ module.exports = localforage_js;
 
 /***/ },
 
-/***/ 636
-(__unused_webpack_module, exports) {
+/***/ 923
+(module) {
 
 "use strict";
 
-var __extends = (this && this.__extends) || (function () {
-    var extendStatics = function (d, b) {
-        extendStatics = Object.setPrototypeOf ||
-            ({ __proto__: [] } instanceof Array && function (d, b) { d.__proto__ = b; }) ||
-            function (d, b) { for (var p in b) if (Object.prototype.hasOwnProperty.call(b, p)) d[p] = b[p]; };
-        return extendStatics(d, b);
-    };
-    return function (d, b) {
-        if (typeof b !== "function" && b !== null)
-            throw new TypeError("Class extends value " + String(b) + " is not a constructor or null");
-        extendStatics(d, b);
-        function __() { this.constructor = d; }
-        d.prototype = b === null ? Object.create(b) : (__.prototype = b.prototype, new __());
-    };
-})();
-Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.EmptyBTree = exports.check = exports.areOverlapping = exports.sumChildSizes = exports.BNodeInternal = exports.BNode = exports.asSet = exports["default"] = exports.BTree = exports.fixMaxSize = exports.simpleComparator = exports.defaultComparator = void 0;
-/**
- * Compares DefaultComparables to form a strict partial ordering.
- *
- * Handles +/-0 and NaN like Map: NaN is equal to NaN, and -0 is equal to +0.
- *
- * Arrays are compared using '<' and '>', which may cause unexpected equality:
- * for example [1] will be considered equal to ['1'].
- *
- * Two objects with equal valueOf compare the same, but compare unequal to
- * primitives that have the same value.
- */
-function defaultComparator(a, b) {
-    // Special case finite numbers first for performance.
-    // Note that the trick of using 'a - b' and checking for NaN to detect non-numbers
-    // does not work if the strings are numeric (ex: "5"). This would leading most 
-    // comparison functions using that approach to fail to have transitivity.
-    if (Number.isFinite(a) && Number.isFinite(b)) {
-        return a - b;
-    }
-    // The default < and > operators are not totally ordered. To allow types to be mixed
-    // in a single collection, compare types and order values of different types by type.
-    var ta = typeof a;
-    var tb = typeof b;
-    if (ta !== tb) {
-        return ta < tb ? -1 : 1;
-    }
-    if (ta === 'object') {
-        // standardized JavaScript bug: null is not an object, but typeof says it is
-        if (a === null)
-            return b === null ? 0 : -1;
-        else if (b === null)
-            return 1;
-        a = a.valueOf();
-        b = b.valueOf();
-        ta = typeof a;
-        tb = typeof b;
-        // Deal with the two valueOf()s producing different types
-        if (ta !== tb) {
-            return ta < tb ? -1 : 1;
-        }
-    }
-    // a and b are now the same type, and will be a number, string or array 
-    // (which we assume holds numbers or strings), or something unsupported.
-    if (a < b)
-        return -1;
-    if (a > b)
-        return 1;
-    if (a === b)
-        return 0;
-    // Order NaN less than other numbers
-    if (Number.isNaN(a))
-        return Number.isNaN(b) ? 0 : -1;
-    else if (Number.isNaN(b))
-        return 1;
-    // This could be two objects (e.g. [7] and ['7']) that aren't ordered
-    return Array.isArray(a) ? 0 : Number.NaN;
-}
-exports.defaultComparator = defaultComparator;
-;
-function simpleComparator(a, b) {
-    return a > b ? 1 : a < b ? -1 : 0;
-}
-exports.simpleComparator = simpleComparator;
-;
-/** Sanitizes a requested max node size.
- *  @internal */
-function fixMaxSize(maxNodeSize) {
-    return maxNodeSize >= 4 ? Math.min(maxNodeSize | 0, 256) : 32;
-}
-exports.fixMaxSize = fixMaxSize;
-/**
- * A reasonably fast collection of key-value pairs with a powerful API.
- * Largely compatible with the standard Map. BTree is a B+ tree data structure,
- * so the collection is sorted by key.
- *
- * B+ trees tend to use memory more efficiently than hashtables such as the
- * standard Map, especially when the collection contains a large number of
- * items. However, maintaining the sort order makes them modestly slower:
- * O(log size) rather than O(1). This B+ tree implementation supports O(1)
- * fast cloning. It also supports freeze(), which can be used to ensure that
- * a BTree is not changed accidentally.
- *
- * Confusingly, the ES6 Map.forEach(c) method calls c(value,key) instead of
- * c(key,value), in contrast to other methods such as set() and entries()
- * which put the key first. I can only assume that the order was reversed on
- * the theory that users would usually want to examine values and ignore keys.
- * BTree's forEach() therefore works the same way, but a second method
- * `.forEachPair((key,value)=>{...})` is provided which sends you the key
- * first and the value second; this method is slightly faster because it is
- * the "native" for-each method for this class.
- *
- * Out of the box, BTree supports keys that are numbers, strings, arrays of
- * numbers/strings, Date, and objects that have a valueOf() method returning a
- * number or string. Other data types, such as arrays of Date or custom
- * objects, require a custom comparator, which you must pass as the second
- * argument to the constructor (the first argument is an optional list of
- * initial items). Symbols cannot be used as keys because they are unordered
- * (one Symbol is never "greater" or "less" than another).
- *
- * @example
- * Given a {name: string, age: number} object, you can create a tree sorted by
- * name and then by age like this:
- *
- *     var tree = new BTree(undefined, (a, b) => {
- *       if (a.name > b.name)
- *         return 1; // Return a number >0 when a > b
- *       else if (a.name < b.name)
- *         return -1; // Return a number <0 when a < b
- *       else // names are equal (or incomparable)
- *         return a.age - b.age; // Return >0 when a.age > b.age
- *     });
- *
- *     tree.set({name:"Bill", age:17}, "happy");
- *     tree.set({name:"Fran", age:40}, "busy & stressed");
- *     tree.set({name:"Bill", age:55}, "recently laid off");
- *     tree.forEachPair((k, v) => {
- *       console.log(`Name: ${k.name} Age: ${k.age} Status: ${v}`);
- *     });
- *
- * @description
- * The "range" methods (`forEach, forRange, editRange`) will return the number
- * of elements that were scanned. In addition, the callback can return {break:R}
- * to stop early and return R from the outer function.
- *
- * - TODO: Test performance of preallocating values array at max size
- * - TODO: Add fast initialization when a sorted array is provided to constructor
- *
- * For more documentation see https://github.com/qwertie/btree-typescript
- *
- * Are you a C# developer? You might like the similar data structures I made for C#:
- * BDictionary, BList, etc. See http://core.loyc.net/collections/
- *
- * @author David Piepgrass
- */
-var BTree = /** @class */ (function () {
-    /**
-     * Initializes an empty B+ tree.
-     * @param compare Custom function to compare pairs of elements in the tree.
-     *   If not specified, defaultComparator will be used which is valid as long as K extends DefaultComparable.
-     * @param entries A set of key-value pairs to initialize the tree
-     * @param maxNodeSize Branching factor (maximum items or children per node)
-     *   Must be in range 4..256. If undefined or <4 then default is used; if >256 then 256.
-     */
-    function BTree(entries, compare, maxNodeSize) {
-        this._root = EmptyLeaf;
-        this._maxNodeSize = fixMaxSize(maxNodeSize);
-        this._compare = compare || defaultComparator;
-        if (entries)
-            this.setPairs(entries);
-    }
-    Object.defineProperty(BTree.prototype, "size", {
-        /////////////////////////////////////////////////////////////////////////////
-        // ES6 Map<K,V> methods /////////////////////////////////////////////////////
-        /** Gets the number of key-value pairs in the tree. */
-        get: function () { return this._root.size(); },
-        enumerable: false,
-        configurable: true
-    });
-    Object.defineProperty(BTree.prototype, "length", {
-        /** Gets the number of key-value pairs in the tree. */
-        get: function () { return this.size; },
-        enumerable: false,
-        configurable: true
-    });
-    Object.defineProperty(BTree.prototype, "isEmpty", {
-        /** Returns true iff the tree contains no key-value pairs. */
-        get: function () { return this._root.size() === 0; },
-        enumerable: false,
-        configurable: true
-    });
-    /** Releases the tree so that its size is 0. */
-    BTree.prototype.clear = function () {
-        this._root = EmptyLeaf;
-    };
-    /** Runs a function for each key-value pair, in order from smallest to
-     *  largest key. For compatibility with ES6 Map, the argument order to
-     *  the callback is backwards: value first, then key. Call forEachPair
-     *  instead to receive the key as the first argument.
-     * @param thisArg If provided, this parameter is assigned as the `this`
-     *        value for each callback.
-     * @returns the number of values that were sent to the callback,
-     *        or the R value if the callback returned {break:R}. */
-    BTree.prototype.forEach = function (callback, thisArg) {
-        var _this = this;
-        if (thisArg !== undefined)
-            callback = callback.bind(thisArg);
-        return this.forEachPair(function (k, v) { return callback(v, k, _this); });
-    };
-    /** Runs a function for each key-value pair, in order from smallest to
-     *  largest key. The callback can return {break:R} (where R is any value
-     *  except undefined) to stop immediately and return R from forEachPair.
-     * @param onFound A function that is called for each key-value pair. This
-     *        function can return {break:R} to stop early with result R.
-     *        The reason that you must return {break:R} instead of simply R
-     *        itself is for consistency with editRange(), which allows
-     *        multiple actions, not just breaking.
-     * @param initialCounter This is the value of the third argument of
-     *        `onFound` the first time it is called. The counter increases
-     *        by one each time `onFound` is called. Default value: 0
-     * @returns the number of pairs sent to the callback (plus initialCounter,
-     *        if you provided one). If the callback returned {break:R} then
-     *        the R value is returned instead. */
-    BTree.prototype.forEachPair = function (callback, initialCounter) {
-        var low = this.minKey(), high = this.maxKey();
-        return this.forRange(low, high, true, callback, initialCounter);
-    };
-    /**
-     * Finds a pair in the tree and returns the associated value.
-     * @param defaultValue a value to return if the key was not found.
-     * @returns the value, or defaultValue if the key was not found.
-     * @description Computational complexity: O(log size)
-     */
-    BTree.prototype.get = function (key, defaultValue) {
-        return this._root.get(key, defaultValue, this);
-    };
-    /**
-     * Adds or overwrites a key-value pair in the B+ tree.
-     * @param key the key is used to determine the sort order of
-     *        data in the tree.
-     * @param value data to associate with the key (optional)
-     * @param overwrite Whether to overwrite an existing key-value pair
-     *        (default: true). If this is false and there is an existing
-     *        key-value pair then this method has no effect.
-     * @returns true if a new key-value pair was added.
-     * @description Computational complexity: O(log size)
-     * Note: when overwriting a previous entry, the key is updated
-     * as well as the value. This has no effect unless the new key
-     * has data that does not affect its sort order.
-     */
-    BTree.prototype.set = function (key, value, overwrite) {
-        if (this._root.isShared)
-            this._root = this._root.clone();
-        var result = this._root.set(key, value, overwrite, this);
-        if (result === true || result === false)
-            return result;
-        // Root node has split, so create a new root node.
-        var children = [this._root, result];
-        this._root = new BNodeInternal(children, sumChildSizes(children));
-        return true;
-    };
-    /**
-     * Returns true if the key exists in the B+ tree, false if not.
-     * Use get() for best performance; use has() if you need to
-     * distinguish between "undefined value" and "key not present".
-     * @param key Key to detect
-     * @description Computational complexity: O(log size)
-     */
-    BTree.prototype.has = function (key) {
-        return this.forRange(key, key, true, undefined) !== 0;
-    };
-    /**
-     * Removes a single key-value pair from the B+ tree.
-     * @param key Key to find
-     * @returns true if a pair was found and removed, false otherwise.
-     * @description Computational complexity: O(log size)
-     */
-    BTree.prototype.delete = function (key) {
-        return this.editRange(key, key, true, DeleteRange) !== 0;
-    };
-    BTree.prototype.with = function (key, value, overwrite) {
-        var nu = this.clone();
-        return nu.set(key, value, overwrite) || overwrite ? nu : this;
-    };
-    /** Returns a copy of the tree with the specified key-value pairs set. */
-    BTree.prototype.withPairs = function (pairs, overwrite) {
-        var nu = this.clone();
-        return nu.setPairs(pairs, overwrite) !== 0 || overwrite ? nu : this;
-    };
-    /** Returns a copy of the tree with the specified keys present.
-     *  @param keys The keys to add. If a key is already present in the tree,
-     *         neither the existing key nor the existing value is modified.
-     *  @param returnThisIfUnchanged if true, returns this if all keys already
-     *  existed. Performance note: due to the architecture of this class, all
-     *  node(s) leading to existing keys are cloned even if the collection is
-     *  ultimately unchanged.
-    */
-    BTree.prototype.withKeys = function (keys, returnThisIfUnchanged) {
-        var nu = this.clone(), changed = false;
-        for (var i = 0; i < keys.length; i++)
-            changed = nu.set(keys[i], undefined, false) || changed;
-        return returnThisIfUnchanged && !changed ? this : nu;
-    };
-    /** Returns a copy of the tree with the specified key removed.
-     * @param returnThisIfUnchanged if true, returns this if the key didn't exist.
-     *  Performance note: due to the architecture of this class, node(s) leading
-     *  to where the key would have been stored are cloned even when the key
-     *  turns out not to exist and the collection is unchanged.
-     */
-    BTree.prototype.without = function (key, returnThisIfUnchanged) {
-        return this.withoutRange(key, key, true, returnThisIfUnchanged);
-    };
-    /** Returns a copy of the tree with the specified keys removed.
-     * @param returnThisIfUnchanged if true, returns this if none of the keys
-     *  existed. Performance note: due to the architecture of this class,
-     *  node(s) leading to where the key would have been stored are cloned
-     *  even when the key turns out not to exist.
-     */
-    BTree.prototype.withoutKeys = function (keys, returnThisIfUnchanged) {
-        var nu = this.clone();
-        return nu.deleteKeys(keys) || !returnThisIfUnchanged ? nu : this;
-    };
-    /**
-     * Returns a copy of the tree with the specified range of keys removed.
-     * @description Computational complexity: O(log size + number of items removed).
-     *   To remove a large range in O(log size) time regardless of how many items it contains,
-     *   use `BTreeEx`, whose `withoutRange` overrides this one, or the standalone `withoutRange`
-     *   in `sorted-btree/extended/withoutRange`.
-     */
-    BTree.prototype.withoutRange = function (low, high, includeHigh, returnThisIfUnchanged) {
-        var nu = this.clone();
-        if (nu.deleteRange(low, high, includeHigh) === 0 && returnThisIfUnchanged)
-            return this;
-        return nu;
-    };
-    /** Returns a copy of the tree with pairs removed whenever the callback
-     *  function returns false. `where()` is a synonym for this method. */
-    BTree.prototype.filter = function (callback, returnThisIfUnchanged) {
-        var nu = this.greedyClone();
-        var del;
-        nu.editAll(function (k, v, i) {
-            if (!callback(k, v, i))
-                return del = Delete;
-        });
-        if (!del && returnThisIfUnchanged)
-            return this;
-        return nu;
-    };
-    /** Returns a copy of the tree with all values altered by a callback function. */
-    BTree.prototype.mapValues = function (callback) {
-        var tmp = {};
-        var nu = this.greedyClone();
-        nu.editAll(function (k, v, i) {
-            return tmp.value = callback(v, k, i), tmp;
-        });
-        return nu;
-    };
-    BTree.prototype.reduce = function (callback, initialValue) {
-        var i = 0, p = initialValue;
-        var it = this.entries(this.minKey(), ReusedArray), next;
-        while (!(next = it.next()).done)
-            p = callback(p, next.value, i++, this);
-        return p;
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Iterator methods /////////////////////////////////////////////////////////
-    /** Returns an iterator that provides items in order (ascending order if
-     *  the collection's comparator uses ascending order, as is the default.)
-     *  @param lowestKey First key to be iterated, or undefined to start at
-     *         minKey(). If the specified key doesn't exist then iteration
-     *         starts at the next higher key (according to the comparator).
-     *  @param reusedArray Optional array used repeatedly to store key-value
-     *         pairs, to avoid creating a new array on every iteration.
-     */
-    BTree.prototype.entries = function (lowestKey, reusedArray) {
-        var info = this.findPath(lowestKey);
-        if (info === undefined)
-            return iterator();
-        var nodequeue = info.nodequeue, nodeindex = info.nodeindex, leaf = info.leaf;
-        var state = reusedArray !== undefined ? 1 : 0;
-        var i = (lowestKey === undefined ? -1 : leaf.indexOf(lowestKey, 0, this._compare) - 1);
-        return iterator(function () {
-            jump: for (;;) {
-                switch (state) {
-                    case 0:
-                        if (++i < leaf.keys.length)
-                            return { done: false, value: [leaf.keys[i], leaf.values[i]] };
-                        state = 2;
-                        continue;
-                    case 1:
-                        if (++i < leaf.keys.length) {
-                            reusedArray[0] = leaf.keys[i], reusedArray[1] = leaf.values[i];
-                            return { done: false, value: reusedArray };
-                        }
-                        state = 2;
-                    case 2:
-                        // Advance to the next leaf node
-                        for (var level = -1;;) {
-                            if (++level >= nodequeue.length) {
-                                state = 3;
-                                continue jump;
-                            }
-                            if (++nodeindex[level] < nodequeue[level].length)
-                                break;
-                        }
-                        for (; level > 0; level--) {
-                            nodequeue[level - 1] = nodequeue[level][nodeindex[level]].children;
-                            nodeindex[level - 1] = 0;
-                        }
-                        leaf = nodequeue[0][nodeindex[0]];
-                        i = -1;
-                        state = reusedArray !== undefined ? 1 : 0;
-                        continue;
-                    case 3:
-                        return { done: true, value: undefined };
-                }
-            }
-        });
-    };
-    /** Returns an iterator that provides items in reversed order.
-     *  @param highestKey Key at which to start iterating, or undefined to
-     *         start at maxKey(). If the specified key doesn't exist then iteration
-     *         starts at the next lower key (according to the comparator).
-     *  @param reusedArray Optional array used repeatedly to store key-value
-     *         pairs, to avoid creating a new array on every iteration.
-     *  @param skipHighest Iff this flag is true and the highestKey exists in the
-     *         collection, the pair matching highestKey is skipped, not iterated.
-     */
-    BTree.prototype.entriesReversed = function (highestKey, reusedArray, skipHighest) {
-        if (highestKey === undefined) {
-            highestKey = this.maxKey();
-            skipHighest = undefined;
-            if (highestKey === undefined)
-                return iterator(); // collection is empty
-        }
-        var _a = this.findPath(highestKey) || this.findPath(this.maxKey()), nodequeue = _a.nodequeue, nodeindex = _a.nodeindex, leaf = _a.leaf;
-        check(!nodequeue[0] || leaf === nodequeue[0][nodeindex[0]], "wat!");
-        var i = leaf.indexOf(highestKey, 0, this._compare);
-        if (!skipHighest && i < leaf.keys.length && this._compare(leaf.keys[i], highestKey) <= 0)
-            i++;
-        var state = reusedArray !== undefined ? 1 : 0;
-        return iterator(function () {
-            jump: for (;;) {
-                switch (state) {
-                    case 0:
-                        if (--i >= 0)
-                            return { done: false, value: [leaf.keys[i], leaf.values[i]] };
-                        state = 2;
-                        continue;
-                    case 1:
-                        if (--i >= 0) {
-                            reusedArray[0] = leaf.keys[i], reusedArray[1] = leaf.values[i];
-                            return { done: false, value: reusedArray };
-                        }
-                        state = 2;
-                    case 2:
-                        // Advance to the next leaf node
-                        for (var level = -1;;) {
-                            if (++level >= nodequeue.length) {
-                                state = 3;
-                                continue jump;
-                            }
-                            if (--nodeindex[level] >= 0)
-                                break;
-                        }
-                        for (; level > 0; level--) {
-                            nodequeue[level - 1] = nodequeue[level][nodeindex[level]].children;
-                            nodeindex[level - 1] = nodequeue[level - 1].length - 1;
-                        }
-                        leaf = nodequeue[0][nodeindex[0]];
-                        i = leaf.keys.length;
-                        state = reusedArray !== undefined ? 1 : 0;
-                        continue;
-                    case 3:
-                        return { done: true, value: undefined };
-                }
-            }
-        });
-    };
-    /* Used by entries() and entriesReversed() to prepare to start iterating.
-     * It develops a "node queue" for each non-leaf level of the tree.
-     * Levels are numbered "bottom-up" so that level 0 is a list of leaf
-     * nodes from a low-level non-leaf node. The queue at a given level L
-     * consists of nodequeue[L] which is the children of a BNodeInternal,
-     * and nodeindex[L], the current index within that child list, such
-     * such that nodequeue[L-1] === nodequeue[L][nodeindex[L]].children.
-     * (However inside this function the order is reversed.)
-     */
-    BTree.prototype.findPath = function (key) {
-        var nextnode = this._root;
-        var nodequeue, nodeindex;
-        if (nextnode.isLeaf) {
-            nodequeue = EmptyArray, nodeindex = EmptyArray; // avoid allocations
-        }
-        else {
-            nodequeue = [], nodeindex = [];
-            for (var d = 0; !nextnode.isLeaf; d++) {
-                nodequeue[d] = nextnode.children;
-                nodeindex[d] = key === undefined ? 0 : nextnode.indexOf(key, 0, this._compare);
-                if (nodeindex[d] >= nodequeue[d].length)
-                    return; // first key > maxKey()
-                nextnode = nodequeue[d][nodeindex[d]];
-            }
-            nodequeue.reverse();
-            nodeindex.reverse();
-        }
-        return { nodequeue: nodequeue, nodeindex: nodeindex, leaf: nextnode };
-    };
-    /** Returns a new iterator for iterating the keys of each pair in ascending order.
-     *  @param firstKey: Minimum key to include in the output. */
-    BTree.prototype.keys = function (firstKey) {
-        var it = this.entries(firstKey, ReusedArray);
-        return iterator(function () {
-            var n = it.next();
-            if (n.value)
-                n.value = n.value[0];
-            return n;
-        });
-    };
-    /** Returns a new iterator for iterating the values of each pair in order by key.
-     *  @param firstKey: Minimum key whose associated value is included in the output. */
-    BTree.prototype.values = function (firstKey) {
-        var it = this.entries(firstKey, ReusedArray);
-        return iterator(function () {
-            var n = it.next();
-            if (n.value)
-                n.value = n.value[1];
-            return n;
-        });
-    };
-    Object.defineProperty(BTree.prototype, "maxNodeSize", {
-        /////////////////////////////////////////////////////////////////////////////
-        // Additional methods ///////////////////////////////////////////////////////
-        /** Returns the maximum number of children/values before nodes will split. */
-        get: function () {
-            return this._maxNodeSize;
-        },
-        enumerable: false,
-        configurable: true
-    });
-    /** Gets the lowest key in the tree. Complexity: O(log size) */
-    BTree.prototype.minKey = function () { return this._root.minKey(); };
-    /** Gets the highest key in the tree. Complexity: O(1) */
-    BTree.prototype.maxKey = function () { return this._root.maxKey(); };
-    /** Gets the key-value pair at the specified position in sorted order,
-     *  e.g. getPairAt(0) returns the pair with the lowest key and
-     *  getPairAt(size - 1) returns the pair with the highest key.
-     *  Complexity: O(log size)
-     * @param index Zero-based position of the pair to get.
-     * @param reusedArray Optional array used repeatedly to store key-value pairs, to
-     *        avoid creating a new array each time you call this method.
-     * @returns the pair at the given index, or undefined if the index is not
-     *        an integer in the range 0 <= index < size.
-     */
-    BTree.prototype.getPairAt = function (index, reusedArray) {
-        if (!(index >= 0 && index < this._root.size()) || index !== Math.floor(index))
-            return undefined;
-        var node = this._root;
-        while (!node.isLeaf) {
-            var children = node.children;
-            var i = 0;
-            for (var childSize = children[0].size(); index >= childSize; childSize = children[++i].size())
-                index -= childSize;
-            node = children[i];
-        }
-        reusedArray = reusedArray || [];
-        reusedArray[0] = node.keys[index];
-        reusedArray[1] = node.values[index];
-        return reusedArray;
-    };
-    /** Quickly clones the tree by marking the root node as shared.
-     *  Both copies remain editable. When you modify either copy, any
-     *  nodes that are shared (or potentially shared) between the two
-     *  copies are cloned so that the changes do not affect other copies.
-     *  This is known as copy-on-write behavior, or "lazy copying". */
-    BTree.prototype.clone = function () {
-        this._root.isShared = true;
-        var result = new BTree(undefined, this._compare, this._maxNodeSize);
-        result._root = this._root;
-        return result;
-    };
-    /** Performs a greedy clone, immediately duplicating any nodes that are
-     *  not currently marked as shared, in order to avoid marking any
-     *  additional nodes as shared.
-     *  @param force Clone all nodes, even shared ones.
-     */
-    BTree.prototype.greedyClone = function (force) {
-        var result = new BTree(undefined, this._compare, this._maxNodeSize);
-        result._root = this._root.greedyClone(force);
-        return result;
-    };
-    /** Gets an array filled with the contents of the tree, sorted by key */
-    BTree.prototype.toArray = function (maxLength) {
-        if (maxLength === void 0) { maxLength = 0x7FFFFFFF; }
-        var min = this.minKey(), max = this.maxKey();
-        if (min !== undefined)
-            return this.getRange(min, max, true, maxLength);
-        return [];
-    };
-    /** Gets an array of all keys, sorted */
-    BTree.prototype.keysArray = function () {
-        var results = [];
-        this._root.forRange(this.minKey(), this.maxKey(), true, false, this, 0, function (k, v) { results.push(k); });
-        return results;
-    };
-    /** Gets an array of all values, sorted by key */
-    BTree.prototype.valuesArray = function () {
-        var results = [];
-        this._root.forRange(this.minKey(), this.maxKey(), true, false, this, 0, function (k, v) { results.push(v); });
-        return results;
-    };
-    /** Gets a string representing the tree's data based on toArray(). */
-    BTree.prototype.toString = function () {
-        return this.toArray().toString();
-    };
-    /** Stores a key-value pair only if the key doesn't already exist in the tree.
-     * @returns true if a new key was added
-    */
-    BTree.prototype.setIfNotPresent = function (key, value) {
-        return this.set(key, value, false);
-    };
-    /** Returns the next pair whose key is larger than the specified key (or undefined if there is none).
-     * If key === undefined, this function returns the lowest pair.
-     * @param key The key to search for.
-     * @param reusedArray Optional array used repeatedly to store key-value pairs, to
-     * avoid creating a new array on every iteration.
-     */
-    BTree.prototype.nextHigherPair = function (key, reusedArray) {
-        reusedArray = reusedArray || [];
-        if (key === undefined) {
-            return this._root.minPair(reusedArray);
-        }
-        return this._root.getPairOrNextHigher(key, this._compare, false, reusedArray);
-    };
-    /** Returns the next key larger than the specified key, or undefined if there is none.
-     *  Also, nextHigherKey(undefined) returns the lowest key.
-     */
-    BTree.prototype.nextHigherKey = function (key) {
-        var p = this.nextHigherPair(key, ReusedArray);
-        return p && p[0];
-    };
-    /** Returns the next pair whose key is smaller than the specified key (or undefined if there is none).
-     *  If key === undefined, this function returns the highest pair.
-     * @param key The key to search for.
-     * @param reusedArray Optional array used repeatedly to store key-value pairs, to
-     *        avoid creating a new array each time you call this method.
-     */
-    BTree.prototype.nextLowerPair = function (key, reusedArray) {
-        reusedArray = reusedArray || [];
-        if (key === undefined) {
-            return this._root.maxPair(reusedArray);
-        }
-        return this._root.getPairOrNextLower(key, this._compare, false, reusedArray);
-    };
-    /** Returns the next key smaller than the specified key, or undefined if there is none.
-     *  Also, nextLowerKey(undefined) returns the highest key.
-     */
-    BTree.prototype.nextLowerKey = function (key) {
-        var p = this.nextLowerPair(key, ReusedArray);
-        return p && p[0];
-    };
-    /** Returns the key-value pair associated with the supplied key if it exists
-     *  or the pair associated with the next lower pair otherwise. If there is no
-     *  next lower pair, undefined is returned.
-     * @param key The key to search for.
-     * @param reusedArray Optional array used repeatedly to store key-value pairs, to
-     *        avoid creating a new array each time you call this method.
-     * */
-    BTree.prototype.getPairOrNextLower = function (key, reusedArray) {
-        return this._root.getPairOrNextLower(key, this._compare, true, reusedArray || []);
-    };
-    /** Returns the key-value pair associated with the supplied key if it exists
-     *  or the pair associated with the next lower pair otherwise. If there is no
-     *  next lower pair, undefined is returned.
-     * @param key The key to search for.
-     * @param reusedArray Optional array used repeatedly to store key-value pairs, to
-     *        avoid creating a new array each time you call this method.
-     * */
-    BTree.prototype.getPairOrNextHigher = function (key, reusedArray) {
-        return this._root.getPairOrNextHigher(key, this._compare, true, reusedArray || []);
-    };
-    /** Edits the value associated with a key in the tree, if it already exists.
-     * @returns true if the key existed, false if not.
-    */
-    BTree.prototype.changeIfPresent = function (key, value) {
-        return this.editRange(key, key, true, function (k, v) { return ({ value: value }); }) !== 0;
-    };
-    /**
-     * Builds an array of pairs from the specified range of keys, sorted by key.
-     * Each returned pair is also an array: pair[0] is the key, pair[1] is the value.
-     * @param low The first key in the array will be greater than or equal to `low`.
-     * @param high This method returns when a key larger than this is reached.
-     * @param includeHigh If the `high` key is present, its pair will be included
-     *        in the output if and only if this parameter is true. Note: if the
-     *        `low` key is present, it is always included in the output.
-     * @param maxLength Length limit. getRange will stop scanning the tree when
-     *                  the array reaches this size.
-     * @description Computational complexity: O(result.length + log size)
-     */
-    BTree.prototype.getRange = function (low, high, includeHigh, maxLength) {
-        if (maxLength === void 0) { maxLength = 0x3FFFFFF; }
-        var results = [];
-        if (maxLength <= 0)
-            return results;
-        this._root.forRange(low, high, includeHigh, false, this, 0, function (k, v) {
-            results.push([k, v]);
-            return results.length >= maxLength ? Break : undefined;
-        });
-        return results;
-    };
-    /** Adds all pairs from a list of key-value pairs.
-     * @param pairs Pairs to add to this tree. If there are duplicate keys,
-     *        later pairs currently overwrite earlier ones (e.g. [[0,1],[0,7]]
-     *        associates 0 with 7.)
-     * @param overwrite Whether to overwrite pairs that already exist (if false,
-     *        pairs[i] is ignored when the key pairs[i][0] already exists.)
-     * @returns The number of pairs added to the collection.
-     * @description Computational complexity: O(pairs.length * log(size + pairs.length))
-     */
-    BTree.prototype.setPairs = function (pairs, overwrite) {
-        var added = 0;
-        for (var i = 0; i < pairs.length; i++)
-            if (this.set(pairs[i][0], pairs[i][1], overwrite))
-                added++;
-        return added;
-    };
-    /**
-     * Scans the specified range of keys, in ascending order by key.
-     * Note: the callback `onFound` must not insert or remove items in the
-     * collection. Doing so may cause incorrect data to be sent to the
-     * callback afterward.
-     * @param low The first key scanned will be greater than or equal to `low`.
-     * @param high Scanning stops when a key larger than this is reached.
-     * @param includeHigh If the `high` key is present, `onFound` is called for
-     *        that final pair if and only if this parameter is true.
-     * @param onFound A function that is called for each key-value pair. This
-     *        function can return {break:R} to stop early with result R.
-     * @param initialCounter Initial third argument of onFound. This value
-     *        increases by one each time `onFound` is called. Default: 0
-     * @returns The number of values found, or R if the callback returned
-     *        `{break:R}` to stop early.
-     * @description Computational complexity: O(number of items scanned + log size)
-     */
-    BTree.prototype.forRange = function (low, high, includeHigh, onFound, initialCounter) {
-        var r = this._root.forRange(low, high, includeHigh, false, this, initialCounter || 0, onFound);
-        return typeof r === "number" ? r : r.break;
-    };
-    /**
-     * Scans and potentially modifies values for a subsequence of keys.
-     * Note: the callback `onFound` should ideally be a pure function.
-     *   Specfically, it must not insert items, call clone(), or change
-     *   the collection except via return value; out-of-band editing may
-     *   cause an exception or may cause incorrect data to be sent to
-     *   the callback (duplicate or missed items). It must not cause a
-     *   clone() of the collection, otherwise the clone could be modified
-     *   by changes requested by the callback.
-     * @param low The first key scanned will be greater than or equal to `low`.
-     * @param high Scanning stops when a key larger than this is reached.
-     * @param includeHigh If the `high` key is present, `onFound` is called for
-     *        that final pair if and only if this parameter is true.
-     * @param onFound A function that is called for each key-value pair. This
-     *        function can return `{value:v}` to change the value associated
-     *        with the current key, `{delete:true}` to delete the current pair,
-     *        `{break:R}` to stop early with result R, or it can return nothing
-     *        (undefined or {}) to cause no effect and continue iterating.
-     *        `{break:R}` can be combined with one of the other two commands.
-     *        The third argument `counter` is the number of items iterated
-     *        previously; it equals 0 when `onFound` is called the first time.
-     * @returns The number of values scanned, or R if the callback returned
-     *        `{break:R}` to stop early.
-     * @description
-     *   Computational complexity: O(number of items scanned + log size)
-     *   Note: if the tree has been cloned with clone(), any shared
-     *   nodes are copied before `onFound` is called. This takes O(n) time
-     *   where n is proportional to the amount of shared data scanned.
-     */
-    BTree.prototype.editRange = function (low, high, includeHigh, onFound, initialCounter) {
-        var root = this._root;
-        if (root.isShared)
-            this._root = root = root.clone();
-        try {
-            var r = root.forRange(low, high, includeHigh, true, this, initialCounter || 0, onFound);
-            return typeof r === "number" ? r : r.break;
-        }
-        finally {
-            var isShared = void 0;
-            while (root.keys.length <= 1 && !root.isLeaf) {
-                isShared || (isShared = root.isShared);
-                this._root = root = root.keys.length === 0 ? EmptyLeaf :
-                    root.children[0];
-            }
-            // If any ancestor of the new root was shared, the new root must also be shared
-            if (isShared) {
-                root.isShared = true;
-            }
-        }
-    };
-    /** Same as `editRange` except that the callback is called for all pairs. */
-    BTree.prototype.editAll = function (onFound, initialCounter) {
-        return this.editRange(this.minKey(), this.maxKey(), true, onFound, initialCounter);
-    };
-    /**
-     * Removes a range of key-value pairs from the B+ tree.
-     * @param low The first key scanned will be greater than or equal to `low`.
-     * @param high Scanning stops when a key larger than this is reached.
-     * @param includeHigh Specifies whether the `high` key, if present, is deleted.
-     * @returns The number of key-value pairs that were deleted.
-     * @description Computational complexity: O(log size + number of items deleted).
-     *   To remove a large range in O(log size) time regardless of how many items it contains,
-     *   see `BTreeEx.withoutRange` or the standalone `withoutRange` in `sorted-btree/extended/withoutRange`.
-     *   Unlike this method, they return a new tree rather than modifying this one.
-     */
-    BTree.prototype.deleteRange = function (low, high, includeHigh) {
-        return this.editRange(low, high, includeHigh, DeleteRange);
-    };
-    /** Deletes a series of keys from the collection. */
-    BTree.prototype.deleteKeys = function (keys) {
-        for (var i = 0, r = 0; i < keys.length; i++)
-            if (this.delete(keys[i]))
-                r++;
-        return r;
-    };
-    Object.defineProperty(BTree.prototype, "height", {
-        /** Gets the height of the tree: the number of internal nodes between the
-         *  BTree object and its leaf nodes (zero if there are no internal nodes). */
-        get: function () {
-            var node = this._root;
-            var height = -1;
-            while (node) {
-                height++;
-                node = node.isLeaf ? undefined : node.children[0];
-            }
-            return height;
-        },
-        enumerable: false,
-        configurable: true
-    });
-    /** Makes the object read-only to ensure it is not accidentally modified.
-     *  Freezing does not have to be permanent; unfreeze() reverses the effect.
-     *  This is accomplished by replacing mutator functions with a function
-     *  that throws an Error. Compared to using a property (e.g. this.isFrozen)
-     *  this implementation gives better performance in non-frozen BTrees.
-     */
-    BTree.prototype.freeze = function () {
-        var t = this;
-        // Note: all other mutators ultimately call set() or editRange() 
-        //       so we don't need to override those others.
-        t.clear = t.set = t.editRange = function () {
-            throw new Error("Attempted to modify a frozen BTree");
-        };
-    };
-    /** Ensures mutations are allowed, reversing the effect of freeze(). */
-    BTree.prototype.unfreeze = function () {
-        // @ts-ignore "The operand of a 'delete' operator must be optional."
-        //            (wrong: delete does not affect the prototype.)
-        delete this.clear;
-        // @ts-ignore
-        delete this.set;
-        // @ts-ignore
-        delete this.editRange;
-    };
-    Object.defineProperty(BTree.prototype, "isFrozen", {
-        /** Returns true if the tree appears to be frozen. */
-        get: function () {
-            return this.hasOwnProperty('editRange');
-        },
-        enumerable: false,
-        configurable: true
-    });
-    /** Scans the tree for signs of serious bugs (e.g. this.size doesn't match
-     *  number of elements, internal nodes not caching max element properly...).
-     *  Computational complexity: O(number of nodes). This method validates cached size
-     *  information and, optionally, the ordering of keys (including leaves), which
-     *  takes more time to check (O(size), which is technically the same big-O). */
-    BTree.prototype.checkValid = function (checkOrdering) {
-        if (checkOrdering === void 0) { checkOrdering = false; }
-        var size = this._root.checkValid(0, this, 0, checkOrdering)[0];
-        check(size === this.size, "size mismatch: counted ", size, "but stored", this.size);
-    };
-    return BTree;
-}());
-exports.BTree = BTree;
-exports["default"] = BTree;
-/** A TypeScript helper function that simply returns its argument, typed as
- *  `ISortedSet<K>` if the BTree implements it, as it does if `V extends undefined`.
- *  If `V` cannot be `undefined`, it returns `unknown` instead. Or at least, that
- *  was the intention, but TypeScript is acting weird and may return `ISortedSet<K>`
- *  even if `V` can't be `undefined` (discussion: btree-typescript issue #14) */
-function asSet(btree) {
-    return btree;
-}
-exports.asSet = asSet;
-if (Symbol && Symbol.iterator) // iterator is equivalent to entries()
-    BTree.prototype[Symbol.iterator] = BTree.prototype.entries;
-BTree.prototype.where = BTree.prototype.filter;
-BTree.prototype.setRange = BTree.prototype.setPairs;
-BTree.prototype.add = BTree.prototype.set; // for compatibility with ISetSink<K>
-function iterator(next) {
-    if (next === void 0) { next = (function () { return ({ done: true, value: undefined }); }); }
-    var result = { next: next };
-    if (Symbol && Symbol.iterator)
-        result[Symbol.iterator] = function () { return this; };
-    return result;
-}
-/** @internal */
-var BNode = /** @class */ (function () {
-    function BNode(keys, values) {
-        if (keys === void 0) { keys = []; }
-        this.keys = keys;
-        this.values = values || undefVals;
-        this.isShared = undefined;
-    }
-    Object.defineProperty(BNode.prototype, "isLeaf", {
-        get: function () { return this.children === undefined; },
-        enumerable: false,
-        configurable: true
-    });
-    BNode.prototype.size = function () {
-        return this.keys.length;
-    };
-    ///////////////////////////////////////////////////////////////////////////
-    // Shared methods /////////////////////////////////////////////////////////
-    BNode.prototype.maxKey = function () {
-        return this.keys[this.keys.length - 1];
-    };
-    // If key not found, returns i^failXor where i is the insertion index.
-    // Callers that don't care whether there was a match will set failXor=0.
-    BNode.prototype.indexOf = function (key, failXor, cmp) {
-        var keys = this.keys;
-        var lo = 0, hi = keys.length, mid = hi >> 1;
-        while (lo < hi) {
-            var c = cmp(keys[mid], key);
-            if (c < 0)
-                lo = mid + 1;
-            else if (c > 0) // key < keys[mid]
-                hi = mid;
-            else if (c === 0)
-                return mid;
-            else {
-                // c is NaN or otherwise invalid
-                if (key === key) // at least the search key is not NaN
-                    return keys.length;
-                else
-                    throw new Error("BTree: NaN was used as a key");
-            }
-            mid = (lo + hi) >> 1;
-        }
-        return mid ^ failXor;
-        // Unrolled version: benchmarks show same speed, not worth using
-        /*var i = 1, c: number = 0, sum = 0;
-        if (keys.length >= 4) {
-          i = 3;
-          if (keys.length >= 8) {
-            i = 7;
-            if (keys.length >= 16) {
-              i = 15;
-              if (keys.length >= 32) {
-                i = 31;
-                if (keys.length >= 64) {
-                  i = 127;
-                  i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 64 : -64;
-                  sum += c;
-                  i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 32 : -32;
-                  sum += c;
-                }
-                i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 16 : -16;
-                sum += c;
-              }
-              i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 8 : -8;
-              sum += c;
-            }
-            i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 4 : -4;
-            sum += c;
-          }
-          i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 2 : -2;
-          sum += c;
-        }
-        i += (c = i < keys.length ? cmp(keys[i], key) : 1) < 0 ? 1 : -1;
-        c = i < keys.length ? cmp(keys[i], key) : 1;
-        sum += c;
-        if (c < 0) {
-          ++i;
-          c = i < keys.length ? cmp(keys[i], key) : 1;
-          sum += c;
-        }
-        if (sum !== sum) {
-          if (key === key) // at least the search key is not NaN
-            return keys.length ^ failXor;
-          else
-            throw new Error("BTree: NaN was used as a key");
-        }
-        return c === 0 ? i : i ^ failXor;*/
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Leaf Node: misc //////////////////////////////////////////////////////////
-    BNode.prototype.minKey = function () {
-        return this.keys[0];
-    };
-    BNode.prototype.minPair = function (reusedArray) {
-        if (this.keys.length === 0)
-            return undefined;
-        reusedArray[0] = this.keys[0];
-        reusedArray[1] = this.values[0];
-        return reusedArray;
-    };
-    BNode.prototype.maxPair = function (reusedArray) {
-        if (this.keys.length === 0)
-            return undefined;
-        var lastIndex = this.keys.length - 1;
-        reusedArray[0] = this.keys[lastIndex];
-        reusedArray[1] = this.values[lastIndex];
-        return reusedArray;
-    };
-    BNode.prototype.clone = function () {
-        var v = this.values;
-        return new BNode(this.keys.slice(0), v === undefVals ? v : v.slice(0));
-    };
-    BNode.prototype.greedyClone = function (force) {
-        return this.isShared && !force ? this : this.clone();
-    };
-    BNode.prototype.get = function (key, defaultValue, tree) {
-        var i = this.indexOf(key, -1, tree._compare);
-        return i < 0 ? defaultValue : this.values[i];
-    };
-    BNode.prototype.getPairOrNextLower = function (key, compare, inclusive, reusedArray) {
-        var i = this.indexOf(key, -1, compare);
-        var indexOrLower = i < 0 ? ~i - 1 : (inclusive ? i : i - 1);
-        if (indexOrLower >= 0) {
-            reusedArray[0] = this.keys[indexOrLower];
-            reusedArray[1] = this.values[indexOrLower];
-            return reusedArray;
-        }
-        return undefined;
-    };
-    BNode.prototype.getPairOrNextHigher = function (key, compare, inclusive, reusedArray) {
-        var i = this.indexOf(key, -1, compare);
-        var indexOrLower = i < 0 ? ~i : (inclusive ? i : i + 1);
-        var keys = this.keys;
-        if (indexOrLower < keys.length) {
-            reusedArray[0] = keys[indexOrLower];
-            reusedArray[1] = this.values[indexOrLower];
-            return reusedArray;
-        }
-        return undefined;
-    };
-    BNode.prototype.checkValid = function (depth, tree, baseIndex, checkOrdering) {
-        var kL = this.keys.length, vL = this.values.length;
-        check(this.values === undefVals ? kL <= vL : kL === vL, "keys/values length mismatch: depth", depth, "with lengths", kL, vL, "and baseIndex", baseIndex);
-        // Note: we don't check for "node too small" because sometimes a node
-        // can legitimately have size 1. This occurs if there is a batch 
-        // deletion, leaving a node of size 1, and the siblings are full so
-        // it can't be merged with adjacent nodes. However, the parent will
-        // verify that the average node size is at least half of the maximum.
-        check(depth == 0 || kL > 0, "empty leaf at depth", depth, "and baseIndex", baseIndex);
-        if (checkOrdering === true) {
-            for (var i = 1; i < kL; i++) {
-                var c = tree._compare(this.keys[i - 1], this.keys[i]);
-                check(c < 0, "keys out of order at depth", depth, "and baseIndex", baseIndex + i - 1, ": ", this.keys[i - 1], " !< ", this.keys[i]);
-            }
-        }
-        return [kL, this.keys[0], this.keys[kL - 1]];
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Leaf Node: set & node splitting //////////////////////////////////////////
-    BNode.prototype.set = function (key, value, overwrite, tree) {
-        var i = this.indexOf(key, -1, tree._compare);
-        if (i < 0) {
-            // key does not exist yet
-            i = ~i;
-            if (this.keys.length < tree._maxNodeSize) {
-                return this.insertInLeaf(i, key, value, tree);
-            }
-            else {
-                // This leaf node is full and must split
-                var newRightSibling = this.splitOffRightSide(), target = this;
-                if (i > this.keys.length) {
-                    i -= this.keys.length;
-                    target = newRightSibling;
-                }
-                target.insertInLeaf(i, key, value, tree);
-                return newRightSibling;
-            }
-        }
-        else {
-            // Key already exists
-            if (overwrite !== false) {
-                if (value !== undefined)
-                    this.reifyValues();
-                // usually this is a no-op, but some users may wish to edit the key
-                this.keys[i] = key;
-                this.values[i] = value;
-            }
-            return false;
-        }
-    };
-    /** Whether this leaf has its own values array instead of the shared undefined array. */
-    BNode.prototype.hasValues = function () {
-        return this.values !== undefVals;
-    };
-    BNode.prototype.reifyValues = function () {
-        if (this.values === undefVals)
-            return this.values = this.values.slice(0, this.keys.length);
-        return this.values;
-    };
-    BNode.prototype.insertInLeaf = function (i, key, value, tree) {
-        this.keys.splice(i, 0, key);
-        if (this.values === undefVals) {
-            while (undefVals.length < tree._maxNodeSize)
-                undefVals.push(undefined);
-            if (value === undefined) {
-                return true;
-            }
-            else {
-                this.values = undefVals.slice(0, this.keys.length - 1);
-            }
-        }
-        this.values.splice(i, 0, value);
-        return true;
-    };
-    BNode.prototype.takeFromRight = function (rhs) {
-        // Reminder: parent node must update its copy of key for this node
-        // assert: neither node is shared
-        // assert rhs.keys.length > (maxNodeSize/2 && this.keys.length<maxNodeSize)
-        var v = this.values;
-        if (rhs.values === undefVals) {
-            if (v !== undefVals)
-                v.push(undefined);
-        }
-        else {
-            v = this.reifyValues();
-            v.push(rhs.values.shift());
-        }
-        this.keys.push(rhs.keys.shift());
-    };
-    BNode.prototype.takeFromLeft = function (lhs) {
-        // Reminder: parent node must update its copy of key for this node
-        // assert: neither node is shared
-        // assert rhs.keys.length > (maxNodeSize/2 && this.keys.length<maxNodeSize)
-        var v = this.values;
-        if (lhs.values === undefVals) {
-            if (v !== undefVals)
-                v.unshift(undefined);
-        }
-        else {
-            v = this.reifyValues();
-            v.unshift(lhs.values.pop());
-        }
-        this.keys.unshift(lhs.keys.pop());
-    };
-    BNode.prototype.splitOffRightSide = function () {
-        // Reminder: parent node must update its copy of key for this node
-        var half = this.keys.length >> 1, keys = this.keys.splice(half);
-        var values = this.values === undefVals ? undefVals : this.values.splice(half);
-        return new BNode(keys, values);
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Leaf Node: scanning & deletions //////////////////////////////////////////
-    BNode.prototype.forRange = function (low, high, includeHigh, editMode, tree, count, onFound) {
-        var cmp = tree._compare;
-        var iLow, iHigh;
-        if (high === low) {
-            if (!includeHigh)
-                return count;
-            iHigh = (iLow = this.indexOf(low, -1, cmp)) + 1;
-            if (iLow < 0)
-                return count;
-        }
-        else {
-            iLow = this.indexOf(low, 0, cmp);
-            iHigh = this.indexOf(high, -1, cmp);
-            if (iHigh < 0)
-                iHigh = ~iHigh;
-            else if (includeHigh === true)
-                iHigh++;
-        }
-        var keys = this.keys, values = this.values;
-        if (onFound !== undefined) {
-            for (var i = iLow; i < iHigh; i++) {
-                var key = keys[i];
-                var result = onFound(key, values[i], count++);
-                if (result !== undefined) {
-                    if (editMode === true) {
-                        if (key !== keys[i] || this.isShared === true)
-                            throw new Error("BTree illegally changed or cloned in editRange");
-                        if (result.delete) {
-                            this.keys.splice(i, 1);
-                            if (this.values !== undefVals)
-                                this.values.splice(i, 1);
-                            i--;
-                            iHigh--;
-                        }
-                        else if (result.hasOwnProperty('value')) {
-                            if (values === undefVals && result.value !== undefined)
-                                values = this.reifyValues();
-                            values[i] = result.value;
-                        }
-                    }
-                    if (result.break !== undefined)
-                        return result;
-                }
-            }
-        }
-        else
-            count += iHigh - iLow;
-        return count;
-    };
-    /** Adds entire contents of right-hand sibling (rhs is left unchanged) */
-    BNode.prototype.mergeSibling = function (rhs, _) {
-        // Note: reifyValues() relies on keys.length, so it must be called before adding keys
-        if (this.values !== undefVals || rhs.values !== undefVals) {
-            var values = this.reifyValues();
-            values.push.apply(values, rhs.reifyValues());
-        }
-        this.keys.push.apply(this.keys, rhs.keys);
-    };
-    return BNode;
-}());
-exports.BNode = BNode;
-/** Internal node (non-leaf node) ********************************************/
-/** @internal */
-var BNodeInternal = /** @class */ (function (_super) {
-    __extends(BNodeInternal, _super);
-    /**
-     * This does not mark `children` as shared, so it is the responsibility of the caller
-     * to ensure children are either marked shared, or aren't included in another tree.
-     */
-    function BNodeInternal(children, size, keys) {
-        var _this = this;
-        if (!keys) {
-            keys = [];
-            for (var i = 0; i < children.length; i++)
-                keys[i] = children[i].maxKey();
-        }
-        _this = _super.call(this, keys) || this;
-        _this.children = children;
-        _this._size = size;
-        return _this;
-    }
-    BNodeInternal.prototype.clone = function () {
-        var children = this.children.slice(0);
-        for (var i = 0; i < children.length; i++)
-            children[i].isShared = true;
-        return new BNodeInternal(children, this._size, this.keys.slice(0));
-    };
-    BNodeInternal.prototype.size = function () {
-        return this._size;
-    };
-    BNodeInternal.prototype.greedyClone = function (force) {
-        if (this.isShared && !force)
-            return this;
-        var nu = new BNodeInternal(this.children.slice(0), this._size, this.keys.slice(0));
-        for (var i = 0; i < nu.children.length; i++)
-            nu.children[i] = nu.children[i].greedyClone(force);
-        return nu;
-    };
-    BNodeInternal.prototype.minKey = function () {
-        return this.children[0].minKey();
-    };
-    BNodeInternal.prototype.minPair = function (reusedArray) {
-        return this.children[0].minPair(reusedArray);
-    };
-    BNodeInternal.prototype.maxPair = function (reusedArray) {
-        return this.children[this.children.length - 1].maxPair(reusedArray);
-    };
-    BNodeInternal.prototype.get = function (key, defaultValue, tree) {
-        var i = this.indexOf(key, 0, tree._compare), children = this.children;
-        return i < children.length ? children[i].get(key, defaultValue, tree) : defaultValue;
-    };
-    BNodeInternal.prototype.getPairOrNextLower = function (key, compare, inclusive, reusedArray) {
-        var i = this.indexOf(key, 0, compare), children = this.children;
-        if (i >= children.length)
-            return this.maxPair(reusedArray);
-        var result = children[i].getPairOrNextLower(key, compare, inclusive, reusedArray);
-        if (result === undefined && i > 0) {
-            return children[i - 1].maxPair(reusedArray);
-        }
-        return result;
-    };
-    BNodeInternal.prototype.getPairOrNextHigher = function (key, compare, inclusive, reusedArray) {
-        var i = this.indexOf(key, 0, compare), children = this.children, length = children.length;
-        if (i >= length)
-            return undefined;
-        var result = children[i].getPairOrNextHigher(key, compare, inclusive, reusedArray);
-        if (result === undefined && i < length - 1) {
-            return children[i + 1].minPair(reusedArray);
-        }
-        return result;
-    };
-    BNodeInternal.prototype.checkValid = function (depth, tree, baseIndex, checkOrdering) {
-        var kL = this.keys.length, cL = this.children.length;
-        check(kL === cL, "keys/children length mismatch: depth", depth, "lengths", kL, cL, "baseIndex", baseIndex);
-        check(kL > 1 || depth > 0, "internal node has length", kL, "at depth", depth, "baseIndex", baseIndex);
-        var size = 0, c = this.children, k = this.keys, childSize = 0;
-        var prevMinKey = undefined;
-        var prevMaxKey = undefined;
-        for (var i = 0; i < cL; i++) {
-            var child = c[i];
-            var _a = child.checkValid(depth + 1, tree, baseIndex + size, checkOrdering), subtreeSize = _a[0], minKey = _a[1], maxKey = _a[2];
-            check(subtreeSize === child.size(), "cached size mismatch at depth", depth, "index", i, "baseIndex", baseIndex);
-            check(subtreeSize === 1 || tree._compare(minKey, maxKey) < 0, "child node keys not sorted at depth", depth, "index", i, "baseIndex", baseIndex);
-            if (prevMinKey !== undefined && prevMaxKey !== undefined && checkOrdering) {
-                check(!areOverlapping(prevMinKey, prevMaxKey, minKey, maxKey, tree._compare), "children keys not sorted at depth", depth, "index", i, "baseIndex", baseIndex, ": ", prevMaxKey, " !< ", minKey);
-                check(tree._compare(prevMaxKey, minKey) < 0, "children keys not sorted at depth", depth, "index", i, "baseIndex", baseIndex, ": ", prevMaxKey, " !< ", minKey);
-            }
-            prevMinKey = minKey;
-            prevMaxKey = maxKey;
-            size += subtreeSize;
-            childSize += child.keys.length;
-            check(size >= childSize, "wtf", baseIndex); // no way this will ever fail
-            check(i === 0 || c[i - 1].constructor === child.constructor, "type mismatch, baseIndex:", baseIndex);
-            if (child.maxKey() != k[i])
-                check(false, "keys[", i, "] =", k[i], "is wrong, should be ", child.maxKey(), "at depth", depth, "baseIndex", baseIndex);
-            if (!(i === 0 || tree._compare(k[i - 1], k[i]) < 0))
-                check(false, "sort violation at depth", depth, "index", i, "keys", k[i - 1], k[i]);
-        }
-        check(this._size === size, "internal node cached size mismatch at depth", depth, "baseIndex", baseIndex, "cached", this._size, "actual", size);
-        // 2020/08: BTree doesn't always avoid grossly undersized nodes,
-        // but AFAIK such nodes are pretty harmless, so accept them.
-        var toofew = childSize === 0; // childSize < (tree.maxNodeSize >> 1)*cL;
-        if (toofew || childSize > tree.maxNodeSize * cL)
-            check(false, toofew ? "too few" : "too many", "children (", childSize, size, ") at depth", depth, "maxNodeSize:", tree.maxNodeSize, "children.length:", cL, "baseIndex:", baseIndex);
-        return [size, this.minKey(), this.maxKey()];
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Internal Node: set & node splitting //////////////////////////////////////
-    BNodeInternal.prototype.set = function (key, value, overwrite, tree) {
-        var c = this.children, max = tree._maxNodeSize, cmp = tree._compare;
-        var i = Math.min(this.indexOf(key, 0, cmp), c.length - 1), child = c[i];
-        if (child.isShared)
-            c[i] = child = child.clone();
-        if (child.keys.length >= max) {
-            // child is full; inserting anything else will cause a split.
-            // Shifting an item to the left or right sibling may avoid a split.
-            // We can do a shift if the adjacent node is not full and if the
-            // current key can still be placed in the same node after the shift.
-            var other;
-            if (i > 0 && (other = c[i - 1]).keys.length < max && cmp(child.keys[0], key) < 0) {
-                if (other.isShared)
-                    c[i - 1] = other = other.clone();
-                other.takeFromRight(child);
-                this.keys[i - 1] = other.maxKey();
-            }
-            else if ((other = c[i + 1]) !== undefined && other.keys.length < max && cmp(child.maxKey(), key) < 0) {
-                if (other.isShared)
-                    c[i + 1] = other = other.clone();
-                other.takeFromLeft(child);
-                this.keys[i] = c[i].maxKey();
-            }
-        }
-        var oldSize = child.size();
-        var result = child.set(key, value, overwrite, tree);
-        this._size += child.size() - oldSize;
-        if (result === false)
-            return false;
-        this.keys[i] = child.maxKey();
-        if (result === true)
-            return true;
-        // The child has split and `result` is a new right child... does it fit?
-        if (this.keys.length < max) { // yes
-            this.insert(i + 1, result);
-            return true;
-        }
-        else { // no, we must split also
-            var newRightSibling = this.splitOffRightSide(), target = this;
-            if (cmp(result.maxKey(), this.maxKey()) > 0) {
-                target = newRightSibling;
-                i -= this.keys.length;
-            }
-            target.insert(i + 1, result);
-            return newRightSibling;
-        }
-    };
-    /**
-     * Inserts `child` at index `i`.
-     * This does not mark `child` as shared, so it is the responsibility of the caller
-     * to ensure that either child is marked shared, or it is not included in another tree.
-     */
-    BNodeInternal.prototype.insert = function (i, child) {
-        this.children.splice(i, 0, child);
-        this.keys.splice(i, 0, child.maxKey());
-        this._size += child.size();
-    };
-    /**
-     * Split this node.
-     * Modifies this to remove the second half of the items, returning a separate node containing them.
-     */
-    BNodeInternal.prototype.splitOffRightSide = function () {
-        // assert !this.isShared;
-        var half = this.children.length >> 1;
-        var newChildren = this.children.splice(half);
-        var newKeys = this.keys.splice(half);
-        var sizePrev = this._size;
-        this._size = sumChildSizes(this.children);
-        var newNode = new BNodeInternal(newChildren, sizePrev - this._size, newKeys);
-        return newNode;
-    };
-    /**
-     * Split this node.
-     * Modifies this to remove the first half of the items, returning a separate node containing them.
-     */
-    BNodeInternal.prototype.splitOffLeftSide = function () {
-        // assert !this.isShared;
-        var half = this.children.length >> 1;
-        var newChildren = this.children.splice(0, half);
-        var newKeys = this.keys.splice(0, half);
-        var sizePrev = this._size;
-        this._size = sumChildSizes(this.children);
-        var newNode = new BNodeInternal(newChildren, sizePrev - this._size, newKeys);
-        return newNode;
-    };
-    BNodeInternal.prototype.takeFromRight = function (rhs) {
-        // Reminder: parent node must update its copy of key for this node
-        // assert: neither node is shared
-        // assert rhs.keys.length > (maxNodeSize/2 && this.keys.length<maxNodeSize)
-        var rhsInternal = rhs;
-        this.keys.push(rhs.keys.shift());
-        var child = rhsInternal.children.shift();
-        this.children.push(child);
-        var size = child.size();
-        rhsInternal._size -= size;
-        this._size += size;
-    };
-    BNodeInternal.prototype.takeFromLeft = function (lhs) {
-        // Reminder: parent node must update its copy of key for this node
-        // assert: neither node is shared
-        // assert rhs.keys.length > (maxNodeSize/2 && this.keys.length<maxNodeSize)
-        var lhsInternal = lhs;
-        var child = lhsInternal.children.pop();
-        this.keys.unshift(lhs.keys.pop());
-        this.children.unshift(child);
-        var size = child.size();
-        lhsInternal._size -= size;
-        this._size += size;
-    };
-    /////////////////////////////////////////////////////////////////////////////
-    // Internal Node: scanning & deletions //////////////////////////////////////
-    // Note: `count` is the next value of the third argument to `onFound`. 
-    //       A leaf node's `forRange` function returns a new value for this counter,
-    //       unless the operation is to stop early.
-    BNodeInternal.prototype.forRange = function (low, high, includeHigh, editMode, tree, count, onFound) {
-        var cmp = tree._compare;
-        var keys = this.keys, children = this.children;
-        var iLow = this.indexOf(low, 0, cmp), i = iLow;
-        var iHigh = Math.min(high === low ? iLow : this.indexOf(high, 0, cmp), keys.length - 1);
-        if (!editMode) {
-            // Simple case
-            for (; i <= iHigh; i++) {
-                var result = children[i].forRange(low, high, includeHigh, editMode, tree, count, onFound);
-                if (typeof result !== 'number')
-                    return result;
-                count = result;
-            }
-        }
-        else if (i <= iHigh) {
-            try {
-                for (; i <= iHigh; i++) {
-                    var child = children[i];
-                    if (child.isShared)
-                        children[i] = child = child.clone();
-                    var beforeSize = child.size();
-                    var result_1 = child.forRange(low, high, includeHigh, editMode, tree, count, onFound);
-                    // Note: if children[i] is empty then keys[i]=undefined.
-                    //       This is an invalid state, but it is fixed below.
-                    keys[i] = child.maxKey();
-                    this._size += child.size() - beforeSize;
-                    if (typeof result_1 !== 'number')
-                        return result_1;
-                    count = result_1;
-                }
-            }
-            finally {
-                // Deletions may have occurred, so look for opportunities to merge nodes.
-                var half = tree._maxNodeSize >> 1;
-                if (iLow > 0)
-                    iLow--;
-                for (i = iHigh; i >= iLow; i--) {
-                    if (children[i].keys.length <= half) {
-                        if (children[i].keys.length !== 0) {
-                            this.tryMerge(i, tree._maxNodeSize);
-                        }
-                        else { // child is empty! delete it!
-                            keys.splice(i, 1);
-                            var removed = children.splice(i, 1);
-                            check(removed[0].size() === 0, "emptiness cleanup");
-                        }
-                    }
-                }
-                if (children.length !== 0 && children[0].keys.length === 0)
-                    check(false, "emptiness bug");
-            }
-        }
-        return count;
-    };
-    /** Merges child i with child i+1 if their combined size is not too large */
-    BNodeInternal.prototype.tryMerge = function (i, maxSize) {
-        var children = this.children;
-        if (i >= 0 && i + 1 < children.length) {
-            if (children[i].keys.length + children[i + 1].keys.length <= maxSize) {
-                if (children[i].isShared) // cloned already UNLESS i is outside scan range
-                    children[i] = children[i].clone();
-                children[i].mergeSibling(children[i + 1], maxSize);
-                children.splice(i + 1, 1);
-                this.keys.splice(i + 1, 1);
-                this.keys[i] = children[i].maxKey();
-                return true;
-            }
-        }
-        return false;
-    };
-    /**
-     * Move children from `rhs` into this.
-     * `rhs` must be part of this tree, and be removed from it after this call
-     * (otherwise isShared for its children could be incorrect).
-     */
-    BNodeInternal.prototype.mergeSibling = function (rhs, maxNodeSize) {
-        // assert !this.isShared;
-        var oldLength = this.keys.length;
-        this.keys.push.apply(this.keys, rhs.keys);
-        var rhsChildren = rhs.children;
-        this.children.push.apply(this.children, rhsChildren);
-        this._size += rhs.size();
-        if (rhs.isShared && !this.isShared) {
-            // All children of a shared node are implicitly shared, and since their new
-            // parent is not shared, they must now be explicitly marked as shared.
-            for (var i = 0; i < rhsChildren.length; i++)
-                rhsChildren[i].isShared = true;
-        }
-        // If our children are themselves almost empty due to a mass-delete,
-        // they may need to be merged too (but only the oldLength-1 and its
-        // right sibling should need this).
-        this.tryMerge(oldLength - 1, maxNodeSize);
-    };
-    return BNodeInternal;
-}(BNode));
-exports.BNodeInternal = BNodeInternal;
-// Optimization: this array of `undefined`s is used instead of a normal
-// array of values in nodes where `undefined` is the only value.
-// Its length is extended to max node size on first use; since it can
-// be shared between trees with different maximums, its length can only
-// increase, never decrease. Its type should be undefined[] but strangely
-// TypeScript won't allow the comparison V[] === undefined[]. To prevent
-// users from making this array too large, BTree has a maximum node size.
+// The order of keys, copied from NeDB (lib/model.js). The only change is that NaN comes before all other numbers:
+// there it used to be equal to all of them. The order is:
+// undefined, null, numbers, strings, booleans, dates, arrays, objects.
 //
-// FAQ: undefVals[i] is already undefined, so why increase the array size?
-// Reading outside the bounds of an array is relatively slow because it
-// has the side effect of scanning the prototype chain.
-var undefVals = [];
-/**
- * Sums the sizes of the given child nodes.
- * @param children the child nodes
- * @returns the total size
- * @internal
- */
-function sumChildSizes(children) {
-    var total = 0;
-    for (var i = 0; i < children.length; i++)
-        total += children[i].size();
-    return total;
+// (The MIT License)
+//
+// Copyright (c) 2013 Louis Chatriot
+// Copyright (c) 2021 Seald
+// Copyright (c) 2021-2027 Dylan Steele
+//
+// Permission is hereby granted, free of charge, to any person obtaining
+// a copy of this software and associated documentation files (the
+// 'Software'), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to
+// the following conditions:
+//
+// The above copyright notice and this permission notice shall be
+// included in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
+// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+// IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+// CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+// SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+const isDate = d => Object.prototype.toString.call(d) === '[object Date]'
+
+const compareNSB = (a, b) => {
+  if (a < b) return -1
+  if (a > b) return 1
+  if (a === b) return 0
+  return (b !== b) - (a !== a) // eslint-disable-line no-self-compare
 }
-exports.sumChildSizes = sumChildSizes;
-/**
- * Determines whether two nodes are overlapping in key range.
- * @internal
- */
-function areOverlapping(aMin, aMax, bMin, bMax, cmp) {
-    return cmp(aMin, bMax) <= 0 && cmp(aMax, bMin) >= 0;
+
+const compareArrays = (a, b) => {
+  const minLength = Math.min(a.length, b.length)
+  for (let i = 0; i < minLength; i += 1) {
+    const comp = compareThings(a[i], b[i])
+
+    if (comp !== 0) return comp
+  }
+
+  // Common section was identical, longest one wins
+  return compareNSB(a.length, b.length)
 }
-exports.areOverlapping = areOverlapping;
-var Delete = { delete: true }, DeleteRange = function () { return Delete; };
-var Break = { break: true };
-var EmptyLeaf = (function () {
-    var n = new BNode();
-    n.isShared = true;
-    return n;
-})();
-var EmptyArray = [];
-var ReusedArray = []; // assumed thread-local
-/** @internal */
-function check(fact) {
-    var args = [];
-    for (var _i = 1; _i < arguments.length; _i++) {
-        args[_i - 1] = arguments[_i];
+
+const compareThings = (a, b, _compareStrings) => {
+  const compareStrings = _compareStrings || compareNSB
+
+  // undefined
+  if (a === undefined) return b === undefined ? 0 : -1
+  if (b === undefined) return 1 // no need to test if a === undefined
+
+  // null
+  if (a === null) return b === null ? 0 : -1
+  if (b === null) return 1 // no need to test if a === null
+
+  // Numbers
+  if (typeof a === 'number') return typeof b === 'number' ? compareNSB(a, b) : -1
+  if (typeof b === 'number') return typeof a === 'number' ? compareNSB(a, b) : 1
+
+  // Strings
+  if (typeof a === 'string') return typeof b === 'string' ? compareStrings(a, b) : -1
+  if (typeof b === 'string') return typeof a === 'string' ? compareStrings(a, b) : 1
+
+  // Booleans
+  if (typeof a === 'boolean') return typeof b === 'boolean' ? compareNSB(a, b) : -1
+  if (typeof b === 'boolean') return typeof a === 'boolean' ? compareNSB(a, b) : 1
+
+  // Dates
+  if (isDate(a)) return isDate(b) ? compareNSB(a.getTime(), b.getTime()) : -1
+  if (isDate(b)) return isDate(a) ? compareNSB(a.getTime(), b.getTime()) : 1
+
+  // Arrays (first element is most significant and so on)
+  if (Array.isArray(a)) return Array.isArray(b) ? compareArrays(a, b) : -1
+  if (Array.isArray(b)) return Array.isArray(a) ? compareArrays(a, b) : 1
+
+  // Objects
+  const aKeys = Object.keys(a).sort()
+  const bKeys = Object.keys(b).sort()
+
+  for (let i = 0; i < Math.min(aKeys.length, bKeys.length); i += 1) {
+    const comp = compareThings(a[aKeys[i]], b[bKeys[i]])
+
+    if (comp !== 0) return comp
+  }
+
+  return compareNSB(aKeys.length, bKeys.length)
+}
+
+module.exports = { compareThings, isDate }
+
+
+/***/ },
+
+/***/ 88
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+const { PlainTree, NONE, WITH, WITHOUT } = __webpack_require__(762)
+const { NumTree } = __webpack_require__(950)
+const { StrTree } = __webpack_require__(961)
+const { FlatNum, FlatStr } = __webpack_require__(463)
+const { Growing } = __webpack_require__(115)
+const { SplitTree } = __webpack_require__(982)
+const { compareThings, isDate } = __webpack_require__(923)
+
+const lessThan = (a, b) => a < b ? -1 : a > b ? 1 : 0
+const simple = () => new PlainTree({ compare: lessThan })
+const versions = {
+  auto: [() => new Growing('numbers'), () => new Growing('strings')],
+  simple: [simple, simple],
+  fast: [() => new NumTree(), () => new StrTree()],
+  big: [() => new FlatNum(), () => new FlatStr()]
+}
+
+const MISSING = {}
+const isObject = v => typeof v === 'object' && v !== null && !isDate(v)
+
+// From { gte, lt } to a key and a mode for both sides. A side that is undefined has no limit
+const lowMode = range => !range ? NONE : range.gt !== undefined ? WITHOUT : range.gte !== undefined ? WITH : NONE
+const highMode = range => !range ? NONE : range.lte !== undefined ? WITH : range.lt !== undefined ? WITHOUT : NONE
+const lowOf = (range, mode) => mode === NONE ? undefined : mode === WITH ? range.gte : range.gt
+const highOf = (range, mode) => mode === NONE ? undefined : mode === WITH ? range.lte : range.lt
+
+function limitOf (range) {
+  if (!range || range.limit === undefined) return Infinity
+  if (!(range.limit >= 0)) throw new TypeError('The limit has to be a number from 0 up')
+  return Math.floor(range.limit)
+}
+
+/** A Map that keeps its keys sorted, and can give you everything between two keys. See index.d.ts for all details */
+class TreeOfBee {
+  constructor (pairs, { version = 'auto', compare, compareStrings, compareObjects } = {}) {
+    if (!Object.prototype.hasOwnProperty.call(versions, version)) throw new Error(`There is no version "${version}". Choose auto, simple, fast or big`)
+    if (compare && (compareStrings || compareObjects)) throw new Error('compare already decides about every key, so leave out compareStrings and compareObjects')
+    const standard = compareStrings ? (a, b) => compareThings(a, b, compareStrings) : (a, b) => compareThings(a, b)
+    this._compare = compare || (compareObjects ? (a, b) => isObject(a) && isObject(b) ? compareObjects(a, b) : standard(a, b) : standard)
+    const [numbers, strings] = versions[version]
+    this._options = { compare: this._compare, custom: !!compare, customStrings: !!compareStrings, numbers, strings }
+    this._changes = 0
+    this.clear()
+    if (pairs !== undefined && pairs !== null) this._load(pairs)
+  }
+
+  _load (pairs) {
+    if (typeof pairs[Symbol.iterator] !== 'function') throw new TypeError('The first argument has to be a list of [key, value] pairs. Options go second: new TreeOfBee(null, { version })')
+    let list = [...pairs]
+    const compare = (a, b) => this._compare(a[0], b[0])
+    let sorted = true
+    for (let i = 1; i < list.length && sorted; i++) sorted = compare(list[i - 1], list[i]) < 0
+    if (!sorted) {
+      // Sorting keeps the order of equal keys, so the last one of them is the one that was given last
+      list.sort(compare)
+      list = list.filter((pair, i) => i === list.length - 1 || compare(pair, list[i + 1]) !== 0)
     }
-    if (!fact) {
-        args.unshift('B+ tree'); // at beginning of message
-        throw new Error(args.join(' '));
+    this._tree.build(list.map(pair => pair[0]), list.map(pair => pair[1]))
+  }
+
+  get size () { return this._tree.size }
+  clear () { this._changes++; this._tree = this._options.custom ? new PlainTree(this._options) : new SplitTree(this._options) }
+
+  get (key, otherwise) { return this._tree.get(key, otherwise) }
+  has (key) { return this._tree.get(key, MISSING) !== MISSING }
+  set (key, value) { this._changes++; this._tree.set(key, value); return this }
+  insert (key, value) { this._changes++; return this._tree.insert(key, value) }
+  delete (key) { this._changes++; return this._tree.delete(key) }
+
+  range (range) {
+    const pairs = []
+    const from = lowMode(range); const to = highMode(range)
+    this._tree.collect(lowOf(range, from), from, highOf(range, to), to, !!(range && range.reverse), limitOf(range), true, pairs)
+    return pairs
+  }
+
+  first () { return this.range({ limit: 1 })[0] }
+  last () { return this.range({ limit: 1, reverse: true })[0] }
+
+  // Takes a few at a time. After a change to the tree it takes new ones, starting from where it was.
+  // So like with a Map, keys removed during a loop don't come up any more, and new ones further on do
+  * _each (range, pick) {
+    let from = lowMode(range); let to = highMode(range); const reverse = !!(range && range.reverse)
+    let low = lowOf(range, from); let high = highOf(range, to)
+    let left = limitOf(range); let size = 16
+    while (left > 0) {
+      const keys = []; const values = []; const ask = Math.min(size, left); const changes = this._changes
+      this._tree.collect(low, from, high, to, reverse, ask, keys, values)
+      let i = 0
+      while (i < values.length && changes === this._changes) { yield pick(keys[i], values[i]); i++ }
+      const changed = changes !== this._changes
+      if (!changed && values.length < ask) return
+      left -= i
+      size = changed ? 16 : Math.min(size * 4, 1024)
+      if (reverse) { high = keys[i - 1]; to = WITHOUT } else { low = keys[i - 1]; from = WITHOUT }
     }
+  }
+
+  entries (range) { return this._each(range, (key, value) => [key, value]) }
+  keys (range) { return this._each(range, key => key) }
+  values (range) { return this._each(range, (key, value) => value) }
+  [Symbol.iterator] () { return this.entries() }
+
+  // The same as _each, without the cost of a generator
+  forEach (fn, thisArg) {
+    let low; let from = NONE; let size = 16
+    for (;;) {
+      const keys = []; const values = []; const changes = this._changes
+      this._tree.collect(low, from, undefined, NONE, false, size, keys, values)
+      let i = 0
+      while (i < values.length && changes === this._changes) { fn.call(thisArg, values[i], keys[i], this); i++ }
+      const changed = changes !== this._changes
+      if (!changed && values.length < size) return
+      size = changed ? 16 : Math.min(size * 4, 1024)
+      low = keys[i - 1]; from = WITHOUT
+    }
+  }
+
+  get [Symbol.toStringTag] () { return 'TreeOfBee' }
 }
-exports.check = check;
-/** A BTree frozen in the empty state. */
-exports.EmptyBTree = (function () { var t = new BTree(); t.freeze(); return t; })();
+
+module.exports = { TreeOfBee }
+
+
+/***/ },
+
+/***/ 115
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// One kind of key, in whichever tree suits the number of keys. Starts as `fast`, and moves to `big` when there are many.
+// Moving copies everything once, in one go. It only goes back when the tree becomes empty.
+// For numbers or strings only, part of trees/split.js
+const { NumTree } = __webpack_require__(950)
+const { StrTree } = __webpack_require__(961)
+const { BIG_FROM } = __webpack_require__(317)
+const { FlatNum, FlatStr } = __webpack_require__(463)
+
+const steps = {
+  numbers: [() => new NumTree(), () => new FlatNum()],
+  strings: [() => new StrTree(), () => new FlatStr()]
+}
+const untils = [BIG_FROM, Infinity]
+
+class Growing {
+  constructor (kind) { this.steps = steps[kind]; this.clear() }
+  clear () { this.step = 0; this.until = untils[0]; this.tree = this.steps[0]() }
+  get size () { return this.tree.size }
+  get (key, otherwise) { return this.tree.get(key, otherwise) }
+  replace (key, value) { this.tree.replace(key, value) }
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) { this.tree.collect(low, lowMode, high, highMode, reverse, limit, keys, values) }
+
+  insert (key, value) {
+    if (!this.tree.insert(key, value)) return false
+    if (this.tree.size > this.until) this._grow()
+    return true
+  }
+
+  _grow () {
+    const keys = []; const values = []
+    this.tree.entries(keys, values)
+    this.build(keys, values)
+  }
+
+  build (keys, values) {
+    this.step = 0
+    while (keys.length > untils[this.step]) this.step++
+    this.until = untils[this.step]
+    this.tree = this.steps[this.step]()
+    this.tree.build(keys, values)
+  }
+
+  delete (key) {
+    if (!this.tree.delete(key)) return false
+    if (this.step > 0 && this.tree.size === 0) this.clear()
+    return true
+  }
+
+  entries (keys, values) { this.tree.entries(keys, values) }
+  range (b, out) { return this.tree.range(b, out) }
+  walk (fn) { this.tree.walk(fn) }
+}
+
+module.exports = { Growing }
+
+
+/***/ },
+
+/***/ 463
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// "Write C in JavaScript": the same trees as num.js and str.js, but the whole tree sits in one ArrayBuffer.
+// There are no node objects. A node is a number, and its parts are found by calculating.
+//  - one block of memory is read as decimals (keys) and as whole numbers (everything else) at the same time
+//  - a node's keys and references lie side by side, and the garbage collector has nothing in there to look at
+//  - 31 keys per node, and unused places hold Infinity, so searching always takes the same 5 steps, written out
+//
+// One node, 400 bytes:  31 keys | n, skip | 32 references | next, previous
+const F = 50; const I = 100 // size of a node, in decimals and in whole numbers
+const CAP = 31
+const N = 62; const SKIP = 63; const REF = 64; const NEXT = 96; const PREV = 97
+const { NONE, WITH, WITHOUT } = __webpack_require__(762)
+const { head } = __webpack_require__(961)
+const WORTH = 3
+const FILL = 24 // keys per node when building in one go
+
+// How many keys are below `key` (or not above it, for upTo)? Two ways to write the same thing
+const jump = {
+  below (K, p, key) {
+    const f = p
+    if (K[p + 15] < key) p += 16
+    if (K[p + 7] < key) p += 8
+    if (K[p + 3] < key) p += 4
+    if (K[p + 1] < key) p += 2
+    if (K[p] < key) p += 1
+    return p - f
+  },
+  upTo (K, p, key) {
+    const f = p
+    if (K[p + 15] <= key) p += 16
+    if (K[p + 7] <= key) p += 8
+    if (K[p + 3] <= key) p += 4
+    if (K[p + 1] <= key) p += 2
+    if (K[p] <= key) p += 1
+    return p - f
+  }
+}
+// Calculates with the outcome of the comparison instead of jumping on it, so there is nothing to guess wrong
+const calc = {
+  below (K, p, key) {
+    const f = p
+    p += +(K[p + 15] < key) << 4
+    p += +(K[p + 7] < key) << 3
+    p += +(K[p + 3] < key) << 2
+    p += +(K[p + 1] < key) << 1
+    p += +(K[p] < key)
+    return p - f
+  },
+  upTo (K, p, key) {
+    const f = p
+    p += +(K[p + 15] <= key) << 4
+    p += +(K[p + 7] <= key) << 3
+    p += +(K[p + 3] <= key) << 2
+    p += +(K[p + 1] <= key) << 1
+    p += +(K[p] <= key)
+    return p - f
+  }
+}
+const { below, upTo } = (__webpack_require__(317)/* .SEARCH */ .D) === 'calc' ? calc : jump
+
+class Flat {
+  constructor () { this.clear() }
+
+  clear () {
+    this.used = 0
+    this._room(8)
+    this.freeNodes = []
+    this.values = [] // by number; the leaves hold the numbers
+    this.freeIds = []
+    this.size = 0
+    this.height = 0 // steps from the root to a leaf
+    this.root = this.tail = this._node() // tail is the last leaf
+  }
+
+  _room (nodes) {
+    const buffer = new ArrayBuffer(nodes * F * 8)
+    const K = new Float64Array(buffer)
+    if (this.K && this.used) K.set(this.K)
+    this.K = K
+    this.R = new Int32Array(buffer)
+  }
+
+  _node () {
+    let x
+    if (this.freeNodes.length) x = this.freeNodes.pop()
+    else { if ((this.used + 1) * F > this.K.length) this._room(this.used * 2); x = this.used++ }
+    this.K.fill(Infinity, x * F, x * F + CAP)
+    const r = x * I
+    this.R[r + N] = 0; this.R[r + SKIP] = 0; this.R[r + NEXT] = -1; this.R[r + PREV] = -1
+    return x
+  }
+
+  _id (value) {
+    if (this.freeIds.length) { const id = this.freeIds.pop(); this.values[id] = value; return id }
+    this.values.push(value)
+    return this.values.length - 1
+  }
+
+  // Moves the keys from position h on to a new node, and hangs that in the parent after child i.
+  // Above the leaves, key h itself belongs to neither: the caller puts it in the parent
+  _cut (p, i, leaf, h) {
+    const l = this.R[p * I + REF + i]; const r = this._node()
+    const K = this.K; const R = this.R
+    const from = leaf ? h : h + 1
+    const lf = l * F; const rf = r * F; const li = l * I + REF; const ri = r * I + REF
+    for (let j = from; j < CAP; j++) { K[rf + j - from] = K[lf + j]; R[ri + j - from] = R[li + j] }
+    if (!leaf) R[ri + CAP - from] = R[li + CAP]
+    K.fill(Infinity, lf + h, lf + CAP)
+    R[l * I + N] = h; R[r * I + N] = CAP - from; R[r * I + SKIP] = R[l * I + SKIP]
+    if (leaf) {
+      const next = R[l * I + NEXT]
+      R[r * I + NEXT] = next; R[r * I + PREV] = l; R[l * I + NEXT] = r
+      if (next >= 0) R[next * I + PREV] = r; else this.tail = r
+    }
+    const n = R[p * I + N]; const pf = p * F; const pi = p * I + REF
+    for (let j = n; j > i; j--) { K[pf + j] = K[pf + j - 1]; R[pi + j + 1] = R[pi + j] }
+    R[pi + i + 1] = r
+    R[p * I + N] = n + 1
+    return r
+  }
+
+  _put (x, i, k, value) {
+    const id = this._id(value)
+    const K = this.K; const R = this.R; const f = x * F; const r = x * I + REF; const n = R[x * I + N]
+    for (let j = n; j > i; j--) { K[f + j] = K[f + j - 1]; R[r + j] = R[r + j - 1] }
+    K[f + i] = k; R[r + i] = id
+    R[x * I + N] = n + 1
+    this.size++
+    return id
+  }
+
+  // Removes entry i of a leaf. Gives true if that leaf is now empty and has to go
+  _take (x, i) {
+    const K = this.K; const R = this.R; const f = x * F; const r = x * I + REF
+    const id = R[r + i]; const n = --R[x * I + N]
+    this.values[id] = undefined
+    this.freeIds.push(id)
+    for (let j = i; j < n; j++) { K[f + j] = K[f + j + 1]; R[r + j] = R[r + j + 1] }
+    K[f + n] = Infinity
+    if (--this.size === 0) { this.clear(); return false }
+    return n === 0
+  }
+
+  // Takes an empty leaf out of the tree. Gives the depth of the node that lost a child
+  _drop (x, path, at) {
+    const K = this.K; const R = this.R
+    const next = R[x * I + NEXT]; const prev = R[x * I + PREV]
+    if (prev >= 0) R[prev * I + NEXT] = next
+    if (next >= 0) R[next * I + PREV] = prev; else this.tail = prev
+    this.freeNodes.push(x)
+    let d = path.length - 1
+    while (R[path[d] * I + N] === 0) this.freeNodes.push(path[d--])
+    const p = path[d]; const i = at[d]; const f = p * F; const r = p * I + REF; const n = R[p * I + N]
+    for (let j = i > 0 ? i - 1 : 0; j < n - 1; j++) K[f + j] = K[f + j + 1]
+    for (let j = i; j < n; j++) R[r + j] = R[r + j + 1]
+    K[f + n - 1] = Infinity
+    R[p * I + N] = n - 1
+    return d
+  }
+
+  _lower () { while (this.height > 0 && this.R[this.root * I + N] === 0) { this.freeNodes.push(this.root); this.root = this.R[this.root * I + REF]; this.height-- } }
+
+  _edge (right) {
+    const R = this.R
+    let x = this.root
+    for (let d = this.height; d > 0; d--) x = R[x * I + REF + (right ? R[x * I + N] : 0)]
+    return x
+  }
+
+  // Gives a key that is there another value
+  replace (key, value) { const x = this._seek(key, false); this.values[this.R[x * I + REF + this.found]] = value }
+
+  // Keys and values in a range, see plain.js
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) {
+    if (limit <= 0) return
+    const R = this.R
+    let x; let i = 0
+    if (reverse) {
+      if (highMode === NONE) { x = this.tail; i = R[x * I + N] } else { x = this._seek(high, highMode === WITH); i = this.found }
+      while (x >= 0) {
+        const start = lowMode === NONE ? 0 : this._start(x, low, lowMode === WITHOUT)
+        while (i-- > start) {
+          if (keys === true) values.push([this._key(x, i), this.values[R[x * I + REF + i]]])
+          else { if (keys) keys.push(this._key(x, i)); values.push(this.values[R[x * I + REF + i]]) }
+          if (--limit === 0) return
+        }
+        if (start > 0) return
+        x = R[x * I + PREV]
+        if (x >= 0) i = R[x * I + N]
+      }
+      return
+    }
+    if (lowMode === NONE) x = this._edge(false)
+    else { x = this._seek(low, lowMode === WITHOUT); i = this.found }
+    while (x >= 0) {
+      const n = R[x * I + N]
+      const end = highMode === NONE || n === 0 || this._key(x, n - 1) < high ? -1 : this._start(x, high, highMode === WITH)
+      const stop = end < 0 ? n : end
+      for (; i < stop; i++) {
+        if (keys === true) values.push([this._key(x, i), this.values[R[x * I + REF + i]]])
+        else { if (keys) keys.push(this._key(x, i)); values.push(this.values[R[x * I + REF + i]]) }
+        if (--limit === 0) return
+      }
+      if (end >= 0) return
+      x = R[x * I + NEXT]; i = 0
+    }
+  }
+
+  // The first place in a leaf that is not below this key, or the first above it
+  _start (x, key, after) {
+    let lo = 0; let hi = this.R[x * I + N]
+    while (lo < hi) { const m = (lo + hi) >> 1; const k = this._key(x, m); if (k < key || (after && k === key)) lo = m + 1; else hi = m }
+    return lo
+  }
+
+  range (b, out) {
+    const low = '$gt' in b ? b.$gt : b.$gte; const high = '$lte' in b ? b.$lte : b.$lt
+    if (low !== undefined && high !== undefined && low > high) return out
+    let x, i, last, end
+    if (low !== undefined) { x = this._seek(low, '$gt' in b); i = this.found } else { x = this._edge(false); i = 0 }
+    if (high !== undefined) { last = this._seek(high, '$lte' in b); end = this.found } else { last = this._edge(true); end = this.R[last * I + N] }
+    const R = this.R; const values = this.values
+    for (;;) {
+      const r = x * I; const stop = x === last ? end : R[r + N]
+      for (; i < stop; i++) out.push(values[R[r + REF + i]])
+      if (x === last) return out
+      x = R[r + NEXT]; i = 0
+      if (x < 0) return out
+    }
+  }
+
+  // Replaces everything by sorted keys without doubles, see plain.js
+  build (keys, values) {
+    this.clear()
+    const n = keys.length
+    if (!n) return
+    this.used = 0
+    this._room(Math.ceil(n / FILL * 1.1) + 8)
+    this.size = n
+    this.values = values.slice()
+    let level = []; let firsts = []
+    for (let at = 0; at < n; at += FILL) {
+      const x = this._node(); const r = x * I; const c = Math.min(FILL, n - at)
+      for (let j = 0; j < c; j++) this.R[r + REF + j] = at + j
+      this.R[r + N] = c
+      if (x > 0) { this.R[r + PREV] = x - 1; this.R[(x - 1) * I + NEXT] = x }
+      level.push(x); firsts.push(keys[at])
+    }
+    this.tail = level[level.length - 1]
+    this._leaves(keys, level, firsts)
+    while (level.length > 1) {
+      const up = []; const upFirsts = []
+      for (let at = 0; at < level.length; at += FILL) {
+        const x = this._node(); const c = Math.min(FILL, level.length - at)
+        for (let j = 0; j < c; j++) this.R[x * I + REF + j] = level[at + j]
+        this.R[x * I + N] = c - 1
+        up.push(x); upFirsts.push(firsts[at])
+      }
+      this._inner(up, upFirsts, firsts)
+      level = up; firsts = upFirsts
+      this.height++
+    }
+    this.root = level[0]
+  }
+
+  walk (fn) {
+    const R = this.R; const values = this.values
+    for (let x = this._edge(false); x >= 0; x = R[x * I + NEXT]) for (let r = x * I + REF, end = r + R[x * I + N]; r < end; r++) fn(values[R[r]])
+  }
+}
+
+class FlatNum extends Flat {
+  _key (x, i) { return this.K[x * F + i] }
+  _leaves (keys) { for (let i = 0; i < keys.length; i++) this.K[Math.floor(i / FILL) * F + i % FILL] = keys[i] }
+  _inner (nodes, _, below) { for (let i = 0; i < nodes.length; i++) for (let j = 1; j < FILL && i * FILL + j < below.length; j++) this.K[nodes[i] * F + j - 1] = below[i * FILL + j] }
+  entries (keys, values) {
+    for (let x = this._edge(false); x >= 0; x = this.R[x * I + NEXT]) for (let j = 0, n = this.R[x * I + N]; j < n; j++) { keys.push(this.K[x * F + j]); values.push(this.values[this.R[x * I + REF + j]]) }
+  }
+
+  get (key, otherwise) {
+    const K = this.K; const R = this.R
+    let x = this.root
+    for (let d = this.height; d > 0; d--) { let i = upTo(K, x * F, key); if (key === Infinity) i = R[x * I + N]; x = R[x * I + REF + i] }
+    const i = below(K, x * F, key)
+    return i < R[x * I + N] && K[x * F + i] === key ? this.values[R[x * I + REF + i]] : otherwise
+  }
+
+  _child (x, key) { const i = upTo(this.K, x * F, key); return key === Infinity ? this.R[x * I + N] : i } // Infinity also counts the unused places
+
+  _split (p, i, key, leaf, last) {
+    const end = this.K[this.R[p * I + REF + i] * F + CAP - 1]
+    const edge = last && key > end
+    const h = leaf ? (edge ? CAP - 1 : 16) : (edge ? CAP - 2 : 15)
+    const sep = this.K[this.R[p * I + REF + i] * F + h]
+    this._cut(p, i, leaf, h)
+    this.K[p * F + i] = sep
+  }
+
+  insert (key, value) {
+    // Keys that arrive in order go straight to the end
+    const n = this.R[this.tail * I + N]
+    if (n > 0 && n < CAP && key > this.K[this.tail * F + n - 1]) { this._put(this.tail, n, key, value); return true }
+    if (this.R[this.root * I + N] === CAP) {
+      const root = this._node()
+      this.R[root * I + REF] = this.root
+      this._split(root, 0, key, this.height === 0, true)
+      this.root = root; this.height++
+    }
+    let x = this.root; let last = true
+    for (let d = this.height; d > 0; d--) {
+      let i = this._child(x, key)
+      if (this.R[this.R[x * I + REF + i] * I + N] === CAP) {
+        this._split(x, i, key, d === 1, last && i === this.R[x * I + N])
+        if (key >= this.K[x * F + i]) i++
+      }
+      last = last && i === this.R[x * I + N]
+      x = this.R[x * I + REF + i]
+    }
+    const i = below(this.K, x * F, key)
+    if (i < this.R[x * I + N] && this.K[x * F + i] === key) return false
+    this._put(x, i, key, value)
+    return true
+  }
+
+  delete (key) {
+    const path = []; const at = []
+    let x = this.root
+    for (let d = this.height; d > 0; d--) { const i = this._child(x, key); path.push(x); at.push(i); x = this.R[x * I + REF + i] }
+    const i = below(this.K, x * F, key)
+    if (i >= this.R[x * I + N] || this.K[x * F + i] !== key) return false
+    if (this._take(x, i)) { this._drop(x, path, at); this._lower() }
+    return true
+  }
+
+  _seek (key, above) {
+    let x = this.root
+    for (let d = this.height; d > 0; d--) x = this.R[x * I + REF + this._child(x, key)]
+    this.found = above ? this._child(x, key) : below(this.K, x * F, key)
+    return x
+  }
+}
+
+// Strings need two things that can't be in the block of memory: the keys by number, and the separators of each node above the leaves
+class FlatStr extends Flat {
+  _key (x, i) { return this.keys[this.R[x * I + REF + i]] }
+  clear () {
+    this.keys = []
+    this.seps = []
+    this.prefix = ''
+    super.clear()
+  }
+
+  _leaves (keys, nodes, firsts) {
+    this.keys = keys.slice()
+    this.prefix = keys[0].slice(0, shared(keys[0], keys[keys.length - 1]))
+    for (let i = 0; i < nodes.length; i++) this._heads(nodes, firsts, i, keys, i * FILL)
+  }
+
+  _inner (nodes, firsts, below) {
+    for (let i = 0; i < nodes.length; i++) {
+      this.seps[nodes[i]] = below.slice(i * FILL + 1, (i + 1) * FILL)
+      this._heads(nodes, firsts, i, below, i * FILL + 1)
+    }
+  }
+
+  // The separators around a node are the first key under it and the first key under the next one
+  _heads (nodes, firsts, i, keys, from) {
+    const own = this.prefix.length; const r = nodes[i] * I
+    const max = i === 0 || i === nodes.length - 1 ? own : shared(firsts[i], firsts[i + 1])
+    const skip = this.R[r + SKIP] = max - own < WORTH ? own : max
+    for (let j = 0, n = this.R[r + N]; j < n; j++) this.K[nodes[i] * F + j] = head(keys[from + j], skip)
+  }
+
+  entries (keys, values) {
+    for (let x = this._edge(false); x >= 0; x = this.R[x * I + NEXT]) for (let j = 0, n = this.R[x * I + N]; j < n; j++) { const id = this.R[x * I + REF + j]; keys.push(this.keys[id]); values.push(this.values[id]) }
+  }
+
+  get (key, otherwise) {
+    const K = this.K; const R = this.R
+    let x = this.root; let skip = R[x * I + SKIP]; let h = head(key, skip)
+    for (let d = this.height; d > 0; d--) {
+      let i = upTo(K, x * F, h)
+      if (i > 0 && K[x * F + i - 1] === h) i = this._tieAbove(x, i, key, h)
+      x = R[x * I + REF + i]
+      const s = R[x * I + SKIP]
+      if (s !== skip) { skip = s; h = head(key, s) }
+    }
+    const n = R[x * I + N]
+    let i = below(K, x * F, h)
+    if (i >= n || K[x * F + i] !== h) return otherwise
+    let id = R[x * I + REF + i]
+    if (this.keys[id] === key) return this.values[id]
+    i = this._tieBelow(x, i, key, h)
+    if (i >= n) return otherwise
+    id = R[x * I + REF + i]
+    return this.keys[id] === key ? this.values[id] : otherwise
+  }
+
+  // Above the leaves: i is after the last equal head. Compare the separators themselves to find the right place
+  _tieAbove (x, i, key, h) {
+    const seps = this.seps[x]
+    let lo = below(this.K, x * F, h); let hi = i
+    while (lo < hi) { const m = (lo + hi) >> 1; if (key < seps[m]) hi = m; else lo = m + 1 }
+    return lo
+  }
+
+  // In a leaf: i is the first equal head
+  _tieBelow (x, i, key, h, above) {
+    const R = this.R; const keys = this.keys; const r = x * I + REF
+    let lo = i; let hi = upTo(this.K, x * F, h)
+    while (lo < hi) { const m = (lo + hi) >> 1; const k = keys[R[r + m]]; if (k < key || (above && k === key)) lo = m + 1; else hi = m }
+    return lo
+  }
+
+  _child (x, key, h) { const i = upTo(this.K, x * F, h); return i > 0 && this.K[x * F + i - 1] === h ? this._tieAbove(x, i, key, h) : i }
+  _place (x, key, h, above) { const i = below(this.K, x * F, h); return i < this.R[x * I + N] && this.K[x * F + i] === h ? this._tieBelow(x, i, key, h, above) : i }
+
+  insert (key, value) {
+    if (this.size === 0) this.prefix = key
+    else if (!key.startsWith(this.prefix)) this._shrink(shared(key, this.prefix))
+    // Keys that arrive in order go straight to the end
+    const n = this.R[this.tail * I + N]
+    if (n > 0 && n < CAP && key > this.keys[this.R[this.tail * I + REF + n - 1]]) {
+      this.keys[this._put(this.tail, n, head(key, this.R[this.tail * I + SKIP]), value)] = key
+      return true
+    }
+    if (this.R[this.root * I + N] === CAP) {
+      const root = this._node()
+      this.seps[root] = []
+      this.R[root * I + SKIP] = this.prefix.length
+      this.R[root * I + REF] = this.root
+      this._split(root, 0, key, this.height === 0, undefined, undefined)
+      this.root = root; this.height++
+    }
+    let x = this.root; let skip = this.R[x * I + SKIP]; let h = head(key, skip)
+    let low, high
+    for (let d = this.height; d > 0; d--) {
+      const seps = this.seps[x]
+      let i = this._child(x, key, h)
+      if (this.R[this.R[x * I + REF + i] * I + N] === CAP) {
+        this._split(x, i, key, d === 1, i > 0 ? seps[i - 1] : low, i < seps.length ? seps[i] : high)
+        if (key >= seps[i]) i++
+      }
+      if (i > 0) low = seps[i - 1]
+      if (i < seps.length) high = seps[i]
+      x = this.R[x * I + REF + i]
+      const s = this.R[x * I + SKIP]
+      if (s !== skip) { skip = s; h = head(key, s) }
+    }
+    const i = this._place(x, key, h, false)
+    if (i < this.R[x * I + N] && this.K[x * F + i] === h && this.keys[this.R[x * I + REF + i]] === key) return false
+    this.keys[this._put(x, i, h, value)] = key
+    return true
+  }
+
+  _split (p, i, key, leaf, low, high) {
+    const l = this.R[p * I + REF + i]
+    let h, sep
+    if (leaf) {
+      h = high === undefined && key > this.keys[this.R[l * I + REF + CAP - 1]] ? CAP - 1 : 16
+      sep = this.keys[this.R[l * I + REF + h]]
+    } else {
+      h = high === undefined && key > this.seps[l][CAP - 1] ? CAP - 2 : 15
+      sep = this.seps[l][h]
+    }
+    const r = this._cut(p, i, leaf, h)
+    if (leaf) this.seps[r] = undefined
+    else { this.seps[r] = this.seps[l].slice(h + 1); this.seps[l].length = h }
+    this.seps[p].splice(i, 0, sep)
+    this.K[p * F + i] = head(sep, this.R[p * I + SKIP])
+    this._fit(l, leaf, low, sep)
+    this._fit(r, leaf, sep, high)
+  }
+
+  _fit (x, leaf, low, high) {
+    const max = low === undefined || high === undefined ? this.prefix.length : shared(low, high)
+    const R = this.R; const skip = R[x * I + SKIP]
+    if (skip <= max && max - skip < WORTH) return
+    R[x * I + SKIP] = max
+    for (let j = 0, n = R[x * I + N]; j < n; j++) this.K[x * F + j] = head(leaf ? this.keys[R[x * I + REF + j]] : this.seps[x][j], max)
+  }
+
+  _fitEdge (x, height, low, high, right) {
+    for (let d = height; ; d--) {
+      this._fit(x, d === 0, low, high)
+      if (d === 0) return
+      const seps = this.seps[x]; const n = seps.length
+      if (right) { if (n) low = seps[n - 1]; x = this.R[x * I + REF + n] } else { if (n) high = seps[0]; x = this.R[x * I + REF] }
+    }
+  }
+
+  _shrink (length) {
+    this.prefix = this.prefix.slice(0, length)
+    this._fitEdge(this.root, this.height, undefined, undefined, false)
+    this._fitEdge(this.root, this.height, undefined, undefined, true)
+  }
+
+  delete (key) {
+    const path = []; const at = []
+    let x = this.root; let h = head(key, this.R[x * I + SKIP])
+    for (let d = this.height; d > 0; d--) { const i = this._child(x, key, h); path.push(x); at.push(i); x = this.R[x * I + REF + i]; h = head(key, this.R[x * I + SKIP]) }
+    const i = this._place(x, key, h, false)
+    if (i >= this.R[x * I + N]) return false
+    const id = this.R[x * I + REF + i]
+    if (this.keys[id] !== key) return false
+    this.keys[id] = undefined
+    if (!this._take(x, i)) return true
+    const d = this._drop(x, path, at)
+    const p = path[d]; const seps = this.seps[p]; const s = at[d] > 0 ? at[d] - 1 : 0
+    seps.splice(s, 1)
+    let low, high
+    for (let j = 0; j < d; j++) { const q = this.seps[path[j]]; if (at[j] > 0) low = q[at[j] - 1]; if (at[j] < q.length) high = q[at[j]] }
+    this._fitEdge(this.R[p * I + REF + s], this.height - d - 1, s > 0 ? seps[s - 1] : low, s < seps.length ? seps[s] : high, at[d] > 0)
+    this._lower()
+    return true
+  }
+
+  _seek (key, above) {
+    if (!key.startsWith(this.prefix)) { // before or after everything
+      const x = this._edge(key > this.prefix)
+      this.found = key > this.prefix ? this.R[x * I + N] : 0
+      return x
+    }
+    let x = this.root; let h = head(key, this.R[x * I + SKIP])
+    for (let d = this.height; d > 0; d--) { x = this.R[x * I + REF + this._child(x, key, h)]; h = head(key, this.R[x * I + SKIP]) }
+    this.found = this._place(x, key, h, above)
+    return x
+  }
+}
+
+function shared (a, b) {
+  const n = Math.min(a.length, b.length)
+  let i = 0
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++
+  return i
+}
+
+module.exports = { FlatNum, FlatStr }
+
+
+/***/ },
+
+/***/ 950
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// B+tree for numbers only. All keys sit in one typed array: node number b owns places b to b + CAP.
+// Used as a part of trees/split.js, which sends every key type to a tree that suits it
+const { scan, collect, walk, CAP } = __webpack_require__(762)
+const FILL = CAP - (CAP >> 2)
+
+class Node {
+  constructor (base, leaf) {
+    this.base = base
+    this.n = 0
+    this.leaf = leaf
+    this.refs = new Array(leaf ? CAP : CAP + 1)
+    this.prev = null
+    this.next = null
+  }
+}
+
+class NumTree {
+  constructor () { this.clear() }
+
+  clear () {
+    this.pool = new Float64Array(CAP * 8)
+    this.used = 0
+    this.free = []
+    this.size = 0
+    this.root = this.tail = this._node(true) // tail is the last leaf
+  }
+
+  _node (leaf) {
+    if (this.free.length) return new Node(this.free.pop(), leaf)
+    if (this.used + CAP > this.pool.length) { const old = this.pool; this.pool = new Float64Array(old.length * 2); this.pool.set(old) }
+    const x = new Node(this.used, leaf)
+    this.used += CAP
+    return x
+  }
+
+  get (key, otherwise) {
+    const pool = this.pool
+    let x = this.root
+    while (!x.leaf) x = x.refs[upper(pool, x.base, x.n, key)]
+    const i = lower(pool, x.base, x.n, key)
+    return i < x.n && pool[x.base + i] === key ? x.refs[i] : otherwise
+  }
+
+  insert (key, value) {
+    // Keys that arrive in order go straight to the end
+    const tail = this.tail; const n = tail.n
+    if (n > 0 && n < CAP && key > this.pool[tail.base + n - 1]) {
+      this.pool[tail.base + n] = key; tail.refs[n] = value; tail.n++; this.size++
+      return true
+    }
+    if (this.root.n === CAP) {
+      const root = this._node(false)
+      root.refs[0] = this.root
+      this._split(root, 0, key, true)
+      this.root = root
+    }
+    let x = this.root; let last = true
+    while (!x.leaf) {
+      let i = upper(this.pool, x.base, x.n, key)
+      if (x.refs[i].n === CAP) {
+        this._split(x, i, key, last && i === x.n)
+        if (key >= this.pool[x.base + i]) i++
+      }
+      last = last && i === x.n
+      x = x.refs[i]
+    }
+    const pool = this.pool; const b = x.base; const refs = x.refs
+    const i = lower(pool, b, x.n, key)
+    if (i < x.n && pool[b + i] === key) return false
+    for (let j = x.n; j > i; j--) { pool[b + j] = pool[b + j - 1]; refs[j] = refs[j - 1] }
+    pool[b + i] = key
+    refs[i] = value
+    x.n++
+    this.size++
+    return true
+  }
+
+  _split (p, i, key, last) {
+    const l = p.refs[i]; const r = this._node(l.leaf)
+    const pool = this.pool; const lb = l.base; const rb = r.base
+    const edge = last && key > pool[lb + CAP - 1]
+    let h, sep
+    if (l.leaf) {
+      h = edge ? CAP - 1 : CAP >> 1
+      for (let j = h; j < CAP; j++) { pool[rb + j - h] = pool[lb + j]; r.refs[j - h] = l.refs[j]; l.refs[j] = undefined }
+      r.n = CAP - h
+      sep = pool[rb]
+      r.next = l.next; r.prev = l
+      if (r.next) r.next.prev = r; else this.tail = r
+      l.next = r
+    } else {
+      h = edge ? CAP - 2 : CAP >> 1
+      sep = pool[lb + h]
+      for (let j = h + 1; j < CAP; j++) pool[rb + j - h - 1] = pool[lb + j]
+      for (let j = h + 1; j <= CAP; j++) { r.refs[j - h - 1] = l.refs[j]; l.refs[j] = undefined }
+      r.n = CAP - h - 1
+    }
+    l.n = h
+    for (let j = p.n; j > i; j--) { pool[p.base + j] = pool[p.base + j - 1]; p.refs[j + 1] = p.refs[j] }
+    pool[p.base + i] = sep
+    p.refs[i + 1] = r
+    p.n++
+  }
+
+  delete (key) {
+    const pool = this.pool
+    const path = []; const at = []
+    let x = this.root
+    while (!x.leaf) { const i = upper(pool, x.base, x.n, key); path.push(x); at.push(i); x = x.refs[i] }
+    const i = lower(pool, x.base, x.n, key)
+    if (i === x.n || pool[x.base + i] !== key) return false
+    const n = --x.n
+    for (let j = i; j < n; j++) { pool[x.base + j] = pool[x.base + j + 1]; x.refs[j] = x.refs[j + 1] }
+    x.refs[n] = undefined
+    if (--this.size === 0) this.clear()
+    else if (n === 0) this._drop(x, path, at)
+    return true
+  }
+
+  _drop (x, path, at) {
+    const pool = this.pool
+    if (x.prev) x.prev.next = x.next
+    if (x.next) x.next.prev = x.prev; else this.tail = x.prev
+    this.free.push(x.base)
+    let d = path.length - 1
+    while (path[d].n === 0) this.free.push(path[d--].base)
+    const p = path[d]; const i = at[d]
+    for (let j = i > 0 ? i - 1 : 0; j < p.n - 1; j++) pool[p.base + j] = pool[p.base + j + 1]
+    for (let j = i; j < p.n; j++) p.refs[j] = p.refs[j + 1]
+    p.refs[p.n--] = undefined
+    while (!this.root.leaf && this.root.n === 0) { this.free.push(this.root.base); this.root = this.root.refs[0] }
+  }
+
+  _seek (key, above) {
+    const pool = this.pool
+    let x = this.root
+    while (!x.leaf) x = x.refs[upper(pool, x.base, x.n, key)]
+    return { leaf: x, i: above ? upper(pool, x.base, x.n, key) : lower(pool, x.base, x.n, key) }
+  }
+
+  entries (keys, values) {
+    let x = this.root
+    while (!x.leaf) x = x.refs[0]
+    for (; x; x = x.next) for (let i = 0; i < x.n; i++) { keys.push(this.pool[x.base + i]); values.push(x.refs[i]) }
+  }
+
+  // Replaces everything by sorted keys without doubles, see plain.js
+  build (keys, values) {
+    this.clear()
+    if (!keys.length) return
+    this._room(Math.ceil(keys.length / FILL * 1.1) + 8)
+    this.size = keys.length
+    let level = []; let firsts = []; let before = null
+    for (let at = 0; at < keys.length; at += FILL) {
+      const x = at ? this._node(true) : this.root
+      x.n = Math.min(FILL, keys.length - at)
+      for (let j = 0; j < x.n; j++) { this.pool[x.base + j] = keys[at + j]; x.refs[j] = values[at + j] }
+      if (before) { before.next = x; x.prev = before }
+      before = x
+      level.push(x); firsts.push(keys[at])
+    }
+    this.tail = before
+    while (level.length > 1) {
+      const up = []; const upFirsts = []
+      for (let at = 0; at < level.length; at += FILL) {
+        const x = this._node(false); const c = Math.min(FILL, level.length - at)
+        x.n = c - 1
+        for (let j = 0; j < c; j++) { x.refs[j] = level[at + j]; if (j) this.pool[x.base + j - 1] = firsts[at + j] }
+        up.push(x); upFirsts.push(firsts[at])
+      }
+      level = up; firsts = upFirsts
+    }
+    this.root = level[0]
+  }
+
+  // Makes the block big enough for this many nodes at once, instead of doubling it time after time
+  _room (nodes) { if (nodes * CAP > this.pool.length) { const old = this.pool; this.pool = new Float64Array(nodes * CAP); this.pool.set(old) } }
+
+  // Gives a key that is there another value
+  replace (key, value) { const { leaf, i } = this._seek(key, false); leaf.refs[i] = value }
+  _key (x, i) { return this.pool[x.base + i] }
+  // See plain.js
+  _end (x, high, include) {
+    const pool = this.pool; const b = x.base
+    if (x.n === 0 || pool[b + x.n - 1] < high) return -1
+    return include ? upper(pool, b, x.n, high) : lower(pool, b, x.n, high)
+  }
+
+  _start (x, low, after) { return after ? upper(this.pool, x.base, x.n, low) : lower(this.pool, x.base, x.n, low) }
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) { collect(this, low, lowMode, high, highMode, reverse, limit, keys, values) }
+  range (b, out) { return scan(this, b, out) }
+  walk (fn) { walk(this, fn) }
+}
+
+function lower (pool, b, n, key) {
+  let lo = b; let hi = b + n
+  while (lo < hi) { const m = (lo + hi) >> 1; if (pool[m] < key) lo = m + 1; else hi = m }
+  return lo - b
+}
+function upper (pool, b, n, key) {
+  let lo = b; let hi = b + n
+  while (lo < hi) { const m = (lo + hi) >> 1; if (key < pool[m]) hi = m; else lo = m + 1 }
+  return lo - b
+}
+
+module.exports = { NumTree }
+
+
+/***/ },
+
+/***/ 762
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// Plain JavaScript B+tree. Every node holds ordinary arrays.
+// As long as all keys are numbers, or all are strings, it compares with `<`, which the engine does fast.
+// The first key of another type switches it to the full comparison. The order is the same, so nothing moves.
+const { CAP } = __webpack_require__(317)
+const EMPTY = 0; const NUMBERS = 1; const STRINGS = 2; const ANY = 3
+
+class Node {
+  constructor (leaf) {
+    this.n = 0 // number of keys
+    this.leaf = leaf
+    this.keys = new Array(CAP)
+    this.refs = new Array(leaf ? CAP : CAP + 1) // values in a leaf, children elsewhere
+    this.prev = null
+    this.next = null
+  }
+}
+
+class PlainTree {
+  // custom: `compare` decides about everything, also about two numbers or two strings
+  constructor ({ compare, customStrings = false, custom = false }) {
+    this.compare = compare
+    this.customStrings = customStrings
+    this.custom = custom
+    this.clear()
+  }
+
+  clear () {
+    this.root = this.tail = new Node(true) // tail is the last leaf
+    this.size = 0
+    this.kind = EMPTY
+  }
+
+  // Can `<` be used for this key against everything in the tree?
+  _simple (key) {
+    const t = typeof key
+    return (t === 'string' && this.kind === STRINGS) || (t === 'number' && this.kind === NUMBERS && key === key) // eslint-disable-line no-self-compare
+  }
+
+  // Position of the first key that is not below `key`
+  _lower (x, key, simple) {
+    const keys = x.keys
+    let lo = 0; let hi = x.n
+    if (simple) {
+      while (lo < hi) { const m = (lo + hi) >> 1; if (keys[m] < key) lo = m + 1; else hi = m }
+    } else {
+      const compare = this.compare
+      while (lo < hi) { const m = (lo + hi) >> 1; if (compare(keys[m], key) < 0) lo = m + 1; else hi = m }
+    }
+    return lo
+  }
+
+  // Position of the first key above `key`
+  _upper (x, key, simple) {
+    const keys = x.keys
+    let lo = 0; let hi = x.n
+    if (simple) {
+      while (lo < hi) { const m = (lo + hi) >> 1; if (key < keys[m]) hi = m; else lo = m + 1 }
+    } else {
+      const compare = this.compare
+      while (lo < hi) { const m = (lo + hi) >> 1; if (compare(key, keys[m]) < 0) hi = m; else lo = m + 1 }
+    }
+    return lo
+  }
+
+  get (key, otherwise) {
+    const simple = this._simple(key)
+    let x = this.root
+    while (!x.leaf) x = x.refs[this._upper(x, key, simple)]
+    const i = this._lower(x, key, simple)
+    if (i === x.n) return otherwise
+    return (simple ? x.keys[i] === key : this.compare(x.keys[i], key) === 0) ? x.refs[i] : otherwise
+  }
+
+  insert (key, value) {
+    const t = typeof key
+    const kind = this.custom ? ANY : t === 'string' && !this.customStrings ? STRINGS : t === 'number' && key === key ? NUMBERS : ANY // eslint-disable-line no-self-compare
+    if (kind !== this.kind) this.kind = this.kind === EMPTY ? kind : ANY
+    const simple = this.kind !== ANY
+
+    // Keys that arrive in order go straight to the end
+    const tail = this.tail; const n = tail.n
+    if (n > 0 && n < CAP && (simple ? key > tail.keys[n - 1] : this.compare(key, tail.keys[n - 1]) > 0)) {
+      tail.keys[n] = key; tail.refs[n] = value; tail.n++; this.size++
+      return true
+    }
+
+    if (this.root.n === CAP) {
+      const root = new Node(false)
+      root.refs[0] = this.root
+      this._split(root, 0, key, simple, true)
+      this.root = root
+    }
+    let x = this.root
+    let last = true // are we at the right edge of the tree?
+    while (!x.leaf) {
+      let i = this._upper(x, key, simple)
+      if (x.refs[i].n === CAP) {
+        this._split(x, i, key, simple, last && i === x.n)
+        if (simple ? key >= x.keys[i] : this.compare(key, x.keys[i]) >= 0) i++
+      }
+      last = last && i === x.n
+      x = x.refs[i]
+    }
+    const i = this._lower(x, key, simple)
+    const keys = x.keys; const refs = x.refs
+    if (i < x.n && (simple ? keys[i] === key : this.compare(keys[i], key) === 0)) return false
+    for (let j = x.n; j > i; j--) { keys[j] = keys[j - 1]; refs[j] = refs[j - 1] }
+    keys[i] = key
+    refs[i] = value
+    x.n++
+    this.size++
+    return true
+  }
+
+  _split (p, i, key, simple, last) {
+    const l = p.refs[i]; const r = new Node(l.leaf)
+    const end = l.keys[CAP - 1]
+    // Keys arriving in order always land at the right edge. Splitting there unevenly keeps nodes full
+    const edge = last && (simple ? key > end : this.compare(key, end) > 0)
+    let h, sep
+    if (l.leaf) {
+      h = edge ? CAP - 1 : CAP >> 1
+      for (let j = h; j < CAP; j++) { r.keys[j - h] = l.keys[j]; r.refs[j - h] = l.refs[j]; l.keys[j] = l.refs[j] = undefined }
+      r.n = CAP - h
+      sep = r.keys[0]
+      r.next = l.next; r.prev = l
+      if (r.next) r.next.prev = r; else this.tail = r
+      l.next = r
+    } else {
+      h = edge ? CAP - 2 : CAP >> 1
+      sep = l.keys[h]
+      for (let j = h + 1; j < CAP; j++) r.keys[j - h - 1] = l.keys[j]
+      for (let j = h + 1; j <= CAP; j++) { r.refs[j - h - 1] = l.refs[j]; l.refs[j] = undefined }
+      for (let j = h; j < CAP; j++) l.keys[j] = undefined
+      r.n = CAP - h - 1
+    }
+    l.n = h
+    for (let j = p.n; j > i; j--) { p.keys[j] = p.keys[j - 1]; p.refs[j + 1] = p.refs[j] }
+    p.keys[i] = sep
+    p.refs[i + 1] = r
+    p.n++
+  }
+
+  // A leaf is only removed once it is empty, as PostgreSQL does. Nodes are never merged
+  delete (key) {
+    const simple = this._simple(key)
+    const path = []; const at = []
+    let x = this.root
+    while (!x.leaf) { const i = this._upper(x, key, simple); path.push(x); at.push(i); x = x.refs[i] }
+    const i = this._lower(x, key, simple)
+    if (i === x.n || !(simple ? x.keys[i] === key : this.compare(x.keys[i], key) === 0)) return false
+    const n = --x.n
+    for (let j = i; j < n; j++) { x.keys[j] = x.keys[j + 1]; x.refs[j] = x.refs[j + 1] }
+    x.keys[n] = x.refs[n] = undefined
+    if (--this.size === 0) this.clear()
+    else if (n === 0) this._drop(x, path, at)
+    return true
+  }
+
+  _drop (x, path, at) {
+    if (x.prev) x.prev.next = x.next
+    if (x.next) x.next.prev = x.prev; else this.tail = x.prev
+    let d = path.length - 1
+    while (path[d].n === 0) d-- // its only child is gone, so this one goes too
+    const p = path[d]; const i = at[d]
+    for (let j = i > 0 ? i - 1 : 0; j < p.n - 1; j++) p.keys[j] = p.keys[j + 1]
+    for (let j = i; j < p.n; j++) p.refs[j] = p.refs[j + 1]
+    p.refs[p.n] = undefined
+    p.keys[--p.n] = undefined
+    while (!this.root.leaf && this.root.n === 0) this.root = this.root.refs[0]
+  }
+
+  _seek (key, above) {
+    const simple = this._simple(key)
+    let x = this.root
+    while (!x.leaf) x = x.refs[this._upper(x, key, simple)]
+    return { leaf: x, i: above ? this._upper(x, key, simple) : this._lower(x, key, simple) }
+  }
+
+  // Adds the values between the bounds to `out`
+  // Adds a key, or gives it another value
+  set (key, value) { if (!this.insert(key, value)) this.replace(key, value) }
+
+  // Gives a key that is there another value
+  replace (key, value) { const { leaf, i } = this._seek(key, false); leaf.refs[i] = value }
+  _key (x, i) { return x.keys[i] }
+  // Where a range ends in this leaf, or -1 if it goes on after it
+  _end (x, high, include) {
+    const simple = this._simple(high); const last = x.keys[x.n - 1]
+    if (x.n === 0 || (simple ? last < high : this.compare(last, high) < 0)) return -1
+    return include ? this._upper(x, high, simple) : this._lower(x, high, simple)
+  }
+
+  // Where it starts in this leaf. 0 can mean that it starts before it
+  _start (x, low, after) { const simple = this._simple(low); return after ? this._upper(x, low, simple) : this._lower(x, low, simple) }
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) { collect(this, low, lowMode, high, highMode, reverse, limit, keys, values) }
+  range (b, out) { return scan(this, b, out) }
+  walk (fn) { walk(this, fn) }
+
+  // Adds all keys and values to two lists, in order
+  entries (keys, values) {
+    let x = this.root
+    while (!x.leaf) x = x.refs[0]
+    for (; x; x = x.next) for (let i = 0; i < x.n; i++) { keys.push(x.keys[i]); values.push(x.refs[i]) }
+  }
+
+  // Replaces everything. The keys have to be sorted already, without doubles.
+  // Nodes are filled for three quarters, so the first inserts afterwards don't all have to split one
+  build (keys, values) {
+    this.clear()
+    if (!keys.length) return
+    const FILL = CAP - (CAP >> 2)
+    const first = keys[0]; const last = keys[keys.length - 1]
+    const t = typeof first
+    // Sorted by type first, so if both ends have the same type everything in between does too
+    this.kind = this.custom || t !== typeof last ? ANY : t === 'string' && !this.customStrings ? STRINGS : t === 'number' ? NUMBERS : ANY
+    this.size = keys.length
+    let level = []; let seps = []
+    let before = null
+    for (let at = 0; at < keys.length; at += FILL) {
+      const x = new Node(true)
+      x.n = Math.min(FILL, keys.length - at)
+      for (let j = 0; j < x.n; j++) { x.keys[j] = keys[at + j]; x.refs[j] = values[at + j] }
+      if (before) { before.next = x; x.prev = before }
+      before = x
+      level.push(x); seps.push(x.keys[0])
+    }
+    this.tail = before
+    while (level.length > 1) {
+      const up = []; const upSeps = []
+      for (let at = 0; at < level.length; at += FILL) {
+        const x = new Node(false)
+        const c = Math.min(FILL, level.length - at)
+        x.n = c - 1
+        for (let j = 0; j < c; j++) { x.refs[j] = level[at + j]; if (j) x.keys[j - 1] = seps[at + j] }
+        up.push(x); upSeps.push(seps[at])
+      }
+      level = up; seps = upSeps
+    }
+    this.root = level[0]
+  }
+}
+
+// Shared by the JavaScript trees: find both ends first, then copy everything in between without comparing
+function scan (tree, b, out) {
+  if (empty(tree, b)) return out
+  let { x, i, endLeaf, end } = ends(tree, b)
+  for (;;) {
+    const refs = x.refs
+    const stop = x === endLeaf ? end : x.n
+    for (; i < stop; i++) out.push(refs[i])
+    if (x === endLeaf || x.next === null) return out
+    x = x.next; i = 0
+  }
+}
+
+// The same with keys, a limit, and in either direction. `keys` can be null, or true to get [key, value] pairs in `values`.
+// The limits come as a key and a mode: NONE, WITH that key, or WITHOUT it
+const NONE = 0; const WITH = 1; const WITHOUT = 2
+function collect (tree, low, lowMode, high, highMode, reverse, limit, keys, values) {
+  if (limit <= 0) return
+  if (reverse) return collectDown(tree, low, lowMode, high, highMode, limit, keys, values)
+  let x, i = 0
+  if (lowMode === NONE) { x = tree.root; while (!x.leaf) x = x.refs[0] } else ({ leaf: x, i } = tree._seek(low, lowMode === WITHOUT))
+  for (;;) {
+    // Only the last node needs to know where the range ends
+    const end = highMode === NONE ? -1 : tree._end(x, high, highMode === WITH)
+    const stop = end < 0 ? x.n : end
+    for (; i < stop; i++) {
+      if (keys === true) values.push([tree._key(x, i), x.refs[i]])
+      else { if (keys) keys.push(tree._key(x, i)); values.push(x.refs[i]) }
+      if (--limit === 0) return
+    }
+    if (end >= 0 || x.next === null) return
+    x = x.next; i = 0
+  }
+}
+
+function collectDown (tree, low, lowMode, high, highMode, limit, keys, values) {
+  let x, i
+  if (highMode === NONE) { x = tree.root; while (!x.leaf) x = x.refs[x.n]; i = x.n } else ({ leaf: x, i } = tree._seek(high, highMode === WITH))
+  for (;;) {
+    const start = lowMode === NONE ? 0 : tree._start(x, low, lowMode === WITHOUT)
+    while (i-- > start) {
+      if (keys === true) values.push([tree._key(x, i), x.refs[i]])
+      else { if (keys) keys.push(tree._key(x, i)); values.push(x.refs[i]) }
+      if (--limit === 0) return
+    }
+    if (start > 0 || x.prev === null) return
+    x = x.prev; i = x.n
+  }
+}
+
+// Where a range starts, and the place just after its end
+function ends (tree, b) {
+  let x, i, endLeaf, end
+  if ('$gt' in b || '$gte' in b) ({ leaf: x, i } = '$gt' in b ? tree._seek(b.$gt, true) : tree._seek(b.$gte, false))
+  else { x = tree.root; while (!x.leaf) x = x.refs[0]; i = 0 }
+  if ('$lt' in b || '$lte' in b) ({ leaf: endLeaf, i: end } = '$lte' in b ? tree._seek(b.$lte, true) : tree._seek(b.$lt, false))
+  else { endLeaf = tree.root; while (!endLeaf.leaf) endLeaf = endLeaf.refs[endLeaf.n]; end = endLeaf.n }
+  return { x, i, endLeaf, end }
+}
+
+// A range that ends before it starts would walk past its own end
+function empty (tree, b) {
+  const hasLow = '$gt' in b || '$gte' in b; const hasHigh = '$lt' in b || '$lte' in b
+  if (!hasLow || !hasHigh) return false
+  const low = '$gt' in b ? b.$gt : b.$gte; const high = '$lte' in b ? b.$lte : b.$lt
+  return tree.compare ? tree.compare(low, high) > 0 : low > high
+}
+
+function walk (tree, fn) {
+  let x = tree.root
+  while (!x.leaf) x = x.refs[0]
+  for (; x; x = x.next) for (let i = 0; i < x.n; i++) fn(x.refs[i])
+}
+
+module.exports = { PlainTree, scan, collect, walk, CAP, NONE, WITH, WITHOUT }
+
+
+/***/ },
+
+/***/ 317
+(module) {
+
+"use strict";
+
+// Only for the experiments and tests, for instance BEE_CAP=4 to test with tiny nodes. There is no `process` in a browser
+const env = typeof process === 'undefined' || !process.env ? {} : process.env
+module.exports = {
+  CAP: +env.BEE_CAP || 32, // keys per node
+  BIG_FROM: +env.BEE_BIG_FROM || 100000, // above this many keys `auto` moves from `fast` to `big`
+  D: env.BEE_SEARCH || 'jump'
+}
+
+
+/***/ },
+
+/***/ 982
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// NeDB sorts by type first: undefined, null, number, string, boolean, date, array, object.
+// So one sorted tree can just as well be a row of trees, each made for its own type of key.
+// This turns trees that only know numbers or strings into a complete one
+const { PlainTree, NONE } = __webpack_require__(762)
+const SLOTS = 6
+
+function slotOf (k) {
+  if (typeof k === 'string') return 2
+  if (typeof k === 'number') return k === k ? 1 : 0 // eslint-disable-line no-self-compare
+  if (k === undefined || k === null) return 0
+  if (typeof k === 'boolean') return 3
+  if (Object.prototype.toString.call(k) === '[object Date]') return isNaN(k.getTime()) ? 5 : 4
+  return 5
+}
+
+class SplitTree {
+  constructor ({ compare, customStrings = false, numbers, strings }) {
+    this.options = { compare, customStrings }
+    this.numbers = numbers
+    this.strings = customStrings ? null : strings
+    this.slots = new Array(SLOTS).fill(null)
+  }
+
+  get size () { return this.slots.reduce((n, t) => n + (t ? t.size : 0), 0) }
+
+  _make (slot) {
+    const t = (slot === 1 || slot === 4) ? this.numbers() : slot === 2 && this.strings ? this.strings() : new PlainTree(this.options)
+    this.slots[slot] = t
+    return t
+  }
+
+  get (key, otherwise) {
+    const s = slotOf(key); const t = this.slots[s]
+    return t === null ? otherwise : t.get(s === 4 ? key.getTime() : key, otherwise)
+  }
+
+  insert (key, value) {
+    const s = slotOf(key)
+    return (this.slots[s] || this._make(s)).insert(s === 4 ? key.getTime() : key, value)
+  }
+
+  // Adds a key, or gives it another value
+  set (key, value) {
+    const s = slotOf(key); const t = this.slots[s] || this._make(s); const k = s === 4 ? key.getTime() : key
+    if (!t.insert(k, value)) t.replace(k, value)
+  }
+
+  // Keys and values in a range, see plain.js. A date comes back as a new Date
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) {
+    const from = lowMode === NONE ? 0 : slotOf(low)
+    const to = highMode === NONE ? SLOTS - 1 : slotOf(high)
+    if (from === to && from !== 4) { // nearly always
+      const t = this.slots[from]
+      if (t !== null) t.collect(low, lowMode, high, highMode, reverse, limit, keys, values)
+      return
+    }
+    for (let j = from; j <= to; j++) {
+      const s = reverse ? from + to - j : j
+      const t = this.slots[s]
+      if (t === null) continue
+      const before = values.length
+      const a = s === from ? lowMode : NONE; const b = s === to ? highMode : NONE
+      t.collect(a !== NONE && s === 4 ? low.getTime() : low, a, b !== NONE && s === 4 ? high.getTime() : high, b, reverse, limit - before, keys, values)
+      if (keys && s === 4) for (let i = before; i < values.length; i++) { if (keys === true) values[i][0] = new Date(values[i][0]); else keys[i] = new Date(keys[i]) }
+      if (values.length >= limit) return
+    }
+  }
+
+  delete (key) {
+    const s = slotOf(key); const t = this.slots[s]
+    return t === null ? false : t.delete(s === 4 ? key.getTime() : key)
+  }
+
+  range (b, out) {
+    const lowName = '$gt' in b ? '$gt' : '$gte' in b ? '$gte' : null
+    const highName = '$lte' in b ? '$lte' : '$lt' in b ? '$lt' : null
+    const from = lowName ? slotOf(b[lowName]) : 0
+    const to = highName ? slotOf(b[highName]) : SLOTS - 1
+    for (let s = from; s <= to; s++) {
+      const t = this.slots[s]
+      if (t === null) continue
+      const c = {}
+      if (lowName && s === from) c[lowName] = s === 4 ? b[lowName].getTime() : b[lowName]
+      if (highName && s === to) c[highName] = s === 4 ? b[highName].getTime() : b[highName]
+      t.range(c, out)
+    }
+    return out
+  }
+
+  // Replaces everything by sorted keys without doubles
+  build (keys, values) {
+    this.slots.fill(null)
+    for (let from = 0; from < keys.length;) {
+      const s = slotOf(keys[from])
+      let to = from + 1
+      while (to < keys.length && slotOf(keys[to]) === s) to++
+      const part = keys.slice(from, to)
+      this._make(s).build(s === 4 ? part.map(k => k.getTime()) : part, values.slice(from, to))
+      from = to
+    }
+  }
+
+  walk (fn) { for (const t of this.slots) if (t) t.walk(fn) }
+  extraBytes () { return this.slots.reduce((n, t) => n + (t && t.extraBytes ? t.extraBytes() : 0), 0) }
+  destroy () { for (const t of this.slots) if (t && t.destroy) t.destroy() }
+}
+
+module.exports = { SplitTree }
+
+
+/***/ },
+
+/***/ 961
+(module, __unused_webpack_exports, __webpack_require__) {
+
+"use strict";
+
+// B+tree for strings only, compared like `<` does. Two ideas from database research:
+//  - heads: six characters of every key are kept as one number, next to each other in a typed array.
+//    Most comparisons are then number against number. Only when those are equal are the strings compared.
+//  - prefix skipping: all keys that can end up in a node share the start that the two separators around the node share.
+//    The node's heads start after that, so long shared beginnings don't make all heads equal.
+// Used as a part of trees/split.js
+const { scan, collect, walk, CAP } = __webpack_require__(762)
+const WORTH = 3 // only skip more characters if it is at least this many: another skip means computing another head
+const FILL = CAP - (CAP >> 2)
+
+// Never puts two keys in the wrong order. They can be equal for different keys, and then the strings decide.
+// Characters from 255 up don't fit in a byte: they all count as 255, and whatever follows is left out
+function head (s, at) {
+  const n = s.length
+  if (at + 6 <= n) {
+    const a = s.charCodeAt(at); const b = s.charCodeAt(at + 1); const c = s.charCodeAt(at + 2)
+    const d = s.charCodeAt(at + 3); const e = s.charCodeAt(at + 4); const f = s.charCodeAt(at + 5)
+    if ((a | b | c | d | e | f) < 255) return (a << 16 | b << 8 | c) * 16777216 + (d << 16 | e << 8 | f)
+  }
+  let h = 0; let i = 0
+  for (; i < 6; i++) {
+    const c = at + i < n ? s.charCodeAt(at + i) : 0
+    h = h * 256 + (c < 255 ? c : 255)
+    if (c >= 255) { i++; break }
+  }
+  for (; i < 6; i++) h *= 256
+  return h
+}
+
+function shared (a, b) {
+  const n = Math.min(a.length, b.length)
+  let i = 0
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++
+  return i
+}
+
+class Node {
+  constructor (base, leaf) {
+    this.base = base
+    this.n = 0
+    this.skip = 0 // characters left out of the heads
+    this.leaf = leaf
+    this.keys = new Array(CAP)
+    this.refs = new Array(leaf ? CAP : CAP + 1)
+    this.prev = null
+    this.next = null
+  }
+}
+
+class StrTree {
+  constructor () { this.clear() }
+
+  clear () {
+    this.pool = new Float64Array(CAP * 8)
+    this.used = 0
+    this.free = []
+    this.size = 0
+    this.prefix = '' // what all keys in the tree start with
+    this.root = this.tail = this._node(true) // tail is the last leaf
+  }
+
+  _node (leaf) {
+    if (this.free.length) return new Node(this.free.pop(), leaf)
+    if (this.used + CAP > this.pool.length) { const old = this.pool; this.pool = new Float64Array(old.length * 2); this.pool.set(old) }
+    const x = new Node(this.used, leaf)
+    this.used += CAP
+    return x
+  }
+
+  get (key, otherwise) {
+    // A key without the shared beginning takes a wrong turn here, but it isn't in the tree, so it isn't found either
+    const pool = this.pool
+    let x = this.root; let skip = x.skip; let h = head(key, skip)
+    while (!x.leaf) {
+      x = x.refs[upper(pool, x, key, h)]
+      if (x.skip !== skip) { skip = x.skip; h = head(key, skip) }
+    }
+    const i = lower(pool, x, key, h)
+    return i < x.n && pool[x.base + i] === h && x.keys[i] === key ? x.refs[i] : otherwise
+  }
+
+  insert (key, value) {
+    if (this.size === 0) this.prefix = key
+    else if (!key.startsWith(this.prefix)) this._shrink(shared(key, this.prefix))
+    // Keys that arrive in order go straight to the end
+    const tail = this.tail; const last = tail.n
+    if (last > 0 && last < CAP && key > tail.keys[last - 1]) {
+      this.pool[tail.base + last] = head(key, tail.skip)
+      tail.keys[last] = key; tail.refs[last] = value; tail.n++; this.size++
+      return true
+    }
+
+    if (this.root.n === CAP) {
+      const root = this._node(false)
+      root.skip = this.prefix.length
+      root.refs[0] = this.root
+      this._split(root, 0, key, undefined, undefined)
+      this.root = root
+    }
+    let x = this.root; let skip = x.skip; let h = head(key, skip)
+    let low, high // the separators around x
+    while (!x.leaf) {
+      let i = upper(this.pool, x, key, h)
+      if (x.refs[i].n === CAP) {
+        this._split(x, i, key, i > 0 ? x.keys[i - 1] : low, i < x.n ? x.keys[i] : high)
+        if (key >= x.keys[i]) i++
+      }
+      if (i > 0) low = x.keys[i - 1]
+      if (i < x.n) high = x.keys[i]
+      x = x.refs[i]
+      if (x.skip !== skip) { skip = x.skip; h = head(key, skip) }
+    }
+    const i = lower(this.pool, x, key, h)
+    const pool = this.pool; const b = x.base; const keys = x.keys; const refs = x.refs
+    if (i < x.n && pool[b + i] === h && keys[i] === key) return false
+    for (let j = x.n; j > i; j--) { pool[b + j] = pool[b + j - 1]; keys[j] = keys[j - 1]; refs[j] = refs[j - 1] }
+    pool[b + i] = h
+    keys[i] = key
+    refs[i] = value
+    x.n++
+    this.size++
+    return true
+  }
+
+  _split (p, i, key, low, high) {
+    const l = p.refs[i]; const r = this._node(l.leaf)
+    const pool = this.pool; const lb = l.base; const rb = r.base
+    const edge = high === undefined && key > l.keys[CAP - 1]
+    let h, sep
+    r.skip = l.skip
+    if (l.leaf) {
+      h = edge ? CAP - 1 : CAP >> 1
+      for (let j = h; j < CAP; j++) {
+        pool[rb + j - h] = pool[lb + j]; r.keys[j - h] = l.keys[j]; r.refs[j - h] = l.refs[j]
+        l.keys[j] = l.refs[j] = undefined
+      }
+      r.n = CAP - h
+      sep = r.keys[0]
+      r.next = l.next; r.prev = l
+      if (r.next) r.next.prev = r; else this.tail = r
+      l.next = r
+    } else {
+      h = edge ? CAP - 2 : CAP >> 1
+      sep = l.keys[h]
+      for (let j = h + 1; j < CAP; j++) { pool[rb + j - h - 1] = pool[lb + j]; r.keys[j - h - 1] = l.keys[j] }
+      for (let j = h + 1; j <= CAP; j++) { r.refs[j - h - 1] = l.refs[j]; l.refs[j] = undefined }
+      for (let j = h; j < CAP; j++) l.keys[j] = undefined
+      r.n = CAP - h - 1
+    }
+    l.n = h
+    for (let j = p.n; j > i; j--) { pool[p.base + j] = pool[p.base + j - 1]; p.keys[j] = p.keys[j - 1]; p.refs[j + 1] = p.refs[j] }
+    pool[p.base + i] = head(sep, p.skip)
+    p.keys[i] = sep
+    p.refs[i + 1] = r
+    p.n++
+    this._fit(l, low, sep)
+    this._fit(r, sep, high)
+  }
+
+  // Chooses how many characters a node skips, given the separators around it
+  _fit (x, low, high) {
+    const max = low === undefined || high === undefined ? this.prefix.length : shared(low, high)
+    if (x.skip <= max && max - x.skip < WORTH) return
+    x.skip = max
+    for (let j = 0; j < x.n; j++) this.pool[x.base + j] = head(x.keys[j], max)
+  }
+
+  // Same, down one edge of a part of the tree
+  _fitEdge (x, low, high, right) {
+    for (;;) {
+      this._fit(x, low, high)
+      if (x.leaf) return
+      if (right) { if (x.n) low = x.keys[x.n - 1]; x = x.refs[x.n] } else { if (x.n) high = x.keys[0]; x = x.refs[0] }
+    }
+  }
+
+  // Only the nodes at the two outer edges rely on the tree's own prefix
+  _shrink (length) {
+    this.prefix = this.prefix.slice(0, length)
+    this._fitEdge(this.root, undefined, undefined, false)
+    this._fitEdge(this.root, undefined, undefined, true)
+  }
+
+  delete (key) {
+    const pool = this.pool
+    const path = []; const at = []
+    let x = this.root; let skip = x.skip; let h = head(key, skip)
+    while (!x.leaf) {
+      const i = upper(pool, x, key, h)
+      path.push(x); at.push(i)
+      x = x.refs[i]
+      if (x.skip !== skip) { skip = x.skip; h = head(key, skip) }
+    }
+    const i = lower(pool, x, key, h)
+    if (i === x.n || x.keys[i] !== key) return false
+    const n = --x.n
+    for (let j = i; j < n; j++) { pool[x.base + j] = pool[x.base + j + 1]; x.keys[j] = x.keys[j + 1]; x.refs[j] = x.refs[j + 1] }
+    x.keys[n] = x.refs[n] = undefined
+    if (--this.size === 0) this.clear()
+    else if (n === 0) this._drop(x, path, at)
+    return true
+  }
+
+  _drop (x, path, at) {
+    const pool = this.pool
+    if (x.prev) x.prev.next = x.next
+    if (x.next) x.next.prev = x.prev; else this.tail = x.prev
+    this.free.push(x.base)
+    let d = path.length - 1
+    while (path[d].n === 0) this.free.push(path[d--].base)
+    const p = path[d]; const i = at[d]
+    for (let j = i > 0 ? i - 1 : 0; j < p.n - 1; j++) { pool[p.base + j] = pool[p.base + j + 1]; p.keys[j] = p.keys[j + 1] }
+    for (let j = i; j < p.n; j++) p.refs[j] = p.refs[j + 1]
+    p.refs[p.n--] = undefined
+    p.keys[p.n] = undefined
+    // The neighbour now also covers the removed part, so it may have to skip less
+    let low, high
+    for (let j = 0; j < d; j++) { if (at[j] > 0) low = path[j].keys[at[j] - 1]; if (at[j] < path[j].n) high = path[j].keys[at[j]] }
+    const s = i > 0 ? i - 1 : 0
+    this._fitEdge(p.refs[s], s > 0 ? p.keys[s - 1] : low, s < p.n ? p.keys[s] : high, i > 0)
+    while (!this.root.leaf && this.root.n === 0) { this.free.push(this.root.base); this.root = this.root.refs[0] }
+  }
+
+  _seek (key, above) {
+    let x = this.root
+    if (!key.startsWith(this.prefix)) { // before or after everything
+      const before = key < this.prefix
+      while (!x.leaf) x = x.refs[before ? 0 : x.n]
+      return { leaf: x, i: before ? 0 : x.n }
+    }
+    const pool = this.pool
+    let skip = x.skip; let h = head(key, skip)
+    while (!x.leaf) {
+      x = x.refs[upper(pool, x, key, h)]
+      if (x.skip !== skip) { skip = x.skip; h = head(key, skip) }
+    }
+    return { leaf: x, i: above ? upper(pool, x, key, h) : lower(pool, x, key, h) }
+  }
+
+  entries (keys, values) {
+    let x = this.root
+    while (!x.leaf) x = x.refs[0]
+    for (; x; x = x.next) for (let i = 0; i < x.n; i++) { keys.push(x.keys[i]); values.push(x.refs[i]) }
+  }
+
+  // Replaces everything by sorted keys without doubles, see plain.js
+  build (keys, values) {
+    this.clear()
+    if (!keys.length) return
+    const nodes = Math.ceil(keys.length / FILL * 1.1) + 8
+    if (nodes * CAP > this.pool.length) this.pool = new Float64Array(nodes * CAP)
+    this.size = keys.length
+    this.prefix = shared(keys[0], keys[keys.length - 1]) === keys[0].length ? keys[0] : keys[0].slice(0, shared(keys[0], keys[keys.length - 1]))
+    let level = []; let firsts = []; let before = null
+    for (let at = 0; at < keys.length; at += FILL) {
+      const x = at ? this._node(true) : this.root
+      x.n = Math.min(FILL, keys.length - at)
+      for (let j = 0; j < x.n; j++) { x.keys[j] = keys[at + j]; x.refs[j] = values[at + j] }
+      if (before) { before.next = x; x.prev = before }
+      before = x
+      level.push(x); firsts.push(keys[at])
+    }
+    this.tail = before
+    this._heads(level, firsts)
+    while (level.length > 1) {
+      const up = []; const upFirsts = []
+      for (let at = 0; at < level.length; at += FILL) {
+        const x = this._node(false); const c = Math.min(FILL, level.length - at)
+        x.n = c - 1
+        for (let j = 0; j < c; j++) { x.refs[j] = level[at + j]; if (j) x.keys[j - 1] = firsts[at + j] }
+        up.push(x); upFirsts.push(firsts[at])
+      }
+      level = up; firsts = upFirsts
+      this._heads(level, firsts)
+    }
+    this.root = level[0]
+  }
+
+  // The separators around a node are the first key under it and the first key under the next one
+  _heads (level, firsts) {
+    for (let i = 0; i < level.length; i++) {
+      const x = level[i]; const own = this.prefix.length
+      const max = i === 0 || i === level.length - 1 ? own : shared(firsts[i], firsts[i + 1])
+      x.skip = max - own < WORTH ? own : max
+      for (let j = 0; j < x.n; j++) this.pool[x.base + j] = head(x.keys[j], x.skip)
+    }
+  }
+
+  // Gives a key that is there another value
+  replace (key, value) { const { leaf, i } = this._seek(key, false); leaf.refs[i] = value }
+  _key (x, i) { return x.keys[i] }
+  // See plain.js. Comparing the strings is fine here: it happens once or a few times per range
+  _end (x, high, include) { return x.n === 0 || x.keys[x.n - 1] < high ? -1 : this._start(x, high, include) }
+  _start (x, low, after) {
+    const keys = x.keys
+    let lo = 0; let hi = x.n
+    while (lo < hi) { const m = (lo + hi) >> 1; const k = keys[m]; if (k < low || (after && k === low)) lo = m + 1; else hi = m }
+    return lo
+  }
+
+  collect (low, lowMode, high, highMode, reverse, limit, keys, values) { collect(this, low, lowMode, high, highMode, reverse, limit, keys, values) }
+  range (b, out) { return scan(this, b, out) }
+  walk (fn) { walk(this, fn) }
+}
+
+function lower (pool, x, key, h) {
+  const b = x.base; const keys = x.keys
+  let lo = 0; let hi = x.n
+  while (lo < hi) { const m = (lo + hi) >> 1; const g = pool[b + m]; if (g < h || (g === h && keys[m] < key)) lo = m + 1; else hi = m }
+  return lo
+}
+function upper (pool, x, key, h) {
+  const b = x.base; const keys = x.keys
+  let lo = 0; let hi = x.n
+  while (lo < hi) { const m = (lo + hi) >> 1; const g = pool[b + m]; if (h < g || (h === g && key < keys[m])) hi = m; else lo = m + 1 }
+  return lo
+}
+
+module.exports = { StrTree, head }
 
 
 /***/ }
@@ -9520,7 +10683,7 @@ exports.EmptyBTree = (function () { var t = new BTree(); t.freeze(); return t; }
 /******/ 		};
 /******/ 	
 /******/ 		// Execute the module function
-/******/ 		__webpack_modules__[moduleId].call(module.exports, module, module.exports, __webpack_require__);
+/******/ 		__webpack_modules__[moduleId](module, module.exports, __webpack_require__);
 /******/ 	
 /******/ 		// Return the exports of the module
 /******/ 		return module.exports;

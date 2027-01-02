@@ -44,7 +44,8 @@ With Bower, `bower install dills122/nedb` gets you the files for browsers, in
 - The files for browsers need Chrome or Edge 80, Firefox 74, Safari 13.1, or
   newer. They are tested in Chromium.
 
-Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x).
+Are you using version 2? See [Upgrading from 2.x](#upgrading-from-2x). The
+[changelog](CHANGELOG.md) has the changes since 3.0.0.
 
 ## Documentation
 
@@ -71,6 +72,8 @@ order you made them.
 * [Dropping a database](#dropping-a-database)
 * [Persistence](#persistence)
   * [If a save fails](#if-a-save-fails)
+  * [If the datafile is damaged](#if-the-datafile-is-damaged)
+  * [If something else changes the datafile](#if-something-else-changes-the-datafile)
   * [What can still be lost](#what-can-still-be-lost)
   * [Permissions of the datafile](#permissions-of-the-datafile)
   * [Serialization hooks](#serialization-hooks)
@@ -87,12 +90,14 @@ order you made them.
 * [Updating documents](#updating-documents)
 * [Removing documents](#removing-documents)
 * [Indexing](#indexing)
+  * [Documents which expire](#documents-which-expire)
 * [Browsers](#browsers)
   * [Using the same datastore in several tabs](#using-the-same-datastore-in-several-tabs)
   * [Bundling it yourself](#bundling-it-yourself)
 * [React Native](#react-native)
 * [Performance](#performance)
 * [Upgrading from 2.x](#upgrading-from-2x)
+  * [Going back](#going-back)
 
 ### Creating/loading a database
 
@@ -126,16 +131,17 @@ to load:** until that has succeeded, all calls which search or change documents
 wait.
 
 - **Only use one datastore for each `filename` at a time.** Every datastore has its
-  own copy of the documents, so two of them, also in two programs, can delete what
-  the other one saved. Only in browsers,
+  own copy of the documents, so two of them, also in two programs, don't see what
+  the other one saved. NeDB [notices that](#if-something-else-changes-the-datafile)
+  and doesn't overwrite it, but this isn't a lock. Only in browsers,
   [several tabs](#using-the-same-datastore-in-several-tabs) can share one.
 - If loading fails, these calls keep waiting, and run after the next load which
   succeeds.
 - With `autoload` and no `onload`, a failed load throws an uncaught exception.
   Catching `db.autoloadPromise` doesn't prevent that.
 - You can load again at any time, to read a datafile which was changed by
-  something else. If the file can't be read, is damaged, or violates a unique
-  index, your datastore stays as it was.
+  something else. If the file can't be read, has too much damage, or violates a
+  unique index, your datastore stays as it was.
 
 If you need several collections, create one datastore for each of them:
 
@@ -150,7 +156,9 @@ The options are:
 
 * **filename**: path of the datafile. Without it, the datastore is in memory
   only. It can't end with a `~`, because NeDB uses `<datafile>~` while it
-  rewrites the file.
+  rewrites the file. If your program crashes or the disk fails right then, a file
+  such as `<datafile>~k3Xd81Qz~` can be left, which you can delete. It contains your
+  documents, and `dropDatabase` doesn't delete it.
 * **inMemoryOnly** (default `false`): don't save anything, even if there is a
   `filename`.
 * **autoload** (default `false`) and **onload**: see above.
@@ -158,9 +166,9 @@ The options are:
   `updatedAt` to all documents, and keep `updatedAt` up to date. If you insert a
   document which has these fields, it keeps its values.
 * **corruptAlertThreshold** (default `0.1`): a number between 0 and 1. Loading
-  fails if more than this part of the lines is damaged. With `0`, a single damaged
-  line is enough. A last line which was only partly written doesn't count. See
-  [What can still be lost](#what-can-still-be-lost).
+  fails if more than this part of the lines can't be read, not counting a last
+  save which was cut short. With `0`, it also fails if lines were changed or are
+  missing. See [If the datafile is damaged](#if-the-datafile-is-damaged).
 * **compareStrings**: function which `sort` uses to compare two strings, for
   example `(a, b) => a.localeCompare(b)` for accented letters.
 * **afterSerialization**, **beforeDeserialization** and
@@ -181,6 +189,8 @@ await db.dropDatabaseAsync()
 fs.existsSync('path/to/datafile') // false
 ```
 
+[Copies of a damaged datafile](#if-the-datafile-is-damaged) stay there.
+
 It is best to create a new datastore after that. If you keep using the old one,
 load it again first, even if it is in memory only.
 
@@ -188,8 +198,8 @@ load it again first, even if it is in memory only.
 
 NeDB writes every change to the end of the datafile. To keep the file from
 growing forever, it is compacted, which means rewritten with one line per
-document. This happens every time you load the datastore. You can also do it
-yourself:
+document. This happens when you load the datastore, unless the file is compact
+already. You can also do it yourself:
 
 ```js
 await db.compactDatafileAsync()
@@ -200,22 +210,118 @@ db.stopAutocompaction()
 
 All other operations wait meanwhile, and most projects don't need more than the
 compaction at loading. An interval keeps a Node.js program running until you stop
-it. After every compaction, also the one at loading, the datastore emits the
-event `compaction.done`.
+it. When a compaction or a load has ended and the datafile is compact, the
+datastore emits the event `compaction.done`.
 
 A compaction writes a new file, has it flushed to the disk, and only then
 replaces the datafile. If it is interrupted, the previous datafile is still
 there.
 
+The datafile also contains checksums, so that loading can find damage. Each save
+starts with a line such as `{"$$batch":["9a3f01c2","07be55d1"]}`, with one checksum
+for each of its other lines. A compacted file has a line `{"$$block":[...]}` before
+every 1,000 lines, or earlier if they are long.
+
+You can still edit a datafile by hand while no program uses it. Loading keeps your
+changes, but [warns](#warnings) you if lines were changed or removed. It is best to
+do that right after a compaction: if the last lines of a save are missing, it looks
+as if it was cut short, and all of it is left out.
+
 #### If a save fails
 
 If a change can't be written, for example because the disk is full, you get the
 error, and the change is undone in memory. What was only partly written is cut off
-from the datafile again. Searching still works then.
+from the datafile again.
 
-If your program stops in the middle of a save, the next load ignores what was only
-partly written. If you were saving several documents at once, some of them can be
-there, and others not.
+If it can't be cut off either, the next save rewrites the whole datafile. If your
+program ends before that, the save which has failed can be there again after
+loading.
+
+If another program has written to the file meanwhile, the part stays there, and
+counts as [damage](#if-the-datafile-is-damaged). In a small file, that can be too much
+for loading it. Then set `corruptAlertThreshold` to `1` once.
+
+If your program stops in the middle of a save, the next load leaves out all of it,
+with the [warning](#warnings) `incomplete-save`. So if you were saving several
+documents at once, you never find only some of them. What was saved before stays.
+
+#### If the datafile is damaged
+
+Loading keeps every document it can read, also from a line which was changed. It
+leaves out the lines it can't read, and emits the [warning](#warnings) `damaged`.
+Check your documents then, and use a backup if some are missing or wrong.
+
+With too much damage, loading fails with one of these errors, and the file stays as
+it is:
+
+- **`50% of the data file is corrupt`**: more lines can't be read than
+  `corruptAlertThreshold` allows. Check that `filename` is the right file, and that
+  your [hooks](#serialization-hooks) use the right key. Otherwise, use a backup, or
+  set `corruptAlertThreshold` to `1` once, to load what can be read.
+- **`The data file is damaged, and the given corruptAlertThreshold is 0`**: without
+  this option, NeDB loads and repairs the file.
+- **`The datafile is damaged, which can be the reason`**: a unique index refuses the
+  documents, for example because a line is missing which had changed one of them. Use
+  a backup, or correct the file by hand.
+
+Before loading repairs a datafile which is damaged, or ends with an unfinished save,
+it copies the file to a name such as `<datafile>.damaged-2027-01-01T14-54-56-446Z`,
+with the time in UTC. The warning has this name as `copy`.
+
+- **NeDB doesn't delete these copies.** Delete them when you don't need them
+  anymore. They contain your documents, and are only encrypted if the datafile was.
+  One whose name ends with `~` is incomplete, since your program was stopped
+  meanwhile, so you can delete it.
+- **If the file can't be copied and repaired**, for example because the disk is
+  full, you can still search. But the datafile stays as it is, and `copy` is `null`.
+  Every save tries again, without another warning, and fails until both work. If you
+  move the datafile away, the next save writes a new one, with all documents which
+  were loaded.
+- **If the disk isn't the reason,** a document can be, for example because a field
+  name was damaged into `.`. The error of each save says what is wrong. Once you
+  remove this document, saves work again.
+- In browsers and React Native, the copy is saved in the same place as the
+  documents, under this name. To delete it there, call
+  `await new Datastore({ filename: copy }).dropDatabaseAsync()`.
+
+#### If something else changes the datafile
+
+A datastore remembers how it left its datafile. If something else has changed the
+file since, such as another program, or a second datastore with the same
+`filename`, NeDB doesn't overwrite these changes:
+
+- **Saves** are added to the end of the file. The first one emits the
+  [warning](#warnings) `changed-elsewhere`.
+- **`compactDatafileAsync`** fails, and the `errorType` of the error is
+  `datafileChanged`. Automatic compactions are skipped, with the same warning. It is
+  enough if another program only loads the file to read it, since that compacts it,
+  too. So to compact, call `loadDatabaseAsync` in this case.
+- If a save has to rewrite the datafile, since an earlier one
+  [failed](#if-a-save-fails) or a [damaged file](#if-the-datafile-is-damaged)
+  couldn't be repaired, it fails with this error, too, and nothing is changed.
+- **Loading** reads the file again if it changes before the compaction at the end.
+  After the third time, it succeeds without compacting or repairing the file, which
+  counts as changed then. It emits the same warning.
+
+This goes on until you choose what you want to keep:
+
+- To continue with what is in the file, call `loadDatabaseAsync`. It has both your
+  saves and the other changes. If both have saved the same document, the last one
+  counts.
+- To keep what is in memory, move the file away. The next save writes all of it to a
+  new file.
+
+If the datafile is missing or empty, the next save or compaction also writes
+everything from memory again, with the warning. From then on, everything is as
+always.
+
+If something replaces the file by one with the same contents, for example by putting
+back a backup, this isn't a change.
+
+In browsers and React Native, some of this is different, since there
+[other tabs](#using-the-same-datastore-in-several-tabs) may save, too. That gives no
+warning. And if the datastore is gone, only the next save is written, with the
+warning, since another tab can have dropped it.
 
 #### What can still be lost
 
@@ -224,16 +330,22 @@ there, and others not.
   program crashes. But if the power fails, or the whole system crashes, the last
   saves can be gone. With its default settings, Linux writes them after about 30
   seconds.
-- **Damaged lines.** Up to the limit of `corruptAlertThreshold`, loading leaves
-  them out without a warning, and removes them from the datafile. It does the same
-  with lines of JSON which mean nothing to NeDB, however many there are.
-- **Files which aren't datafiles.** Loading rewrites the file, so make sure that
-  `filename` is a datafile. NeDB refuses most other files, but not all.
-- **What another program changes while your datastore is open.** NeDB doesn't
-  notice it. The next compaction overwrites it, and your next save can be lost,
-  too. So call `loadDatabaseAsync` after such a change, before you save anything.
-- **Documents whose `_id`s become the same when they are saved,** such as `Infinity`
-  and `null`, or `{ a: undefined }` and `{}`. Only one of them is left after loading.
+- **Damaged lines,** see [above](#if-the-datafile-is-damaged). In lines of an older
+  version, which have no checksums until they are loaded once, NeDB only notices
+  damage which makes them unreadable.
+- **Lines of JSON which aren't from NeDB.** If a file has such lines, and at least
+  one with an `_id`, loading removes them without a copy or a warning. So make sure
+  that `filename` is a datafile.
+- **What another program changes at the same moment.** NeDB looks for
+  [other changes](#if-something-else-changes-the-datafile) right before it replaces
+  the datafile, but this isn't a lock. What another program saves after that look, or
+  while NeDB cuts off a save which has failed, can be lost.
+- **Changes which keep the size of the datafile.** If an editor replaces one digit by
+  another, and writes to the same file instead of a new one, NeDB doesn't notice it,
+  and the next compaction overwrites it. So call `loadDatabaseAsync` after such a
+  change, before you save anything.
+- **Backups which are hard links.** Saves change the datafile itself, so a hard link
+  to it changes, too. Make a copy instead.
 
 #### Permissions of the datafile
 
@@ -250,8 +362,15 @@ const db = new Datastore({
 ```
 
 Both are optional, and the umask applies to them, too. `fileMode` is used every
-time the file is rewritten, and `dirMode` only for folders which NeDB creates. On
-Windows, `modes` doesn't work.
+time the file is rewritten, which every load does then. `dirMode` is only used for
+folders which NeDB creates. On Windows, `modes` doesn't work.
+
+The [copy of a damaged datafile](#if-the-datafile-is-damaged) gets the permissions of
+the datafile, but with a `fileMode` only those which that allows, too.
+
+Your program also has to be allowed to create files in the folder of the datafile.
+Otherwise loading fails with `EACCES` once there is something to compact, even if an
+earlier start has worked.
 
 #### Serialization hooks
 
@@ -269,9 +388,16 @@ const db = new Datastore({
 
 - You always need both, and each has to undo the other. They can return a
   promise.
+- They get every line of the datafile, also those with indexes and
+  [checksums](#persistence).
 - `afterSerialization` must not return a line break (`\n`), or the save fails.
+- With them, every load rewrites the datafile. So if you begin to encrypt it, and
+  `beforeDeserialization` can read your old lines, too, nothing in it stays
+  unencrypted after the next load, unless that emits the [warning](#warnings)
+  `changed-elsewhere`.
 - The first load tests them with random strings, before it touches the datafile.
-  If the same string doesn't come back, loading fails.
+  If the same string doesn't come back, loading fails with
+  `beforeDeserialization is not the reverse of afterSerialization`.
   `testSerializationHooks: false` switches this test off.
 
 ### Warnings
@@ -280,35 +406,43 @@ Some problems have no callback or promise to go to. The datastore emits them as
 `warning` events:
 
 ```js
-db.on('warning', ({ type, message, filename, operation, error, indexName }) => {
+db.on('warning', ({ type, message, filename, ...details }) => {
   console.warn(filename, type, message)
 })
 ```
 
 | `type` | What happened | Details |
 |---|---|---|
-| `unhandled-error` | A call failed, and you gave it no callback. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
+| `unhandled-error` | A call failed, and you gave it no callback, so its error comes here. Or an expired document couldn't be removed. | `operation`: the name of the function, or `expire`. `error`: the error |
 | `index-dropped` | Loading left out an index which can't be used anymore. The message says why. Your documents are all there. | `indexName` |
+| `incomplete-save` | The end of the datafile is incomplete, for example after a crash or a power cut. If the last save wasn't written completely, loading left out all of it, or only its last line if an older version wrote it. Check which of your last changes are there before you make them again. | `copy`: the name of [the datafile as it was before](#if-the-datafile-is-damaged), or `null` if it couldn't be copied and repaired |
+| `damaged` | Lines of the datafile were changed, can't be read or are missing. See [If the datafile is damaged](#if-the-datafile-is-damaged). | `count`: how many lines. `lines`: the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which you have added can be among them. `copy`: as above |
+| `changed-elsewhere` | [Something else has changed the datafile](#if-something-else-changes-the-datafile) while your datastore was open. This comes once until you load it again. Or the datafile was missing or empty. The message says which. | |
 
-If nobody listens, Node.js prints the message as a `NeDBWarning`, and browsers
-print it with `console.warn`. A warning never stops your program.
+If nobody listens, Node.js prints `[type] NeDBWarning: message`. Browsers and React
+Native print it without the type. A warning never stops your program.
 
 `message` never contains values from your documents. `error` can, for example the
 value which violates a unique index. Keep that in mind if you log it.
 
-The functions ending in `Async` always give you the error through their promise.
-
 ### Inserting documents
 
-A document is an object. Its fields can hold strings, numbers, booleans, dates,
-`null`, arrays and other objects.
+A document is an object, and anything else is refused. Its fields can hold strings,
+numbers, booleans, dates, `null`, arrays and other objects.
 
 - Without an `_id`, the document gets one, with 16 letters and digits. An `_id`
-  can't be changed later.
-- Field names can't start with `$`, and can't contain a `.`.
-- A field which is `undefined` isn't saved. MongoDB would make it `null`.
-- `NaN`, `Infinity`, invalid dates, and `undefined` in an array become `null` in
-  the datafile, so they are `null` after loading.
+  can't be changed later, and can't be an empty array.
+- Field names can't start with `$`, and can't contain a `.`. A field called
+  `__proto__` is left out.
+- Some values can't be saved in a datafile, so they are changed when you insert a
+  document or update it. You get the changed document back, and it stays the same
+  after loading:
+  - A field which is `undefined` is left out. MongoDB would make it `null`.
+  - `NaN`, `Infinity`, `-Infinity`, invalid dates, and `undefined` in an array become
+    `null`. So a search for `Infinity` finds nothing, and an upsert with `Infinity` in
+    its query inserts a new document each time.
+
+  A datastore which is in memory only keeps these values.
 
 ```js
 const doc = {
@@ -587,6 +721,14 @@ changes documents which match `query`. `update` is one of these:
   `$slice`. You can use the dot notation. A field which doesn't exist yet is
   created, but `$pop` and `$pull` fail if there is no array.
 
+  A path can go through objects and arrays, as in `a.b` and `list.0`. If it goes
+  through anything else, such as a date or `null`, you get an error, and no document
+  is changed. The same happens if the name in an array isn't a position, or is one
+  more than 1,500,000 beyond its end. Only `$unset` does nothing then.
+
+  If you want to use `$min` or `$max` on a field, leave it out at first: the first one
+  creates it. Don't start with `Infinity`, which [becomes `null`](#inserting-documents).
+
 You can't use both at once. The options are:
 
 * **multi** (default `false`): change all documents which match, not only one.
@@ -735,22 +877,21 @@ Good to know:
 - **What to index:** fields which hold simple values, or arrays of them. An array
   is found by each of its elements, and with `unique`, no other document can have
   any of them.
-- **Don't use `unique`** for fields which can hold `Infinity`. It is saved as
-  `null`, and next to another `null`, the datafile can't be loaded anymore. Don't
-  use it for fields which hold objects either: the names of their fields don't
-  count, so `{ a: 1 }` and `{ b: 1 }` are the same.
+- **Don't use `unique`** for fields which hold objects. The names of their fields
+  don't count, so `{ a: 1 }` and `{ b: 1 }` are the same.
 - **Indexes are saved** in the datafile, and are there again after loading. You
   can still call `ensureIndexAsync` every time your program starts. If the
   datastore is loaded and has the index, nothing changes. To change its options,
   remove it and create it again.
-- **Wait for your inserts before you create or remove a `unique` index.** Otherwise,
-  the new index can already refuse an insert which you called before it, and a
-  removed one still can.
-- **You can create and remove indexes before loading.** Loading then saves the
-  changes. If the datafile already has the index, your options replace all of its
-  options. If the documents violate a new unique index, loading fails, and the
-  datafile stays as it is. Only a `sparse` one can be left out instead, with a
-  [warning](#warnings).
+- **After loading, indexes change in the order of your calls,** also if you don't
+  wait for them. So a new `unique` index never refuses an insert which you called
+  before it. But if the documents violate the index, creating it fails.
+- **You can create and remove indexes before loading.** They change right away, but
+  inserts wait for the load. So a new `unique` index can refuse an insert which you
+  called before it, also with `autoload`. Loading then saves the changes. If the
+  datafile already has the index, your options replace all of its options. If the
+  documents violate a new unique index, loading fails, and the datafile stays as it
+  is. Only a `sparse` one can be left out instead, with a [warning](#warnings).
 
 #### Documents which expire
 
@@ -799,8 +940,6 @@ Everything works as in Node.js, with these differences:
   [localforage](https://github.com/localForage/localForage) picks the place,
   which is IndexedDB in today's browsers.
 - Every save writes all documents again, so saving takes longer the more you have.
-- If the browser can't read or save, for example because the storage is full or
-  blocked, you get the error, and the change is undone in memory.
 - There are no permissions, so `modes` has no effect.
 
 #### Using the same datastore in several tabs
@@ -820,10 +959,14 @@ Each tab still works with its own copy of the documents:
 - A tab only sees what the others saved after it has called `loadDatabaseAsync`
   again.
 - If two tabs update the same document, the last one wins, for the whole document.
-- **Don't use `compactDatafileAsync` or `setAutocompactionInterval`.** A
-  compaction only writes what its own tab knows. So it deletes what the other tabs
-  saved in the meantime, and brings back what they removed. Call
-  `loadDatabaseAsync` instead, which compacts as well, and includes their changes.
+- **To compact, call `loadDatabaseAsync`.** It includes the changes of the other tabs.
+  `compactDatafileAsync` only writes what its own tab knows, so it fails with the
+  `errorType` `datafileChanged` once another tab has saved something, or has loaded
+  the datastore, since that compacts it, too. Automatic compactions are skipped then,
+  with one [warning](#warnings) `changed-elsewhere`.
+- If a tab drops the datastore, the others don't bring it back. What they save after
+  that is the only thing in it, and the first of these saves emits this warning. Load
+  again in these tabs, or close them.
 - **Only use unique indexes if two tabs can't save the same value.** Each tab only
   checks its own copy, so both saves would succeed, and loading fails from then on.
 
@@ -847,12 +990,12 @@ We only test this with a small replacement for AsyncStorage, not in a real app.
 NeDB is made for small datasets, and not for speed. But it is fast enough for
 most of them. On a cloud machine with Node.js 22 and small documents, we measured:
 
-* loading 100,000 documents: 0.7 seconds
+* loading 100,000 documents: 0.3 seconds
 * inserting one document: 0.15 milliseconds
 * finding one of 10,000 documents by its `_id`: 0.003 milliseconds
 * updating one of 10,000 documents by its `_id`: 0.15 milliseconds
 
-All documents are kept in memory. 10,000 documents of 2 KB need about 20 MB, and
+All documents are kept in memory. 10,000 documents of 2 KB need about 25 MB, and
 so do 100,000 documents of 90 bytes.
 
 ## Upgrading from 2.x
@@ -901,14 +1044,19 @@ to matter to you. If you use an older version, also see
 - **`ensureIndex` and `removeIndex` don't write anything before you load.** Loading
   saves the changes.
 - **They never call back before they return.** Before, they sometimes did.
-- **A removed index can still refuse an insert** which you called right before
-  `removeIndex`, without waiting for it.
+- **After loading, they take effect in the order of your calls.** Before, they
+  changed the index right away.
 
 #### Documents
 
+- **Values which can't be saved are changed right away,** such as `Infinity` to
+  `null`, and not only when you load the datafile again. See
+  [Inserting documents](#inserting-documents).
+- **What can't be saved at all is refused,** such as a document which is a string, or
+  `$set: { 'createdAt.by': 'me' }` if `createdAt` is a date. Before, most of these
+  calls succeeded, but what they changed was lost.
 - **`NaN` and invalid dates count as equal to `null`** in sorting, in unique
-  indexes and for `$addToSet`. They are saved as `null`, so this is what they were
-  after loading anyway.
+  indexes and for `$addToSet`, also in a datastore which is in memory only.
 - **`remove` counts a document once** if its `_id` is an array. Before, it counted
   it once for each element.
 - **`$size` needs a number.** `{ $size: '2' }` now finds nothing, without an error.
@@ -953,19 +1101,24 @@ to matter to you. If you use an older version, also see
 
 ### Going back
 
-Version 2.1.0 opens the datafiles of version 3. But before you go back, remove your
-indexes over several fields with `removeIndex`. It would take each of them for an
-index on one field, and if that is unique, loading can fail.
+First load each datafile once more with version 3.1.0. If its last save was cut short,
+that leaves it out. Older versions would keep a part of it.
 
-@seald-io/nedb 4.1.2 opens them as well, but deletes some documents when it loads,
-without an error:
+Versions 2.1.0 and 3.0.0 open the datafiles of version 3.1.0. They ignore the lines
+with [checksums](#persistence), and leave them out when they rewrite the file. But
+before you go back to 2.1.0, remove your indexes over several fields with
+`removeIndex`. It would take each of them for an index on one field, and if that is
+unique, loading can fail.
+
+@seald-io/nedb 4.1.2 opens them as well, but refuses a file with fewer than 10 lines
+if its last save was cut short. And it deletes some documents when it loads, without
+an error:
 
 - **Certain `_id`s, however many there are:** it deletes the documents whose `_id`
   is `0`, `''`, `false` or `null`. If several `_id`s are the same as text, such as
   `1` and `'1'`, it only keeps one of them.
-- **Certain characters, without serialization hooks:** it splits lines at U+2028,
-  U+2029 and U+0085, so documents which contain them become damaged lines. It only
-  refuses the datafile if more than 10% of the lines are damaged.
+- **Certain characters, without serialization hooks:** it deletes documents which
+  contain U+2028, U+2029 or U+0085, or refuses the file if it is small.
 
 It also forgets `expireAfterSeconds`.
 

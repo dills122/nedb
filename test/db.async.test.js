@@ -7,7 +7,7 @@ const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const { wait } = require('./utils.test')
-const { exists } = require('./utils.test.js')
+const { exists, withoutCheckLines } = require('./utils.test.js')
 const reloadTimeUpperBound = 5000 // In ms, an upper bound for the reload time used to check createdAt and updatedAt
 
 describe('Database async', function () {
@@ -183,7 +183,7 @@ describe('Database async', function () {
       assert.equal(docs.find(doc => doc.a === 5).b, 'hello')
       assert.equal(docs.find(doc => doc.a === 42).b, 'world')
       assert.equal(docs.length, 2)
-      const data = (await fs.readFile(testDb, 'utf8'))
+      const data = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
         .split('\n')
         .filter(line => line.length > 0)
       assert.equal(data.length, 2)
@@ -203,7 +203,7 @@ describe('Database async', function () {
       })
       const docs = await d.findAsync({})
       // Datafile only contains index definition
-      const datafileContents = model.deserialize(await fs.readFile(testDb, 'utf8'))
+      const datafileContents = model.deserialize(withoutCheckLines(await fs.readFile(testDb, 'utf8')))
       assert.deepEqual(datafileContents, { $$indexCreated: { fieldName: 'a', unique: true } })
       assert.equal(docs.length, 0)
     })
@@ -402,7 +402,7 @@ describe('Database async', function () {
       assert.equal(doc2, null)
       await d.compactDatafileAsync()
       // After compaction, no more mention of the document, correctly removed
-      const datafileContents = await fs.readFile(testDb, 'utf8')
+      const datafileContents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(datafileContents.split('\n').length, 2)
       assert.doesNotMatch(datafileContents, /world/)
 
@@ -782,6 +782,31 @@ describe('Database async', function () {
       await testPostUpdateState()
       await d.loadDatabaseAsync()
       await testPostUpdateState()
+    })
+  })
+
+  describe('Holes which an update leaves in a list', function () {
+    it('Are filled in a datastore which is in memory only, too, so that the list can be indexed', async () => {
+      const db = new Datastore()
+      await db.ensureIndexAsync({ fieldName: 'list' })
+      await db.insertAsync([{ _id: 1, list: [1, 2, 3] }, { _id: 2, nested: [{ list: [] }] }])
+
+      await db.updateAsync({ _id: 1 }, { $unset: { 'list.0': true } })
+      await db.updateAsync({ _id: 1 }, { $set: { 'list.5': 6 } })
+      await db.updateAsync({ _id: 2 }, { $set: { 'nested.0.list.1': 1 } })
+
+      assert.deepEqual((await db.findOneAsync({ _id: 1 })).list, [undefined, 2, 3, undefined, undefined, 6])
+      assert.equal((await db.findAsync({ list: 6 })).length, 1)
+      await db.ensureIndexAsync({ fieldName: 'nested.0.list' })
+      assert.equal((await db.findAsync({ 'nested.0.list': 1 })).length, 1)
+    })
+
+    it('Are not there yet for the other modifiers of the same update, as with a datafile', async () => {
+      for (const db of [new Datastore(), d]) {
+        await db.insertAsync({ _id: 1, list: [] })
+        await db.updateAsync({ _id: 1 }, { $set: { 'list.2': 1 }, $inc: { 'list.0': 1 } })
+        assert.equal((await db.findOneAsync({ _id: 1 })).list[0], 1)
+      }
     })
   })
 
@@ -2120,6 +2145,59 @@ describe('Database async', function () {
         assert.equal(db.indexes._id.getAll().length, 2)
       })
     }) // ==== End of 'Persisting indexes' ====
+
+    describe('On fields which every object inherits, such as constructor', () => {
+      for (const fieldName of ['constructor', 'toString', 'hasOwnProperty']) {
+        it(`An index on ${fieldName} works, also after loading again`, async () => {
+          await d.ensureIndexAsync({ fieldName, unique: true, sparse: true })
+          await d.insertAsync([{ [fieldName]: 'a' }, { other: 1 }, { other: 2 }])
+
+          // Twice in the same datastore, then in a new one
+          for (const load of [false, true, false]) {
+            if (load) await d.loadDatabaseAsync()
+            await assert.rejects(d.insertAsync({ [fieldName]: 'a' }), { errorType: 'uniqueViolated' })
+            assert.deepEqual(Object.keys(d.indexes), ['_id', fieldName])
+            assert.deepEqual(Object.keys(d.ttlIndexes), [])
+            assert.equal(d.indexes[fieldName].getMatching('a').length, 1)
+          }
+          d = new Datastore({ filename: testDb })
+          await d.loadDatabaseAsync()
+          await assert.rejects(d.insertAsync({ [fieldName]: 'a' }), { errorType: 'uniqueViolated' })
+          assert.equal((await d.findAsync({ [fieldName]: 'a' })).length, 1)
+
+          await d.removeIndexAsync(fieldName)
+          await d.insertAsync({ [fieldName]: 'a' })
+          assert.deepEqual(Object.keys(d.indexes), ['_id'])
+        })
+
+        it(`An index on ${fieldName} which is created before loading is saved, and can expire documents`, async () => {
+          await d.insertAsync({ [fieldName]: new Date(0) })
+          d = new Datastore({ filename: testDb })
+          await d.ensureIndexAsync({ fieldName, expireAfterSeconds: 10 })
+          await d.loadDatabaseAsync()
+          assert.deepEqual(await d.findAsync({}), [])
+
+          d = new Datastore({ filename: testDb })
+          await d.loadDatabaseAsync()
+          assert.equal(d.ttlIndexes[fieldName], 10)
+          assert.equal(d.indexes[fieldName].fieldName, fieldName)
+        })
+
+        it(`Removing an index on ${fieldName} which isn't there writes nothing`, async () => {
+          const before = await fs.readFile(testDb, 'utf8')
+          await d.removeIndexAsync(fieldName)
+          assert.equal(await fs.readFile(testDb, 'utf8'), before)
+        })
+      }
+
+      it('No index can be on __proto__, which no document has', async () => {
+        for (const fieldName of ['__proto__', 'a.__proto__', ['a', '__proto__']]) {
+          await assert.rejects(d.ensureIndexAsync({ fieldName, unique: true }), { message: 'No field can be called "__proto__"' })
+        }
+        await d.removeIndexAsync('__proto__')
+        assert.deepEqual(Object.keys(d.indexes), ['_id'])
+      })
+    })
 
     it('Results of getMatching should never contain duplicates', async () => {
       await d.ensureIndexAsync({ fieldName: 'bad' })

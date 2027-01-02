@@ -260,8 +260,8 @@ describe('Indexing', function () {
             assert.isDefined(_.find(candidates, function (doc) { return doc.a === 6; }));
             assert.isDefined(_.find(candidates, function (doc) { return doc.a === 7; }));
 
-            db.ensureIndex({ fieldName: 'a' });
-
+            return db.ensureIndexAsync({ fieldName: 'a' });
+          }).then(function () {
             return db._getCandidatesAsync({ a: 6 });
           }).then(function (candidates) {
             assert.equal(candidates.length, 1);

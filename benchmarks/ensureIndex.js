@@ -27,17 +27,19 @@ async.waterfall([
 , function (cb) { profiler.beginProfiling(); return cb(); }
 , async.apply(commonUtilities.insertDocs, d, n, profiler)
 , function (cb) {
-    var i;
-
     profiler.step('Begin calling ensureIndex ' + n + ' times');
 
-    for (i = 0; i < n; i += 1) {
-      d.ensureIndex({ fieldName: 'docNumber' });
-      delete d.indexes.docNumber;
-    }
-
-    console.log("Average time for one ensureIndex: " + (profiler.elapsedSinceLastStep() / n) + "ms");
-    profiler.step('Finished calling ensureIndex ' + n + ' times');
+    async.timesSeries(n, function (i, next) {
+      d.ensureIndex({ fieldName: 'docNumber' }, function (err) {
+        delete d.indexes.docNumber;
+        next(err);
+      });
+    }, function (err) {
+      if (err) { return cb(err); }
+      console.log("Average time for one ensureIndex: " + (profiler.elapsedSinceLastStep() / n) + "ms");
+      profiler.step('Finished calling ensureIndex ' + n + ' times');
+      cb();
+    });
   }
 ], function (err) {
   profiler.step("Benchmark finished");

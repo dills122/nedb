@@ -4,20 +4,21 @@ const { promises: fs } = require('fs')
 const path = require('path')
 const assert = require('assert').strict
 const sinon = require('sinon')
-const { exists } = require('./utils.test.js')
+const { exists, expectWarnings, findCopies, removeCopies, withoutCheckLines } = require('./utils.test.js')
 const model = require('../lib/model')
 const Datastore = require('../lib/datastore')
 const Persistence = require('../lib/persistence')
 const storage = require('../lib/storage')
 const { execFile, fork } = require('child_process')
 const { promisify } = require('util')
-const { ensureFileDoesntExistAsync } = require('../lib/storage')
 const { once } = require('events')
 const { wait } = require('./utils.test')
 const Readable = require('stream').Readable
 
 describe('Persistence async', function () {
   let d
+
+  afterEach(function () { removeCopies(testDb) })
 
   beforeEach(async () => {
     d = new Datastore({ filename: testDb })
@@ -264,8 +265,8 @@ describe('Persistence async', function () {
     await d.insertAsync({ a: 2 })
     await d.insertAsync({ a: 4 })
     await d.removeAsync({ a: 2 }, {})
-    // Here, the underlying file is 3 lines long for only one document
-    const data = (await fs.readFile(d.filename, 'utf8')).split('\n')
+    // Here, the underlying file is 3 lines long for only one document, without the check lines
+    const data = withoutCheckLines(await fs.readFile(d.filename, 'utf8')).split('\n')
     let filledCount = 0
 
     data.forEach(item => { if (item.length > 0) { filledCount += 1 } })
@@ -274,7 +275,7 @@ describe('Persistence async', function () {
     await d.loadDatabaseAsync()
 
     // Now, the file has been compacted and is only 1 line long
-    const data2 = (await fs.readFile(d.filename, 'utf8')).split('\n')
+    const data2 = withoutCheckLines(await fs.readFile(d.filename, 'utf8')).split('\n')
     filledCount = 0
 
     data2.forEach(function (item) { if (item.length > 0) { filledCount += 1 } })
@@ -357,6 +358,7 @@ describe('Persistence async', function () {
 
     await fs.writeFile(corruptTestFilename, fakeData, 'utf8')
     d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 1 })
+    d.on('warning', ({ type }) => assert.equal(type, 'damaged'))
     await d.loadDatabaseAsync()
     await fs.writeFile(corruptTestFilename, fakeData, 'utf8')
     d = new Datastore({ filename: corruptTestFilename, corruptAlertThreshold: 0 })
@@ -366,6 +368,7 @@ describe('Persistence async', function () {
       dataLength: 4,
       message: '25% of the data file is corrupt, more than given corruptAlertThreshold (0%). Cautiously refusing to start NeDB to prevent dataloss.'
     })
+    removeCopies(corruptTestFilename)
   })
 
   it('Can listen to compaction events', async () => {
@@ -442,7 +445,7 @@ describe('Persistence async', function () {
 
     it('Declaring only one hook will throw an exception to prevent data loss', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       await fs.writeFile(hookTestFilename, 'Some content', 'utf8')
       assert.throws(() => {
         // eslint-disable-next-line no-new
@@ -469,7 +472,7 @@ describe('Persistence async', function () {
 
     it('A serialization hook can be used to transform data before writing new state to disk', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -478,7 +481,7 @@ describe('Persistence async', function () {
       })
 
       await d.insertAsync({ hello: 'world' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       let doc0 = bd(data[0])
 
       assert.equal(data.length, 2)
@@ -491,7 +494,7 @@ describe('Persistence async', function () {
       assert.equal(doc0.hello, 'world')
 
       await d.insertAsync({ p: 'Mars' })
-      const data2 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data2 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data2[0])
       let doc1 = bd(data2[1])
 
@@ -511,7 +514,7 @@ describe('Persistence async', function () {
       assert.equal(doc1.p, 'Mars')
 
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data3 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data3 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data3[0])
       doc1 = bd(data3[1])
       let idx = bd(data3[2])
@@ -537,7 +540,7 @@ describe('Persistence async', function () {
 
     it('Use serialization hook when persisting cached database or compacting', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -548,7 +551,7 @@ describe('Persistence async', function () {
       await d.insertAsync({ hello: 'world' })
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       let doc0 = bd(data[0])
       let doc1 = bd(data[1])
       let idx = bd(data[2])
@@ -570,7 +573,7 @@ describe('Persistence async', function () {
       assert.deepEqual(idx, { $$indexCreated: { fieldName: 'idefix' } })
 
       await d.persistence.persistCachedDatabaseAsync()
-      const data2 = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data2 = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
       doc0 = bd(data2[0])
       idx = bd(data2[1])
 
@@ -588,7 +591,7 @@ describe('Persistence async', function () {
 
     it('Deserialization hook is correctly used when loading data', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const d = new Datastore({
         filename: hookTestFilename,
         autoload: true,
@@ -602,7 +605,7 @@ describe('Persistence async', function () {
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.removeAsync({ yo: 'ya' }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
 
       assert.equal(data.length, 6)
 
@@ -624,7 +627,7 @@ describe('Persistence async', function () {
 
     it('afterSerialization hook can throw synchronously without triggering an uncaught exception', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
       const error = new Error('should reject, not throw')
       const d = new Datastore({
         filename: hookTestFilename,
@@ -639,7 +642,7 @@ describe('Persistence async', function () {
 
     it('beforeDeserialization hooks can throw synchronously without triggering an uncaught exception', async () => {
       const hookTestFilename = 'workspace/hookTest.db'
-      await storage.ensureFileDoesntExistAsync(hookTestFilename)
+      await fs.rm(hookTestFilename, { force: true })
 
       const error = new Error('should reject, not throw')
 
@@ -655,7 +658,7 @@ describe('Persistence async', function () {
       await d.updateAsync({ hello: 'world' }, { $set: { hello: 'earth' } }, {})
       await d.removeAsync({ yo: 'ya' }, {})
       await d.ensureIndexAsync({ fieldName: 'idefix' })
-      const data = (await fs.readFile(hookTestFilename, 'utf8')).split('\n')
+      const data = withoutCheckLines(await fs.readFile(hookTestFilename, 'utf8'), bd).split('\n')
 
       assert.equal(data.length, 6)
 
@@ -766,6 +769,7 @@ describe('Persistence async', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -778,7 +782,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -787,6 +791,7 @@ describe('Persistence async', function () {
     })
 
     it('After a persistCachedDatabase, there should be no temp or old filename', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -800,7 +805,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -809,6 +814,7 @@ describe('Persistence async', function () {
     })
 
     it('persistCachedDatabase should update the contents of the datafile and leave a clean state even if there is a temp datafile', async () => {
+      expectWarnings(d)
       await d.insertAsync({ hello: 'world' })
       const docs = await d.findAsync({})
       assert.equal(docs.length, 1)
@@ -819,7 +825,7 @@ describe('Persistence async', function () {
       assert.equal(await exists(testDb + '~'), true)
 
       await d.persistence.persistCachedDatabaseAsync()
-      const contents = await fs.readFile(testDb, 'utf8')
+      const contents = withoutCheckLines(await fs.readFile(testDb, 'utf8'))
       assert.equal(await exists(testDb), true)
       assert.equal(await exists(testDb + '~'), false)
       if (!contents.match(/^{"hello":"world","_id":"[0-9a-zA-Z]{16}"}\n$/)) {
@@ -847,8 +853,8 @@ describe('Persistence async', function () {
     it('Persistence works as expected when everything goes fine', async () => {
       const dbFile = 'workspace/test2.db'
 
-      await storage.ensureFileDoesntExistAsync(dbFile)
-      await storage.ensureFileDoesntExistAsync(dbFile + '~')
+      await fs.rm(dbFile, { force: true })
+      await fs.rm(dbFile + '~', { force: true })
 
       const theDb = new Datastore({ filename: dbFile })
       await theDb.loadDatabaseAsync()
@@ -921,7 +927,7 @@ describe('Persistence async', function () {
       await db.loadDatabaseAsync()
       assert.equal(await exists('workspace/lac.db'), true)
       assert.equal(await exists('workspace/lac.db~'), false)
-      assert.equal((await fs.readFile('workspace/lac.db', 'utf8')).length, datafileLength)
+      assert.equal(withoutCheckLines(await fs.readFile('workspace/lac.db', 'utf8')).length, datafileLength)
 
       const docs = await db.findAsync({})
       assert.equal(docs.length, N)
@@ -951,21 +957,6 @@ describe('Persistence async', function () {
       }
     })
   }) // ==== End of 'Prevent dataloss when persisting data' ====
-
-  describe('ensureFileDoesntExist', function () {
-    it('Doesnt do anything if file already doesnt exist', async () => {
-      await storage.ensureFileDoesntExistAsync('workspace/nonexisting')
-      assert.equal(await exists('workspace/nonexisting'), false)
-    })
-
-    it('Deletes file if it stat', async () => {
-      await fs.writeFile('workspace/existing', 'hello world', 'utf8')
-      assert.equal(await exists('workspace/existing'), true)
-
-      await storage.ensureFileDoesntExistAsync('workspace/existing')
-      assert.equal(await exists('workspace/existing'), false)
-    })
-  }) // ==== End of 'ensureFileDoesntExist' ====
 
   describe('dropDatabase', function () {
     it('deletes data in memory', async () => {
@@ -1013,7 +1004,7 @@ describe('Persistence async', function () {
     })
 
     it('check that we can dropDatatabase if the file is already deleted', async () => {
-      await ensureFileDoesntExistAsync(testDb)
+      await fs.rm(testDb, { force: true })
       assert.equal(await exists(testDb), false)
       await d.dropDatabaseAsync()
       assert.equal(await exists(testDb), false)
@@ -1146,8 +1137,8 @@ describe('permissions', function () {
       await fs.rm(path.dirname(testDb), { recursive: true, force: true })
     })
 
-    const writeDatafile = async (filename, mode) => {
-      await fs.writeFile(filename, '{"_id":"1"}\n')
+    const writeDatafile = async (filename, mode, contents = '{"_id":"1"}\n') => {
+      await fs.writeFile(filename, contents)
       await fs.chmod(filename, mode) // Not subject to the umask
     }
 
@@ -1179,6 +1170,7 @@ describe('permissions', function () {
       await db.loadDatabaseAsync()
       assert.equal(await getMode(testDb), 0o644)
 
+      expectWarnings(db)
       await fs.unlink(testDb)
       await db.insertAsync({ a: 1 }) // Appending
       assert.equal(await getMode(testDb), 0o644)
@@ -1271,6 +1263,44 @@ describe('permissions', function () {
       assert.deepEqual([uid, gid], [1234, 5678])
     })
 
+    it('The copy of a damaged datafile has its permissions, but only those which a fileMode allows', async function () {
+      // Only root can rewrite a datafile which its owner may not write to
+      for (const mode of [0o600, 0o664, ...process.getuid() === 0 ? [0o440] : []]) {
+        for (const fileMode of [undefined, 0o640]) {
+          await writeDatafile(testDb, mode, '{"_id":"1"}\n{"_id":"2"')
+          const db = new Datastore({ filename: testDb, modes: { fileMode } })
+          db.on('warning', () => {})
+          await db.loadDatabaseAsync()
+          const [copy] = findCopies(testDb)
+          assert.equal(await getMode(copy), fileMode === undefined ? mode : mode & fileMode)
+          assert.equal(await getMode(testDb), fileMode ?? mode)
+          removeCopies(testDb)
+          await fs.unlink(testDb)
+        }
+      }
+    })
+
+    it('Until its copy is complete, only the owner can read it, and it gets the owner and the group of the original', async function () {
+      if (process.getuid() !== 0) this.skip() // Only root can give a file away
+      const copy = testDb + '-copy'
+      const { chown } = fs
+      await writeDatafile(testDb, 0o664)
+      await fs.chown(testDb, 1234, 5678)
+      let modeBefore
+      try {
+        fs.chown = async (...args) => {
+          modeBefore = await getMode(copy + '~')
+          return chown(...args)
+        }
+        await storage.copyFileAsync(testDb, copy)
+      } finally {
+        fs.chown = chown
+      }
+      assert.equal(modeBefore, 0o600)
+      const { uid, gid } = await fs.stat(copy)
+      assert.deepEqual([uid, gid, await getMode(copy)], [1234, 5678, 0o664])
+    })
+
     it('The group is kept if the owner can not be, and a failure to keep either is ignored', async function () {
       if (process.getuid() !== 0) this.skip() // Only root can give a file away
       const { chown } = fs
@@ -1286,6 +1316,7 @@ describe('permissions', function () {
         assert.deepEqual([uid, gid], [0, 5678])
 
         fs.chown = async () => { throw new Error('EPERM') }
+        await writeDatafile(testDb, 0o660) // Not compact anymore, so that loading rewrites it, too
         assert.deepEqual(await loadAndCompact(), [0o600, 0o600])
       } finally {
         fs.chown = chown

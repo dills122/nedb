@@ -11,15 +11,21 @@
 updates and deletes actually result in lines added at the end of the datafile,
 for performance reasons. The database is automatically compacted (i.e. put back
 in the one-line-per-document format) every time you load each database within
-your application.</p>
+your application, unless it already is.</p>
+<p>Each save starts with a line that has a checksum for each of its other lines. A rewritten datafile has such a line before every
+1,000 lines, or earlier if the lines are long. Loading compares them.</p>
 <p>Persistence handles the compaction exposed in the Datastore [compactDatafileAsync](#Datastore+compactDatafileAsync),
 [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
 <p>Since version 3.0.0, using [persistence](#Datastore+persistence) methods manually is deprecated.</p>
 <p>No other operation can happen during a compaction. Most projects don't need more
 than the one at loading.</p>
-<p>Loading leaves out lines which are corrupted, and the compaction after it removes
-them from the datafile, as long as they aren't more than the option
-<code>corruptAlertThreshold</code> allows.</p>
+<p>Loading leaves out the last save if it was cut short, and lines which can't be
+read, as long as they aren't more than the option <code>corruptAlertThreshold</code> allows.
+The compaction after it copies the datafile first, and then removes both from it.
+Lines which were changed but can still be read are kept. All of this is reported
+with a <code>warning</code> event.</p>
+<p>If something else has changed the datafile, such as another program, a compaction
+is refused, since it would delete these changes. Saves are still added to the file.</p>
 <p>Compaction forces the OS to physically flush the data to disk, while appends to
 the datafile don't: the OS decides when it writes these. So a crash of the whole
 system, or a power failure, can lose the last changes, but not the ones which
@@ -96,7 +102,7 @@ which you can choose to omit. You can project on nested documents.</p>
 <p>To reference subfields, you can use the dot-notation.</p></dd>
 <dt><a href="#serializationHook">serializationHook</a> ⇒ <code>string</code> | <code>Promise.&lt;string&gt;</code></dt>
 <dd><p>The <code>beforeDeserialization</code> and <code>afterSerialization</code> callbacks are hooks which are executed respectively before
-parsing each document and after stringifying them. They can be used for example to encrypt the Datastore.
+parsing each line of the datafile and before writing it. They can be used for example to encrypt the Datastore.
 The <code>beforeDeserialization</code> should revert what <code>afterSerialization</code> has done.</p></dd>
 <dt><a href="#rawIndex">rawIndex</a></dt>
 <dd></dd>
@@ -251,7 +257,7 @@ Will return pointers to matched elements (shallow copies), returning full copies
         * [.ttlIndexes](#Datastore+ttlIndexes) : <code>Object.&lt;string, number&gt;</code>
         * [.autoloadPromise](#Datastore+autoloadPromise) : <code>Promise</code>
         * [.compareStrings()](#Datastore+compareStrings) : [<code>compareStrings</code>](#compareStrings)
-        * [.compactDatafileAsync()](#Datastore+compactDatafileAsync)
+        * [.compactDatafileAsync()](#Datastore+compactDatafileAsync) ⇒ <code>Promise.&lt;void&gt;</code>
         * [.compactDatafile([callback])](#Datastore+compactDatafile)
         * [.setAutocompactionInterval(interval)](#Datastore+setAutocompactionInterval)
         * [.stopAutocompaction()](#Datastore+stopAutocompaction)
@@ -322,7 +328,7 @@ load, it is thrown as an uncaught exception, even if you handle the rejection of
     - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and
 before it is written to disk. Can be used for example to encrypt data before writing database to disk. This
 function takes a string as parameter (one line of an NeDB data file) and outputs the transformed string, which
-must not contain a <code>\n</code> character: a save or compaction which meets one fails, without writing anything.</p>
+must not contain a <code>\n</code> character: a save or compaction which meets one fails, and the datafile stays as it was.</p>
     - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>. Make sure to include both and
 not just one, or you risk data loss. For the same reason, make sure both functions are inverses of one another. Some
 failsafe mechanisms are in place to prevent data loss if you misuse the serialization hooks: NeDB checks that never
@@ -330,9 +336,9 @@ one is declared without the other, and that they are reverse of one another (see
 addition, if too much data is detected as corrupt, NeDB will refuse to start as it could mean you're not using the
 deserialization hook corresponding to the serialization hook used before.</p>
     - [.corruptAlertThreshold] <code>number</code> <code> = 0.1</code> - <p>Between 0 and 1, defaults to 10%. NeDB will refuse to start
-if more than this percentage of the datafile is corrupt, or if none of it is from NeDB. 0 means you don't tolerate any
-corruption, 1 means you don't care, and empties a file which isn't a datafile. A last line that was only partly written,
-because of a crash, is ignored and doesn't count.</p>
+if more than this percentage of the lines can't be read, or if none of them is from NeDB. A last line that was only
+partly written doesn't count. 0 means you don't tolerate any damage, also no lines which were changed or are missing. Only a last
+save that was cut short, because of a crash, is still ignored. 1 means you don't care, and empties a file which isn't a datafile.</p>
     - [.compareStrings] [<code>compareStrings</code>](#compareStrings) - <p>If specified, it overrides default string comparison which is not
 well adapted to non-US characters in particular accented letters. Native <code>localeCompare</code> will most of the time be
 the right choice.</p>
@@ -419,10 +425,13 @@ letters. Native <code>localeCompare</code> will most of the time be the right ch
 **Access**: protected  
 <a name="Datastore+compactDatafileAsync"></a>
 
-### neDB.compactDatafileAsync()
+### neDB.compactDatafileAsync() ⇒ <code>Promise.&lt;void&gt;</code>
 <p>Queue a compaction/rewrite of the datafile.
 It works by rewriting the database file, and compacts it since the cache always contains only the number of
 documents in the collection while the data file is append-only so it may grow larger.</p>
+<p>If something else has changed the datafile, this would delete these changes. So it fails with an error whose <code>errorType</code> is
+<code>datafileChanged</code>, until [loadDatabaseAsync](#Datastore+loadDatabaseAsync) has read them. This can also happen if another datastore, such as the one of
+another browser tab, has only loaded the datafile, since that compacts it.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 <a name="Datastore+compactDatafile"></a>
@@ -439,7 +448,8 @@ documents in the collection while the data file is append-only so it may grow la
 <a name="Datastore+setAutocompactionInterval"></a>
 
 ### neDB.setAutocompactionInterval(interval)
-<p>Set automatic compaction every <code>interval</code> ms</p>
+<p>Set automatic compaction every <code>interval</code> ms. If something else has changed the datafile, it is skipped, with the warning
+<code>changed-elsewhere</code>, which comes once until the next load.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Params**
@@ -466,7 +476,8 @@ documents in the collection while the data file is append-only so it may grow la
 <a name="Datastore+dropDatabaseAsync"></a>
 
 ### neDB.dropDatabaseAsync() ⇒ <code>Promise</code>
-<p>Stops auto-compaction, finishes all queued operations, drops the database both in memory and in storage.
+<p>Stops auto-compaction, finishes all queued operations, drops the database both in memory and in storage. Calls which still wait
+for the first load are forgotten. Copies of a damaged datafile stay in storage.
 <strong>WARNING</strong>: it is not recommended re-using an instance of NeDB if its database has been dropped, it is
 preferable to instantiate a new one.</p>
 
@@ -486,9 +497,14 @@ preferable to instantiate a new one.</p>
 
 ### neDB.loadDatabaseAsync() ⇒ <code>Promise</code>
 <p>Load the database from the datafile, and trigger the execution of buffered commands if any.</p>
-<p>It can be called again to read a datafile that was changed by something else. If it can't be read, or if its documents
-violate a unique index, the documents and the indexes stay as they were. Then the datafile is rewritten. If only that fails,
+<p>It can be called again to read a datafile that was changed by something else. Indexes which it doesn't have anymore are kept and
+saved again, and so are the expiries of all indexes. If it can't be read, or if its documents violate a unique index, the
+documents and the indexes stay as they were. Otherwise the datafile is rewritten, unless it is compact already. If only that fails,
 they are what was read, and the error is reported.</p>
+<p>If something else changes the datafile before it is rewritten, it is read again. After the third time, this succeeds without
+rewriting it, with the warning <code>changed-elsewhere</code>. Then it counts as changed, see [compactDatafileAsync](#Datastore+compactDatafileAsync).</p>
+<p>If the datafile is damaged or ends with an unfinished save, it is copied before it is rewritten. If one of both fails,
+loading succeeds, but the datafile stays as it is, and all saves fail until both work.</p>
 <p>Until this has succeeded for the first time, all other calls wait, except for the ones about indexes.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
@@ -518,14 +534,13 @@ they are what was read, and the error is reported.</p>
 
 ### neDB.ensureIndexAsync(options) ⇒ <code>Promise.&lt;void&gt;</code>
 <p>Ensure an index is kept for this field. Same parameters as lib/indexes
-This function acts synchronously on the indexes, however the persistence of the indexes is deferred with the
-executor. If that fails, the index is not kept.</p>
-<p>If the index already exists, its options don't change. Only <code>expireAfterSeconds</code> is added if it has none. If it isn't saved
-yet, this succeeds or fails together with its creation.</p>
-<p>Before the database is loaded, nothing is written. The load saves the index. If the datafile already has it with other
-options, the ones given here replace them, and options which are left out are off. The load fails if the index is unique and
-the documents of the datafile violate it.</p>
-<p>If <code>dropDatabase</code> was called right before, the index is only created when that has ended.</p>
+The index is created and saved after all operations which were called before. If that fails, the index is not kept.</p>
+<p>If the index already exists, its options don't change. Only <code>expireAfterSeconds</code> is added if it has none.</p>
+<p>Before the database is loaded, nothing is written, and this doesn't wait for a load. The load saves the index. If the datafile
+already has it with other options, the ones given here replace them, and options which are left out are off. The load fails if
+the index is unique and the documents of the datafile violate it.</p>
+<p>While the first load already rewrites the datafile, this waits until the load has ended. Then it is the same as after loading: if
+the datafile has the index, its options don't change, and only <code>expireAfterSeconds</code> is added if it has none.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Params**
@@ -558,9 +573,8 @@ used on a compound index, and is ignored on <code>_id</code>.</p>
 
 ### neDB.removeIndexAsync(fieldName) ⇒ <code>Promise.&lt;void&gt;</code>
 <p>Remove an index.</p>
-<p>It isn't used anymore as soon as this is called. Until its removal is saved, it still refuses documents which violate it. If
-that fails, the index is kept. Before the database is loaded, nothing is written, and the load removes the index. If
-<code>dropDatabase</code> was called right before, the index is only removed when that has ended.</p>
+<p>It is removed after all operations which were called before. If that can't be saved, the index is kept. Before the database is
+loaded, nothing is written, and this doesn't wait for a load. The load removes the index. The index of <code>_id</code> can't be removed.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **See**: Datastore#removeIndex  
@@ -585,9 +599,12 @@ field in a nested document. For a compound index, use an array of field names, i
 
 ### neDB.insertAsync(newDoc) ⇒ <code>Promise.&lt;(document\|Array.&lt;document&gt;)&gt;</code>
 <p>Insert a new document, or new documents.</p>
+<p>Values which can't be saved in a datafile are changed, as they are in an update: <code>NaN</code>, <code>Infinity</code>, invalid dates, and
+<code>undefined</code> in an array become <code>null</code>, and fields which are <code>undefined</code> are left out. A datastore which is in memory only keeps
+them.</p>
 
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
-**Returns**: <code>Promise.&lt;(document\|Array.&lt;document&gt;)&gt;</code> - <p>The document(s) inserted.</p>  
+**Returns**: <code>Promise.&lt;(document\|Array.&lt;document&gt;)&gt;</code> - <p>The document(s) inserted, as they are in the datastore.</p>  
 **Params**
 
 - newDoc [<code>document</code>](#document) | [<code>Array.&lt;document&gt;</code>](#document) - <p>Document or array of documents to insert.</p>
@@ -691,7 +708,7 @@ We return the [Cursor](#Cursor) that the user can either <code>await</code> dire
 **Kind**: instance method of [<code>Datastore</code>](#Datastore)  
 **Returns**: <code>Promise.&lt;{numAffected: number, affectedDocuments: (Array.&lt;document&gt;\|document\|null), upsert: boolean}&gt;</code> - <ul>
 <li><code>upsert</code> is <code>true</code> if and only if the update did insert a document, <strong>cannot be true if <code>options.upsert !== true</code></strong>.</li>
-<li><code>numAffected</code> is the number of documents affected by the update or insertion (if <code>options.multi</code> is <code>false</code> or <code>options.upsert</code> is <code>true</code>, cannot exceed <code>1</code>);</li>
+<li><code>numAffected</code> is the number of documents affected by the update or insertion (if <code>options.multi</code> is <code>false</code> or <code>upsert</code> is <code>true</code>, cannot exceed <code>1</code>);</li>
 <li><code>affectedDocuments</code> can be one of the following:
 <ul>
 <li>If <code>upsert</code> is <code>true</code>, the inserted document;</li>
@@ -711,7 +728,8 @@ We return the [Cursor](#Cursor) that the user can either <code>await</code> dire
 - update [<code>document</code>](#document) | <code>\*</code> - <p>specifies how the documents should be modified. It is either a new document or a
 set of modifiers (you cannot use both together, it doesn't make sense!). Using a new document will replace the
 matched docs. Using a set of modifiers will create the fields they need to modify if they don't exist (except for <code>$pop</code>
-and <code>$pull</code>, which fail without an array), and you can apply them to subdocs. Available field modifiers are <code>$set</code> to change a field's value, <code>$unset</code> to delete a field,
+and <code>$pull</code>, which fail without an array), and you can apply them to subdocs and elements of arrays. A path through anything
+else, such as a date, is refused, except for <code>$unset</code>. Available field modifiers are <code>$set</code> to change a field's value, <code>$unset</code> to delete a field,
 <code>$inc</code> to increment a field's value and <code>$min</code>/<code>$max</code> to change field's value, only if provided value is
 less/greater than current value. To work on arrays, you have <code>$push</code>, <code>$pop</code>, <code>$addToSet</code>, <code>$pull</code>, and the special
 <code>$each</code> and <code>$slice</code>.</p>
@@ -756,8 +774,8 @@ if the update did not actually modify them.</p>
 
 ### "event:compaction.done"
 <p>Compaction event. Happens when the Datastore's Persistence has been compacted.
-It happens after loading, and when calling [compactDatafileAsync](#Datastore+compactDatafileAsync), which is called periodically if you have
-called [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
+It happens after loading, also if the datafile was compact already, and when calling [compactDatafileAsync](#Datastore+compactDatafileAsync), which
+is called periodically if you have called [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
 
 **Kind**: event emitted by [<code>Datastore</code>](#Datastore)  
 <a name="Datastore+event_warning"></a>
@@ -770,12 +788,15 @@ called [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
 
 | Name | Type | Description |
 | --- | --- | --- |
-| type | <code>string</code> | <p><code>unhandled-error</code> if a call without a callback failed, or if an expired document couldn't be removed. <code>index-dropped</code> if loading left out an index which can't be used anymore.</p> |
+| type | <code>string</code> | <p><code>unhandled-error</code> if a call without a callback failed, or if an expired document couldn't be removed. <code>index-dropped</code> if loading left out an index which can't be used anymore. <code>incomplete-save</code> if the end of the datafile is incomplete. Then loading left out the last save, or only its last line if an older version wrote it. <code>damaged</code> if lines of the datafile were changed, can't be read or are missing. <code>changed-elsewhere</code> if something else has changed the datafile while it was loaded here, or if it was missing or empty. In browsers and React Native, only if it was missing, or if an automatic compaction was skipped.</p> |
 | message | <code>string</code> | <p>Never contains values of documents.</p> |
 | filename | <code>string</code> | <p>The datafile, <code>null</code> if the datastore is in memory only.</p> |
 | [operation] | <code>string</code> | <p>With <code>unhandled-error</code>, the name of the function, or <code>expire</code>.</p> |
 | [error] | <code>Error</code> | <p>With <code>unhandled-error</code>, the error. It can contain values of documents.</p> |
 | [indexName] | <code>string</code> | <p>With <code>index-dropped</code>, the name of the index.</p> |
+| [count] | <code>number</code> | <p>With <code>damaged</code>, the number of lines.</p> |
+| [lines] | <code>Array.&lt;number&gt;</code> | <p>With <code>damaged</code>, the first ten line numbers, as they were before loading. A missing line has the one of the line with its checksum. Lines which someone has added can be among them.</p> |
+| [copy] | <code>string</code> | <p>With <code>incomplete-save</code> and <code>damaged</code>, the name of the copy of the datafile as it was before loading. NeDB doesn't delete it. It is <code>null</code> if the datafile couldn't be copied and repaired. Then nothing in it was changed, and all saves fail until both work.</p> |
 
 <a name="Datastore..countCallback"></a>
 
@@ -832,15 +853,21 @@ it.</p>
 updates and deletes actually result in lines added at the end of the datafile,
 for performance reasons. The database is automatically compacted (i.e. put back
 in the one-line-per-document format) every time you load each database within
-your application.</p>
+your application, unless it already is.</p>
+<p>Each save starts with a line that has a checksum for each of its other lines. A rewritten datafile has such a line before every
+1,000 lines, or earlier if the lines are long. Loading compares them.</p>
 <p>Persistence handles the compaction exposed in the Datastore [compactDatafileAsync](#Datastore+compactDatafileAsync),
 [setAutocompactionInterval](#Datastore+setAutocompactionInterval).</p>
 <p>Since version 3.0.0, using [persistence](#Datastore+persistence) methods manually is deprecated.</p>
 <p>No other operation can happen during a compaction. Most projects don't need more
 than the one at loading.</p>
-<p>Loading leaves out lines which are corrupted, and the compaction after it removes
-them from the datafile, as long as they aren't more than the option
-<code>corruptAlertThreshold</code> allows.</p>
+<p>Loading leaves out the last save if it was cut short, and lines which can't be
+read, as long as they aren't more than the option <code>corruptAlertThreshold</code> allows.
+The compaction after it copies the datafile first, and then removes both from it.
+Lines which were changed but can still be read are kept. All of this is reported
+with a <code>warning</code> event.</p>
+<p>If something else has changed the datafile, such as another program, a compaction
+is refused, since it would delete these changes. Saves are still added to the file.</p>
 <p>Compaction forces the OS to physically flush the data to disk, while appends to
 the datafile don't: the OS decides when it writes these. So a crash of the whole
 system, or a power failure, can lose the last changes, but not the ones which
@@ -852,6 +879,7 @@ saves which were reported as successful.</p>
 * [Persistence](#Persistence)
     * [new Persistence()](#new_Persistence_new)
     * [.isLoaded](#Persistence+isLoaded) : <code>boolean</code>
+    * [.isEndingLoad](#Persistence+isEndingLoad) : <code>boolean</code>
     * [.waitingDrops](#Persistence+waitingDrops) : <code>number</code>
     * ~~[.compactDatafile([callback])](#Persistence+compactDatafile)~~
     * ~~[.setAutocompactionInterval()](#Persistence+setAutocompactionInterval)~~
@@ -865,7 +893,8 @@ saves which were reported as successful.</p>
 **Params**
 
     - .db [<code>Datastore</code>](#Datastore)
-    - [.corruptAlertThreshold] <code>Number</code> - <p>Optional, threshold after which an alert is thrown if too much data is corrupt</p>
+    - [.corruptAlertThreshold] <code>Number</code> - <p>Optional, threshold after which an alert is thrown if too many lines can't be read.
+With 0, for any damage</p>
     - [.afterSerialization] [<code>serializationHook</code>](#serializationHook) - <p>Hook you can use to transform data after it was serialized and
 before it is written to disk. It must not return a line break (<code>\n</code>), or the save fails.</p>
     - [.beforeDeserialization] [<code>serializationHook</code>](#serializationHook) - <p>Inverse of <code>afterSerialization</code>.</p>
@@ -881,6 +910,12 @@ datafile keeps its permissions, and a new one gets 0o644.</p>
 ### persistence.isLoaded : <code>boolean</code>
 <p>Whether what the datafile holds is known, since a load has succeeded and the database wasn't dropped after that. Unlike
 <code>executor.ready</code>, it only changes when it is the turn of <code>dropDatabase</code>. Without a datafile, it is always <code>true</code>.</p>
+
+**Kind**: instance property of [<code>Persistence</code>](#Persistence)  
+<a name="Persistence+isEndingLoad"></a>
+
+### persistence.isEndingLoad : <code>boolean</code>
+<p>Whether a load has read the datafile, but hasn't ended yet. It would miss an index which is created or removed in memory now.</p>
 
 **Kind**: instance property of [<code>Persistence</code>](#Persistence)  
 <a name="Persistence+waitingDrops"></a>
@@ -1056,7 +1091,7 @@ which you can choose to omit. You can project on nested documents.</p>
 
 ## serializationHook ⇒ <code>string</code> \| <code>Promise.&lt;string&gt;</code>
 <p>The <code>beforeDeserialization</code> and <code>afterSerialization</code> callbacks are hooks which are executed respectively before
-parsing each document and after stringifying them. They can be used for example to encrypt the Datastore.
+parsing each line of the datafile and before writing it. They can be used for example to encrypt the Datastore.
 The <code>beforeDeserialization</code> should revert what <code>afterSerialization</code> has done.</p>
 
 **Kind**: global typedef  
@@ -1070,10 +1105,11 @@ The <code>beforeDeserialization</code> should revert what <code>afterSerializati
 **Kind**: global typedef  
 **Properties**
 
-| Name | Type |
-| --- | --- |
-| fieldName | <code>string</code> | 
-| [unique] | <code>boolean</code> | 
-| [sparse] | <code>boolean</code> | 
-| [expireAfterSeconds] | <code>number</code> | 
+| Name | Type | Description |
+| --- | --- | --- |
+| fieldName | <code>string</code> |  |
+| [unique] | <code>boolean</code> |  |
+| [sparse] | <code>boolean</code> |  |
+| [expireAfterSeconds] | <code>number</code> |  |
+| [wasList] | <code>boolean</code> | <p>Whether the datafile has a list as <code>fieldName</code>, as up to our 2.1.0</p> |
 

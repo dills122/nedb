@@ -1,4 +1,4 @@
-// Type definitions for @dills1220/nedb 3.0.0
+// Type definitions for @dills1220/nedb 3.1.0
 // Project: https://github.com/dills122/nedb, built on https://github.com/seald/nedb and https://github.com/louischatriot/nedb
 // Definitions by: Timothée Rebours <https://gihub.com/tex0l>
 //                 Mehdi Kouhen <https://github.com/arantes555>
@@ -25,15 +25,15 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 
   autoloadPromise: Promise<void> | null;
 
-  loadDatabase(callback?: (err: Error | null) => void): void;
+  loadDatabase(callback?: (err: Nedb.DatastoreError | null) => void): void;
 
   loadDatabaseAsync(): Promise<void>;
 
-  dropDatabase(callback?: (err: Error | null) => void): void;
+  dropDatabase(callback?: (err: Nedb.DatastoreError | null) => void): void;
 
   dropDatabaseAsync(): Promise<void>;
 
-  compactDatafile(callback?: (err: Error | null) => void): void;
+  compactDatafile(callback?: (err: Nedb.DatastoreError | null) => void): void;
 
   compactDatafileAsync(): Promise<void>;
 
@@ -45,45 +45,45 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 
   ensureIndex(
     options: Nedb.EnsureIndexOptions,
-    callback?: (err: Error | null) => void
+    callback?: (err: Nedb.DatastoreError | null) => void
   ): void;
 
   ensureIndexAsync(options: Nedb.EnsureIndexOptions): Promise<void>;
 
-  removeIndex(fieldName: string | string[], callback?: (err: Error | null) => void): void;
+  removeIndex(fieldName: string | string[], callback?: (err: Nedb.DatastoreError | null) => void): void;
 
   removeIndexAsync(fieldName: string | string[]): Promise<void>;
 
   insert<T extends Schema[]>(
     newDocs: Nedb.NotAny<T>,
-    callback?: (err: Error | null, documents: Document<T[number]>[]) => void
+    callback?: (err: Nedb.DatastoreError | null, documents: Document<T[number]>[]) => void
   ): void;
   insert<T extends Schema>(
     newDoc: T,
-    callback?: (err: Error | null, document: Document<T>) => void
+    callback?: (err: Nedb.DatastoreError | null, document: Document<T>) => void
   ): void;
   insert<T extends Schema>(
     newDocs: T[],
-    callback?: (err: Error | null, documents: Document<T>[]) => void
+    callback?: (err: Nedb.DatastoreError | null, documents: Document<T>[]) => void
   ): void;
 
   insertAsync<T extends Schema[]>(newDocs: Nedb.NotAny<T>): Promise<Document<T[number]>[]>;
   insertAsync<T extends Schema>(newDoc: T): Promise<Document<T>>;
   insertAsync<T extends Schema>(newDocs: T[]): Promise<Document<T>[]>;
 
-  count(query: any, callback: (err: Error | null, n: number) => void): void;
+  count(query: any, callback: (err: Nedb.DatastoreError | null, n: number) => void): void;
   count(query?: any): Nedb.QueryCursor<number>;
 
   countAsync(query?: any): Nedb.QueryCursor<number>;
 
   find<T extends Schema>(
     query: any,
-    callback: (err: Error | null, documents: Document<T>[]) => void
+    callback: (err: Nedb.DatastoreError | null, documents: Document<T>[]) => void
   ): void;
   find<T extends Schema>(
     query: any,
     projection: any,
-    callback: (err: Error | null, documents: Document<T>[]) => void
+    callback: (err: Nedb.DatastoreError | null, documents: Document<T>[]) => void
   ): void;
   find<T extends Schema>(
     query: any,
@@ -93,7 +93,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
   find<T extends Schema>(
     query: any,
     projection: any,
-    callback?: (err: Error | null, documents: Document<T>[]) => void
+    callback?: (err: Nedb.DatastoreError | null, documents: Document<T>[]) => void
   ): void;
 
   findAsync<T extends Schema>(
@@ -105,12 +105,12 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
   findOne<T extends Schema>(
     query: any,
     projection: any,
-    callback: (err: Error | null, document: Document<T>) => void
+    callback: (err: Nedb.DatastoreError | null, document: Document<T>) => void
   ): void;
   /** If no document matches, the callback gets `null` */
   findOne<T extends Schema>(
     query: any,
-    callback: (err: Error | null, document: Document<T>) => void
+    callback: (err: Nedb.DatastoreError | null, document: Document<T>) => void
   ): void;
   findOne<T extends Schema>(
     query: any,
@@ -127,7 +127,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
     query: any,
     updateQuery: any,
     callback: (
-      err: Error | null,
+      err: Nedb.DatastoreError | null,
       numberOfUpdated: number,
       affectedDocuments: null,
       upsert: boolean
@@ -138,7 +138,7 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
     updateQuery: any,
     options?: O,
     callback?: (
-      err: Error | null,
+      err: Nedb.DatastoreError | null,
       numberOfUpdated: number,
       affectedDocuments: Nedb.AffectedDocuments<T, O>,
       upsert: boolean
@@ -158,9 +158,9 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
   remove(
     query: any,
     options: Nedb.RemoveOptions,
-    callback?: (err: Error | null, n: number) => void
+    callback?: (err: Nedb.DatastoreError | null, n: number) => void
   ): void;
-  remove(query: any, callback?: (err: Error | null, n: number) => void): void;
+  remove(query: any, callback?: (err: Nedb.DatastoreError | null, n: number) => void): void;
 
   removeAsync(query: any, options?: Nedb.RemoveOptions): Promise<number>;
 
@@ -186,9 +186,17 @@ declare class Nedb<Schema = Record<string, any>> extends EventEmitter {
 }
 
 declare namespace Nedb {
+  /** What callbacks get if a call fails. Errors of the file system are passed on as they are */
+  interface DatastoreError extends Error {
+    /** `uniqueViolated`, or `datafileChanged` if something else has changed the datafile, so that it can't be rewritten */
+    errorType?: string;
+    /** The value which violates a unique index */
+    key?: any;
+  }
+
   /** A problem that has no callback or promise to go to */
   interface Warning {
-    type: "unhandled-error" | "index-dropped";
+    type: "unhandled-error" | "index-dropped" | "incomplete-save" | "damaged" | "changed-elsewhere";
     message: string;
     filename: string | null;
     /** The method which failed */
@@ -196,6 +204,12 @@ declare namespace Nedb {
     error?: Error & { errorType?: string; code?: string };
     /** The index which was dropped */
     indexName?: string;
+    /** How many lines of the datafile were changed, unreadable or missing */
+    count?: number;
+    /** The first ten line numbers, as they were before loading */
+    lines?: number[];
+    /** The copy of the datafile as it was before loading, `null` if it couldn't be copied and repaired */
+    copy?: string | null;
   }
 
   /** A cursor without a callback. `await` and `exec` both give the result */
@@ -204,7 +218,7 @@ declare namespace Nedb {
     skip(n: number): this;
     limit(n: number): this;
     projection(query: any): this;
-    exec(callback?: (err: Error | null, result: Result) => void): void;
+    exec(callback?: (err: DatastoreError | null, result: Result) => void): void;
     execAsync(): Promise<Result>;
   }
 
@@ -213,7 +227,7 @@ declare namespace Nedb {
    * called, and it doesn't count for `await`
    */
   interface AssignableToCursor {
-    exec(this: never, callback: (err: Error | null, result: any) => void): void;
+    exec(this: never, callback: (err: DatastoreError | null, result: any) => void): void;
     execAsync(this: never): Promise<any>;
     then(this: never, onFulfilled?: ((value: any) => any) | null, onRejected?: ((reason: any) => any) | null): Promise<any>;
     catch(this: never, onRejected?: ((reason: any) => any) | null): Promise<any>;
@@ -229,13 +243,13 @@ declare namespace Nedb {
     skip(n: number): Cursor<T>;
     limit(n: number): Cursor<T>;
     projection(query: any): Cursor<T>;
-    exec(callback?: (err: Error | null, documents: Document<T>[]) => void): void;
+    exec(callback?: (err: DatastoreError | null, documents: Document<T>[]) => void): void;
     execAsync(): Promise<Document<T>>;
   }
 
   /** For code which names the type of the cursor which `count` returns */
   interface CursorCount {
-    exec(callback: (err: Error | null, count: number) => void): void;
+    exec(callback: (err: DatastoreError | null, count: number) => void): void;
   }
 
   /** Doesn't accept `any`, so that it isn't taken for a list of documents */
@@ -255,7 +269,7 @@ declare namespace Nedb {
     timestampData?: boolean;
     inMemoryOnly?: boolean;
     autoload?: boolean;
-    onload?(error: Error | null): any;
+    onload?(error: DatastoreError | null): any;
     beforeDeserialization?(line: string): string|Promise<string>;
     afterSerialization?(line: string): string|Promise<string>;
     testSerializationHooks?: boolean;
@@ -283,7 +297,7 @@ declare namespace Nedb {
 
   interface Persistence {
     /** @deprecated */
-    compactDatafile(callback?: (err: Error | null) => void): void;
+    compactDatafile(callback?: (err: DatastoreError | null) => void): void;
     /** @deprecated */
     setAutocompactionInterval(interval: number): void;
     /** @deprecated */
