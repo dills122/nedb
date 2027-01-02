@@ -5211,6 +5211,17 @@ describe('Persistence', function () {
         assert.deepEqual(await readIdsAsync(), ['failed€', 'old', 'é€😀'])
       })
 
+      it('A save which could not open the file has written nothing, so what something else saves after it is a usual change', async function () {
+        const fail = async () => { throw Object.assign(new Error('EMFILE'), { syscall: 'open' }) } // Too many open files
+        Object.assign(fs.promises, { appendFile: fail, truncate: fail })
+        await assertRejects(a.insertAsync({ _id: 'failed' }), 'EMFILE')
+        Object.assign(fs.promises, { appendFile, truncate })
+        fs.appendFileSync(testDb, '{"_id":"external"}\n')
+        for (const _id of ['a1', 'a2']) await a.insertAsync({ _id })
+        assert.deepEqual(await typesOf(a), ['changed-elsewhere'])
+        assert.deepEqual(await readIdsAsync(), ['a1', 'a2', 'external', 'old', 'é€😀'])
+      })
+
       for (const [what, nbBytes, external] of [
         ['saved before anything of it was written', 0, '{"_id":"external"}\n'],
         ['saved something longer', 10, `\n{"_id":"external","text":"${'x'.repeat(100)}"}\n`],
